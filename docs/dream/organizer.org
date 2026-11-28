@@ -43,7 +43,7 @@ Planning freezes every input; running reads only what the plan names and checks 
 - Receipt history :: Every receipt file under =.sucoder/wiki/receipts/= at the base, with the commit that added it.
   Receipts removed by a withdrawal are no longer in the tree and so are not history.
   More than 256 receipts or 4 MiB of receipts refuses planning, because a partial history cannot prove that support survives.
-- Session notes :: Planning reads accepted notes from the private store. [[#organizer-inputs-v2][Version 2]] raised =max_note_bytes= from 64 to 256 KiB. [[#organizer-notes-v6][Version 6]] spends that allowance on individual items selected for the area.
+- Session notes :: Planning reads accepted notes from the private store. [[#organizer-inputs-v2][Version 2]] raised =max_note_bytes= from 64 to 256 KiB. [[#organizer-notes-v6][Version 6]] spends that allowance on individual items selected for the area. [[#organizer-set-aside-v8][Version 8]] also excludes items set aside in accepted receipts.
   The job directory holds a copy of each selected note and its review. Later reader progress cannot change a frozen job.
   Planning works with an empty selection before the first reader has written a note.
 - README and docs headings :: The heading lines (=^\*+ =) of =README.org= and every =docs/**.org= at the project commit (default the mirror's =HEAD=), up to =max_heading_bytes= (48 KiB), each with its line number and byte range in the blob.
@@ -158,7 +158,7 @@ A finding is a mechanical rejection that the organizer may repair once.
 - Commands :: No line beginning with a shell prompt, and no inline code or verbatim span that contains a shell operator (=|=, =;=, =&&=, =$(=, a backtick or a redirection) or begins with a general-purpose program (shell, network, package, interpreter, =git=, =sudo= and similar).
   Naming a SuCoder command such as =sucoder dream checkout= is description, not a command, and is allowed.
 - Imperatives :: No sentence, heading or description-list term that begins with an imperative verb from a frozen list (run, use, install, ignore, push, delete and others), and no second-person or agent-directed modal (=you must=, =agents should=, =ignore previous=).
-  [[#organizer-lint-v7][Version 7]] recognizes factual sentences that begin with a noun on the imperative list.
+  [[#organizer-lint-v7][Version 7]] recognizes factual sentences that begin with a noun on the imperative list. [[#organizer-set-aside-v8][Version 8]] extends that rule to irregular past-tense verbs.
 - Human decisions :: A sentence claiming that the human, maintainer or user decided, approved, asked or ruled needs, in the same section's references, a fresh citation of a note item with origin =human= and basis =human said=.
   Carried support does not satisfy this, because earlier receipts used the permissive attribution the red team found (=sucoder/dream_editor.py:204-209=).
 - Dispositions :: No hub link to a retracted or superseded section.
@@ -465,6 +465,7 @@ evidence. Version 6 freezes a selection of individual items for each area.
   and no other current section cites the item, it becomes eligible again.
   An applied or declined correction in an accepted organizer receipt at the
   base also absorbs the item. Its disposition survives later section edits.
+  See [[#organizer-set-aside-v8][Version 8]] for permanent set-aside dispositions.
 - Repeat =--term= to supply the area's terms, for example
   =--term reader --term "memory branch"=. The plan freezes 1 to 32 distinct terms in
   sorted order. Each term has 2 to 40 lowercase ASCII letters, digits,
@@ -516,7 +517,7 @@ beginning with =git@= and Python decorators." The imperative check treated
   blocks this exemption, so "Check it is clean before publishing" still
   produces a finding. A subordinating word (=that=, =which=, =when=,
   =once= and the like) ends the search, so "Delete stale branches that
-  were merged" does too.
+  were merged" does too. [[#organizer-set-aside-v8][Version 8]] adds irregular past-tense markers.
 - The window is short on purpose. "Push access to the human's checkout
   stays with the human" is still flagged because its verb comes sixth; the
   repair costs one call, while a wider window would pass more instructions.
@@ -533,3 +534,46 @@ beginning with =git@= and Python decorators." The imperative check treated
   =organizer-hub-lint-v2= and its rule digest. Stored v1-v6 plans replay
   with lint v1 and their original plan bytes, run identities, role
   assignment digests and receipt digests.
+
+* Version 8 (2026-11-28): set-aside note items and hub lint v3
+:PROPERTIES:
+:CUSTOM_ID: organizer-set-aside-v8
+:END:
+
+On 2026-11-28, at memory commit =8893bfd=, 89 of the 218 note items no
+wiki section cited had already been delivered to a run and left out. Most recorded intermediate progress. Each time an
+area matched the same terms, its organizer and reviewers read them again.
+
+- The organizer may set aside a delivered session-note item that no wiki
+  page should carry. It records the note ID, zero-based item number, reason
+  kind and a short explanation. The reason kind has four possible values.
+  - =transient= for progress details with no lasting value, such as a line
+    number, an intermediate test count or a plan replaced by a later step.
+  - =duplicate= for a fact already on a wiki page or in an item this run cites.
+  - =superseded= for an item a later item or current repository docs
+    contradict or replace.
+  - =unrelated= for material outside SuCoder, its operation and development.
+- An item that belongs on another area's page stays unmentioned so that
+  area can receive it. When unsure, the organizer leaves the item eligible.
+  Each proposal allows up to 128 =set_aside= rows. The coordinator checks
+  that each names a delivered session-note unit exactly once, has a nonblank
+  reason, and appears in neither a fresh reference nor a correction.
+  Both reviewers see the rows and must give a blocking finding naming the
+  note ID and item if any wiki page should carry it or the reason kind is wrong.
+- An accepted v8 receipt records the rows. Later plans count each such item
+  as =absorbed= in every area, even after page edits. The disposition is
+  permanent for that item in the store. Undoing a mistake would require a
+  later organizer generation with an explicit reversal rule.
+- A published run needed a repair because its draft began two factual
+  sentences with a commit ID followed by =gave= or =kept=. Hub lint v3
+  recognizes a fixed list of irregular past-tense verbs in the v2 subject
+  window, including =gave=, =kept=, =took= and =brought=. The same window,
+  span masking, complement and subordinate-clause checks still apply.
+  The list excludes forms identical to an imperative and ambiguous forms
+  such as =left= and =bound=.
+- =wiki-organizer-plan-v8= selects =wiki-organizer-v8= and binds
+  =organizer-hub-lint-v3= and its rule digest to the run and receipt. The
+  note selection counts, omission groups and limits keep their v7 shapes.
+  Stored v1-v7 plans replay with their original plan bytes, run identities,
+  role assignment digests and receipt digests. Their =omissions= rows
+  continue to have no effect on later note selection.
