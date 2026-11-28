@@ -439,8 +439,8 @@ def inspect(config, mirror, plan_path, path=None):
             return job.summary()
 
 
-def completed(config, mirror, plan_path, fd, job, harness, model, attempt, purpose=None):
-    """After expiry only replay a fully published result, with fresh validation."""
+def completed(config, mirror, plan_path, fd, job, harness, model, attempt, purpose=None, *, recover_published=False):
+    """Replay a completed result with fresh validation and no native startup."""
     from . import dream_progress
     for name in sorted(os.listdir(fd)):
         if not re.fullmatch(r"native-[0-9a-f]{64}-spec\.json", name):
@@ -455,6 +455,11 @@ def completed(config, mirror, plan_path, fd, job, harness, model, attempt, purpo
         try:
             result = _read(fd, "native-" + spec["run_id"] + "-run.json")
         except FileNotFoundError:
+            if recover_published and not reused:
+                result = dream_run.replay_publication(config, mirror, plan_path, fd, spec["run_id"],
+                                                     "native-" + spec["run_id"] + "-run.json")
+                if result is not None:
+                    return result
             continue
         if result.get("state") not in (("already_integrated",) if reused else ("candidate_ready", "published", "unchanged")):
             continue

@@ -18,7 +18,7 @@ import subprocess
 import sys
 import tempfile
 
-from .dream import DreamError, MAX_TREE_BYTES
+from .dream import DreamError, MAX_TREE_BYTES, _json
 
 PREFIX = ".sucoder/wiki/"
 # S5: a read-only copy of the branch's wiki inside a checkout, where the pages'
@@ -58,6 +58,60 @@ def tip(source, ref):
         raise DreamError("Memory branch must not be a symbolic ref", 3)
     value = source.git("rev-parse", "--verify", "--quiet", "--end-of-options", ref + "^{commit}", missing=True)
     return value.decode().strip() if value else None
+
+
+class OrganizerMemory(DreamError):
+    """The legacy dream writer cannot publish on this memory branch."""
+
+
+def organizer_receipts(source, commit):
+    """Find organizer receipts at one commit, independently of their verdicts."""
+    from . import dream_organizer
+    rows = source.git("ls-tree", "-z", commit, "--", PREFIX + "receipts/")
+    files = []
+    for row in filter(None, rows.split(b"\0")):
+        meta, name = row.split(b"\t", 1)
+        mode, kind, oid = meta.split()
+        path = os.fsdecode(name)
+        if kind == b"blob" and mode in (b"100644", b"100755") and dream_organizer.RECEIPT.fullmatch(path):
+            files.append((path, oid.decode("ascii")))
+    if len(files) > dream_organizer.MAX_RECEIPTS:
+        raise OrganizerMemory(f"Memory exceeds the limit of {dream_organizer.MAX_RECEIPTS} receipts; "
+                              "use sucoder dream organize", 3)
+    matches = []
+    for path, oid in files:
+        try:
+            receipt = _json(source.blob(oid, dream_organizer.MAX_RECEIPT_BYTES))
+        except (DreamError, OSError):
+            continue
+        contract = receipt.get("contract") if isinstance(receipt, dict) else None
+        if isinstance(contract, str) and contract.startswith("wiki-organizer-"):
+            matches.append(path)
+    return matches
+
+
+def check_dream_writer(source, commit):
+    receipts = organizer_receipts(source, commit) if commit else []
+    if receipts:
+        count = len(receipts)
+        raise OrganizerMemory(f"Memory holds {count} organizer receipt{'s' if count != 1 else ''}; "
+                              "use sucoder dream organize", 3)
+
+
+def check_dream_ref(source, ref, *, base=None, seed=None, origin=None):
+    """Check both destinations and the frozen base, or the wiki a first run would seed."""
+    current = tip(source, ref)
+    check_dream_writer(source, current)
+    remote = None
+    if origin is not None:
+        from . import dream_local
+        durable = dream_local.durable_source(source, origin)
+        remote = tip(durable, ref)
+        check_dream_writer(durable, remote)
+    if base and base != current:
+        check_dream_writer(source, base)
+    if seed and current is None and remote is None:
+        check_dream_writer(source, seed)
 
 
 def ensure(source, ref, seed_commit, directory, deadline):
