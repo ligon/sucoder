@@ -194,7 +194,7 @@ def proposal(inputs, *, drop=False, hub=HUB_TEXT):
         retractions=[dict(path=CODEX, target="codex-discovery", disposition="retracted", superseded_by="",
                           reason="A reviewed session note shows experience dreams admit only the Claude rendering.",
                           evidence=[dict(unit_id=note_unit(inputs, "Codex sessions are not read"), quote="Codex sessions are not read")])],
-        omissions=[])
+        set_aside=[])
 
 
 def trace(harness, model, version, task, result):
@@ -289,7 +289,7 @@ def test_an_area_job_publishes_hub_forwarding_index_correction_and_retraction(or
                      + INDEX_TEXT[INDEX_TEXT.index("* Orientation"):])
     assert len(organizer.injected(index).encode()) <= plan["inject_bytes"]
     receipt = json.loads(show(repo, MEMORY, W + "receipts/" + result["run_id"] + ".json"))
-    assert receipt["contract"] == "wiki-organizer-v7" and receipt["area"]["id"] == "dream-memory"
+    assert receipt["contract"] == "wiki-organizer-v8" and receipt["area"]["id"] == "dream-memory"
     assert receipt["note_terms"] == author.calls[0]["input"]["note_terms"] == plan["note_terms"] == AREA_TERMS
     assert organizer.NOTES_V6 in author.calls[0]["brief"]
     assert all(organizer.NOTES_V6 not in task["brief"] for task in [author.calls[1], cross.calls[0]])
@@ -442,7 +442,7 @@ def test_a_lint_finding_is_repaired_before_review(organized):
     result = execute(organized[0], plan, author)
     assert [t["role"] for t in author.calls] == ["organizer", "repair", "reviewer"]
     messages = [f["message"] for f in author.calls[1]["input"]["findings"]]
-    assert all(m.startswith("Hub lint (organizer-hub-lint-v2):") for m in messages)
+    assert all(m.startswith("Hub lint (organizer-hub-lint-v3):") for m in messages)
     assert any("shell command" in m for m in messages) and any("instruction" in m for m in messages)
     assert "curl" not in show(repo, result["candidate_commit"], HUB)
 
@@ -492,12 +492,34 @@ def sentence_findings(body, contract):
     # Accepted false positive: the verb falls outside the window after a long subject.
     "Push access to the human's checkout stays with the human.",
 ]])
-def test_hub_lint_v2_subjects_and_instructions(body, flagged):
-    findings = sentence_findings(body, organizer.LINT_CONTRACT_V2)
+@pytest.mark.parametrize("contract", [organizer.LINT_CONTRACT_V2, organizer.LINT_CONTRACT_V3])
+def test_hub_lint_v2_subjects_and_instructions(body, flagged, contract):
+    findings = sentence_findings(body, contract)
     if flagged:
         assert len(findings) == 1 and "reads as an instruction" in findings[0]["message"]
     else:
         assert findings == []
+
+
+IRREGULAR_SENTENCES = [
+    "Commit =43cfdc4= gave the suite CI's umask of 022.",
+    "Commit =e6c1d97= kept the tests on a runner with 3.9 and made the TOML import lazy.",
+    "Run 5 took 844 seconds and wrote three sections.",
+    "Merge 3a68deb brought main level with GitHub.",
+]
+
+
+@pytest.mark.parametrize("body", IRREGULAR_SENTENCES)
+def test_only_lint_v3_accepts_irregular_past_subjects(body):
+    finding, = sentence_findings(body, organizer.LINT_CONTRACT_V2)
+    assert "reads as an instruction" in finding["message"]
+    assert sentence_findings(body, organizer.LINT_CONTRACT_V3) == []
+
+
+@pytest.mark.parametrize("body", ["Keep the built wheel.", "Use made-up names sparingly.", "Make sure the tests ran."])
+def test_lint_v3_still_flags_imperatives_with_irregular_forms(body):
+    finding, = sentence_findings(body, organizer.LINT_CONTRACT_V3)
+    assert "reads as an instruction" in finding["message"]
 
 
 @pytest.mark.parametrize("body", NOUN_SENTENCES)
@@ -506,12 +528,16 @@ def test_hub_lint_v1_still_flags_noun_sentences(body):
     assert "reads as an instruction" in finding["message"]
 
 
-def test_v7_publishes_hub_with_noun_sentence_without_repair(organized):
-    workspace, plan, _, _ = organized
-    hub = HUB_TEXT.replace("Native dream execution requires", NOUN_SENTENCES[0] + " Native dream execution requires")
-    author = Seat("claude-fixture-1", propose=lambda inputs: proposal(inputs, hub=hub))
-    result = execute(workspace, plan, author)
-    assert plan["contract"] == "wiki-organizer-plan-v7" and result["state"] == "published"
+def test_v7_publishes_hub_with_noun_sentence_without_repair(workspace, monkeypatch):
+    path = pinned_plan(workspace, monkeypatch, "v7")
+    def move(inputs):
+        value = legacy_move(inputs)
+        del value["changes"][0]["before_sha256"]
+        value["pages"][0]["content"] += NOUN_SENTENCES[0] + "\n"
+        return value
+    author = Seat("claude-fixture-1", propose=move)
+    result = execute(workspace, dict(plan_path=path), author)
+    assert result["state"] == "published"
     assert [task["role"] for task in author.calls] == ["organizer", "reviewer"]
     assert NOUN_SENTENCES[0] in show(workspace[0], MEMORY, HUB)
     receipt = json.loads(show(workspace[0], MEMORY, W + "receipts/" + result["run_id"] + ".json"))
@@ -888,6 +914,22 @@ def test_pinned_v6_replay(workspace, monkeypatch):
         "b1b9e375bf01ba61e40434200398609f839e30d8c3adaa463493e23f286cfa13", move)
 
 
+def test_pinned_v7_replay(workspace, monkeypatch):
+    """Plan and canonical assignment/receipt digests captured with 19e07ea and fake transports."""
+    def move(inputs):
+        value = legacy_move(inputs)
+        del value["changes"][0]["before_sha256"]
+        return value
+
+    check_pinned_replay(workspace, monkeypatch, "v7",
+        "49a92afd4f99f9eec1c81ef94ebd8e4ca2bdb971149fb9bb7a2035068e16dd92", [
+            "6a2a5ccc86a0a15808a786c2817d7b6e6d834f1b1ea4d08756dccb1d8469c214",
+            "42a78d41fbefd15a11e5b44a2aafd18b6c8f7b2e8c2301ba7afbf3e2177fc72f",
+            "7e399bb6e1a834a43f230d353527b1cc387558b47ebbcd295b67be7bbf7d2a72",
+            "3e168aab547ea965b96d66c37f3e34d85f21f6011947f3c1a1db6a9a60eab654"],
+        "7a5d57eab634618ec28b67f99ee8f6acd19f6e17aa918928cd102b06e5cc806d", move)
+
+
 def test_v4_rejects_wrong_frozen_digest(workspace, monkeypatch):
     path = pinned_plan(workspace, monkeypatch, "v4")
     base = git(workspace[0], "rev-parse", MEMORY)
@@ -940,6 +982,7 @@ def test_move_with_64_distinct_handles_and_repeated_receipt_evidence(workspace, 
     def move(inputs):
         value = legacy_move(inputs)
         del value["changes"][0]["before_sha256"]
+        value["set_aside"] = value.pop("omissions")
         value["pages"][0]["content"] = "#+title: Dream memory\n" + section("Reply evidence", "proof",
             "A compaction summary does not establish a native reply; native assistant text after delivery does.")
         return value
@@ -947,7 +990,7 @@ def test_move_with_64_distinct_handles_and_repeated_receipt_evidence(workspace, 
     author, cross = Seat("claude-fixture-1", propose=move), Seat("codex-fixture-1")
     result = execute(workspace, plan, author, cross)
     for task in author.calls + cross.calls:
-        assert task["contract"] == task["input"]["contract"] == "wiki-organizer-v7"
+        assert task["contract"] == task["input"]["contract"] == "wiki-organizer-v8"
         for row in task["input"]["support"]:
             assert set(row) == {"handle", "path", "target", "evidence_status", "unit"}
             assert row["unit"] == dict(kind="git", path="README.org", lines=[2, 3])
@@ -972,7 +1015,7 @@ def test_unaccepted_v2_cross_review_establishes_no_support_or_area(workspace, mo
     assert later["support"] == first["support"] and later["areas"] == first["areas"]
 
 
-@pytest.mark.parametrize("contract", ["wiki-organizer-v3", "wiki-organizer-v4", "wiki-organizer-v5", "wiki-organizer-v6", "wiki-organizer-v7"])
+@pytest.mark.parametrize("contract", ["wiki-organizer-v3", "wiki-organizer-v4", "wiki-organizer-v5", "wiki-organizer-v6", "wiki-organizer-v7", "wiki-organizer-v8"])
 def test_plan_inherits_organizer_receipts(workspace, monkeypatch, contract):
     project = legacy_history(workspace, monkeypatch)
     first = organizer.plan(workspace[2], "sample", "dream-memory", project=project)
@@ -1000,7 +1043,7 @@ def test_support_byte_cap_in_planning_and_replay(workspace, monkeypatch, count):
     assert 64 * 1024 < size and (size > 256 * 1024) == (count == 450)
     with organizer._job(config, plan["plan_path"]) as (fd, _):
         source = organizer._source(config, plan, time.monotonic() + 30)
-        monkeypatch.setitem(organizer.LIMITS_V7, "max_support_bytes", 0)
+        monkeypatch.setitem(organizer.LIMITS_V8, "max_support_bytes", 0)
         data = organizer.frozen(source, plan, fd)
         assert data.support == plan["support"]
         v1_limits = dict(organizer.LIMITS_V2, max_support_bytes=size - 1)
@@ -1012,7 +1055,7 @@ def test_support_byte_cap_in_planning_and_replay(workspace, monkeypatch, count):
         plan["limits"]["max_support_bytes"] = delivered - 1
         with pytest.raises(dream.DreamError, match="max_support_bytes"):
             organizer.frozen(source, plan, fd)
-    monkeypatch.setitem(organizer.LIMITS_V7, "max_support_bytes", delivered - 1)
+    monkeypatch.setitem(organizer.LIMITS_V8, "max_support_bytes", delivered - 1)
     with pytest.raises(dream.DreamError, match="max_support_bytes"):
         organizer.plan(config, "sample", "dream-memory", project=project)
 
@@ -1050,13 +1093,13 @@ def test_note_selection_packs_delivered_bytes_by_score_and_recency(workspace, tm
         units = organizer.frozen(source, all_items, fd).units
     sizes = {key: len(dream.canonical(unit)) for key, unit in units.items() if unit["kind"] == "session-note"}
     cap = sizes["note:" + old + ":1"] + sizes["note:" + new + ":0"]
-    monkeypatch.setitem(organizer.LIMITS_V7, "max_note_bytes", cap)
+    monkeypatch.setitem(organizer.LIMITS_V8, "max_note_bytes", cap)
     packed = plan()
     assert [(n["note_id"], n["items"]) for n in packed["notes"]] == [(old, [1]), (new, [0])]
     assert packed["notes_omitted"] == [dict(note_id=old, absorbed=[], unmatched=[3], max_note_bytes=[0, 2])]
     assert packed["note_selection"] == dict(candidates=5, delivered=2, unmatched=1, absorbed=0, max_note_bytes=2)
     # With space for just one, the older two-term item wins over the newer single-term item.
-    monkeypatch.setitem(organizer.LIMITS_V7, "max_note_bytes", sizes["note:" + old + ":1"])
+    monkeypatch.setitem(organizer.LIMITS_V8, "max_note_bytes", sizes["note:" + old + ":1"])
     one = plan()
     assert [(n["note_id"], n["items"]) for n in one["notes"]] == [(old, [1])]
     assert sorted(p.name for p in Path(one["plan_path"]).parent.glob("note-*.json")) == ["note-" + old + ".json"]
@@ -1267,7 +1310,7 @@ def test_index_budget_counts_only_generated_prefix_and_keeps_subtrees(workspace,
 def test_run_enforces_frozen_plan_caps(organized, monkeypatch, limit, cap, message, roles):
     workspace, _, base, _ = organized
     with monkeypatch.context() as patch:
-        patch.setitem(organizer.LIMITS_V7, limit, cap)
+        patch.setitem(organizer.LIMITS_V8, limit, cap)
         plan = organizer.plan(workspace[2], "sample", "dream-memory", now=NOW, terms=AREA_TERMS, **AREA)
     author, cross = Seat("claude-fixture-1"), Seat("codex-fixture-1", reject=True)
     with pytest.raises(dream.DreamError, match=message):
@@ -1399,7 +1442,7 @@ def test_tied_scores_and_instants_pack_by_note_id_then_item(workspace, tmp_path,
     with organizer._job(config, first["plan_path"]) as (fd, _):
         source = organizer._source(config, first, time.monotonic() + 30)
         unit = organizer.frozen(source, first, fd).units["note:" + ids[0] + ":0"]
-    monkeypatch.setitem(organizer.LIMITS_V7, "max_note_bytes", len(dream.canonical(unit)))
+    monkeypatch.setitem(organizer.LIMITS_V8, "max_note_bytes", len(dream.canonical(unit)))
     limited = plan()
     assert [(n["note_id"], n["items"]) for n in limited["notes"]] == [(ids[0], [0])]
     assert [(n["note_id"], n["max_note_bytes"]) for n in limited["notes_omitted"]] == [(ids[0], [1]), (ids[1], [0, 1])]
@@ -1418,3 +1461,99 @@ def test_frozen_refuses_absorbed_item_from_wholly_omitted_note(organized):
         with pytest.raises(dream.DreamError, match="absorbed") as error:
             organizer.frozen(source, later, fd)
         assert error.value.exit_code == 3
+
+
+def test_v8_reviews_and_absorbs_set_aside_item_without_hub_repair(organized):
+    workspace, _, _, note_id = organized
+    repo, _, config, _ = workspace
+    terms = AREA_TERMS + ["spelling"]
+    plan = organizer.plan(config, "sample", "dream-memory", now=NOW, terms=terms, **AREA)
+    row = dict(note_id=note_id, item=3, reason_kind="transient", reason="An intermediate spelling check.")
+    hub = HUB_TEXT.replace("Native dream execution requires", IRREGULAR_SENTENCES[0] + " Native dream execution requires")
+    author = Seat("claude-fixture-1", propose=lambda inputs: dict(proposal(inputs, hub=hub), set_aside=[row]))
+    cross = Seat("codex-fixture-1")
+    result = execute(workspace, plan, author, cross)
+    assert plan["contract"] == "wiki-organizer-plan-v8" and result["state"] == "published"
+    assert [t["role"] for t in author.calls + cross.calls] == ["organizer", "reviewer", "cross_reviewer"]
+    assert IRREGULAR_SENTENCES[0] in show(repo, MEMORY, HUB)
+    assert organizer.SET_ASIDE_V8 in author.calls[0]["brief"]
+    fields = author.calls[0]["result_schema"]["properties"]
+    assert fields["set_aside"]["maxItems"] == 128 and "omissions" not in fields
+    for task in [author.calls[1], cross.calls[0]]:
+        assert task["input"]["candidate"]["set_aside"] == [row]
+        assert organizer.REVIEW_SET_ASIDE_V8 in task["brief"]
+    receipt = json.loads(show(repo, MEMORY, W + "receipts/" + result["run_id"] + ".json"))
+    assert receipt["set_aside"] == [row] and "omissions" not in receipt
+    assert receipt["lint"] == dict(contract="organizer-hub-lint-v3", rules_sha256=organizer.LINT_RULES_V3, findings=[])
+    later = organizer.plan(config, "sample", "testing", title="Testing", group="Tests", summary="Project testing.",
+                           now=NOW, terms=terms)
+    assert later["note_selection"] == dict(candidates=4, delivered=1, absorbed=3, unmatched=0, max_note_bytes=0)
+    assert later["notes"][0]["items"] == [1]
+    assert later["notes_omitted"] == [dict(note_id=note_id, absorbed=[0, 2, 3], unmatched=[], max_note_bytes=[])]
+    with organizer._job(config, later["plan_path"]) as (fd, _):
+        later["notes"][0]["items"].append(3)
+        with pytest.raises(dream.DreamError, match="absorbed") as error:
+            organizer.frozen(organizer._source(config, later, time.monotonic() + 30), later, fd)
+        assert error.value.exit_code == 3
+
+
+def test_v8_collects_set_aside_refusals(organized):
+    workspace, plan, _, note_id = organized
+    config = workspace[2]
+    source = organizer._source(config, plan, time.monotonic() + 30)
+    with organizer._job(config, plan["plan_path"]) as (fd, _):
+        job = organizer.Organizer(plan, fd, source, time.monotonic() + 60,
+            ("claude", "author", forbidden, "fixture"), ("codex", "reviewer", forbidden, "fixture"))
+        data = organizer.frozen(source, plan, fd)
+        value = proposal(job.inputs(data))
+        row = dict(note_id=note_id, item=1, reason_kind="duplicate", reason="Already covered.")
+        value["set_aside"] = [row, dict(row, reason="  "), dict(row, item=2), dict(row, item=0),
+                              dict(row, item=3), dict(row, item=4)]
+        # Give a non-note unit a note-shaped key to exercise the independent kind check.
+        prefix = "note:" + note_id + ":"
+        data.units[prefix + "4"] = data.units["headings:README.org"]
+        with pytest.raises(organizer.InvalidProposal) as refused:
+            job.materialize(data, value)
+    messages = {f["message"] for f in refused.value.findings}
+    assert messages == {
+        "A set-aside item must name a delivered session-note unit: " + prefix + "3",
+        "A set-aside item must name a delivered session-note unit: " + prefix + "4",
+        "Duplicate set-aside item: " + prefix + "1",
+        "A set-aside item needs a nonempty reason: " + prefix + "1",
+        "A fresh reference cites the set-aside item: " + prefix + "2",
+        "A fresh reference cites the set-aside item: " + prefix + "0",
+        "A correction names the set-aside item: " + prefix + "0",
+    }
+
+
+@pytest.mark.parametrize("contract,review,cross_review,absorbed", [
+    (organizer.CONTRACT_V8, "revise", "accept", False),
+    (organizer.CONTRACT_V8, "accept", None, False),
+    (organizer.CONTRACT_V8, "accept", "revise", False),
+    (organizer.CONTRACT_V8, "accept", "accept", True),
+    (organizer.CONTRACT_V7, "accept", "accept", False),
+])
+def test_set_aside_absorption_requires_accepted_v8_receipt(organized, contract, review, cross_review, absorbed):
+    workspace, plan, _, note_id = organized
+    repo, _, config, _ = workspace
+    source = organizer._source(config, plan, time.monotonic() + 30)
+    files = {f["path"]: source.blob(f["blob"]).decode() for f in plan["prior_wiki"]["files"]}
+    receipt = dict(contract=contract, repository_uuid=IDENTITY, review=dict(verdict=review))
+    if cross_review:
+        receipt["cross_review"] = dict(verdict=cross_review)
+    if contract == organizer.CONTRACT_V7:
+        receipt["omissions"] = [dict(unit_id="note:" + note_id + ":1", reason="Already covered.")]
+    else:
+        receipt["set_aside"] = [dict(note_id=note_id, item=1, reason_kind="duplicate", reason="Already covered.")]
+    files[W + "receipts/" + "2" * 64 + ".json"] = dream.canonical(receipt).decode()
+    git(repo, "update-ref", MEMORY, tree_commit(repo, files, plan["base_commit"]))
+    later = organizer.plan(config, "sample", "dream-memory", now=NOW, terms=AREA_TERMS, **AREA)
+    assert later["notes_omitted"][0]["absorbed"] == ([1] if absorbed else [])
+    assert (1 in later["notes"][0]["items"]) != absorbed
+    if absorbed:
+        # v6 and v7 can replay a selected item even with a v8 receipt at their frozen base.
+        later["notes"][0]["items"] = [0, 1, 2]
+        with organizer._job(config, later["plan_path"]) as (fd, _):
+            for generation in (organizer.PLAN_CONTRACT_V6, organizer.PLAN_CONTRACT_V7):
+                data = organizer.frozen(source, dict(later, contract=generation), fd)
+                assert "note:" + note_id + ":1" in data.units
