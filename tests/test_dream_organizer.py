@@ -289,7 +289,7 @@ def test_an_area_job_publishes_hub_forwarding_index_correction_and_retraction(or
                      + INDEX_TEXT[INDEX_TEXT.index("* Orientation"):])
     assert len(organizer.injected(index).encode()) <= plan["inject_bytes"]
     receipt = json.loads(show(repo, MEMORY, W + "receipts/" + result["run_id"] + ".json"))
-    assert receipt["contract"] == "wiki-organizer-v8" and receipt["area"]["id"] == "dream-memory"
+    assert receipt["contract"] == "wiki-organizer-v9" and receipt["area"]["id"] == "dream-memory"
     assert receipt["note_terms"] == author.calls[0]["input"]["note_terms"] == plan["note_terms"] == AREA_TERMS
     assert organizer.NOTES_V6 in author.calls[0]["brief"]
     assert all(organizer.NOTES_V6 not in task["brief"] for task in [author.calls[1], cross.calls[0]])
@@ -930,6 +930,23 @@ def test_pinned_v7_replay(workspace, monkeypatch):
         "7a5d57eab634618ec28b67f99ee8f6acd19f6e17aa918928cd102b06e5cc806d", move)
 
 
+def test_pinned_v8_replay(workspace, monkeypatch):
+    """Plan and canonical assignment/receipt digests captured with 00028c5 and fake transports."""
+    def move(inputs):
+        value = legacy_move(inputs)
+        del value["changes"][0]["before_sha256"]
+        value["set_aside"] = value.pop("omissions")
+        return value
+
+    check_pinned_replay(workspace, monkeypatch, "v8",
+        "00638ee20016a3511e22a3782a8ce4c1a1d0bd0b69439bbc93c9808cf61b35a6", [
+            "496bf4f9c5da56c92c497f4465ec9bc2b5321ad823d11408fe8a417bee6085b0",
+            "34420454a1e56f05bbc576e8943bbf611d6943a51c7b54faf436fcd6699282ab",
+            "0a47577592cfbf68b275fcbb360adae5ccb63c38f6ec1f32e1628bd17c032d7f",
+            "25f0ffcedaac63cb81b3b20a851b44f7b7657465b383d43713eb0323126b5c7d"],
+        "da9c50f4fa2b48734a62ad223b7fa1012f04a77f9c639eb85029257665d358be", move)
+
+
 def test_v4_rejects_wrong_frozen_digest(workspace, monkeypatch):
     path = pinned_plan(workspace, monkeypatch, "v4")
     base = git(workspace[0], "rev-parse", MEMORY)
@@ -990,7 +1007,7 @@ def test_move_with_64_distinct_handles_and_repeated_receipt_evidence(workspace, 
     author, cross = Seat("claude-fixture-1", propose=move), Seat("codex-fixture-1")
     result = execute(workspace, plan, author, cross)
     for task in author.calls + cross.calls:
-        assert task["contract"] == task["input"]["contract"] == "wiki-organizer-v8"
+        assert task["contract"] == task["input"]["contract"] == "wiki-organizer-v9"
         for row in task["input"]["support"]:
             assert set(row) == {"handle", "path", "target", "evidence_status", "unit"}
             assert row["unit"] == dict(kind="git", path="README.org", lines=[2, 3])
@@ -1037,7 +1054,7 @@ def test_unaccepted_v2_cross_review_establishes_no_support_or_area(workspace, mo
     assert later["support"] == first["support"] and later["areas"] == first["areas"]
 
 
-@pytest.mark.parametrize("contract", ["wiki-organizer-v3", "wiki-organizer-v4", "wiki-organizer-v5", "wiki-organizer-v6", "wiki-organizer-v7", "wiki-organizer-v8"])
+@pytest.mark.parametrize("contract", ["wiki-organizer-v3", "wiki-organizer-v4", "wiki-organizer-v5", "wiki-organizer-v6", "wiki-organizer-v7", "wiki-organizer-v8", "wiki-organizer-v9"])
 def test_plan_inherits_organizer_receipts(workspace, monkeypatch, contract):
     project = legacy_history(workspace, monkeypatch)
     first = organizer.plan(workspace[2], "sample", "dream-memory", project=project)
@@ -1065,7 +1082,7 @@ def test_support_byte_cap_in_planning_and_replay(workspace, monkeypatch, count):
     assert 64 * 1024 < size and (size > 256 * 1024) == (count == 450)
     with organizer._job(config, plan["plan_path"]) as (fd, _):
         source = organizer._source(config, plan, time.monotonic() + 30)
-        monkeypatch.setitem(organizer.LIMITS_V8, "max_support_bytes", 0)
+        monkeypatch.setitem(organizer.LIMITS_V9, "max_support_bytes", 0)
         data = organizer.frozen(source, plan, fd)
         assert data.support == plan["support"]
         v1_limits = dict(organizer.LIMITS_V2, max_support_bytes=size - 1)
@@ -1077,7 +1094,7 @@ def test_support_byte_cap_in_planning_and_replay(workspace, monkeypatch, count):
         plan["limits"]["max_support_bytes"] = delivered - 1
         with pytest.raises(dream.DreamError, match="max_support_bytes"):
             organizer.frozen(source, plan, fd)
-    monkeypatch.setitem(organizer.LIMITS_V8, "max_support_bytes", delivered - 1)
+    monkeypatch.setitem(organizer.LIMITS_V9, "max_support_bytes", delivered - 1)
     with pytest.raises(dream.DreamError, match="max_support_bytes"):
         organizer.plan(config, "sample", "dream-memory", project=project)
 
@@ -1115,13 +1132,13 @@ def test_note_selection_packs_delivered_bytes_by_score_and_recency(workspace, tm
         units = organizer.frozen(source, all_items, fd).units
     sizes = {key: len(dream.canonical(unit)) for key, unit in units.items() if unit["kind"] == "session-note"}
     cap = sizes["note:" + old + ":1"] + sizes["note:" + new + ":0"]
-    monkeypatch.setitem(organizer.LIMITS_V8, "max_note_bytes", cap)
+    monkeypatch.setitem(organizer.LIMITS_V9, "max_note_bytes", cap)
     packed = plan()
     assert [(n["note_id"], n["items"]) for n in packed["notes"]] == [(old, [1]), (new, [0])]
     assert packed["notes_omitted"] == [dict(note_id=old, absorbed=[], unmatched=[3], max_note_bytes=[0, 2])]
     assert packed["note_selection"] == dict(candidates=5, delivered=2, unmatched=1, absorbed=0, max_note_bytes=2)
     # With space for just one, the older two-term item wins over the newer single-term item.
-    monkeypatch.setitem(organizer.LIMITS_V8, "max_note_bytes", sizes["note:" + old + ":1"])
+    monkeypatch.setitem(organizer.LIMITS_V9, "max_note_bytes", sizes["note:" + old + ":1"])
     one = plan()
     assert [(n["note_id"], n["items"]) for n in one["notes"]] == [(old, [1])]
     assert sorted(p.name for p in Path(one["plan_path"]).parent.glob("note-*.json")) == ["note-" + old + ".json"]
@@ -1332,7 +1349,7 @@ def test_index_budget_counts_only_generated_prefix_and_keeps_subtrees(workspace,
 def test_run_enforces_frozen_plan_caps(organized, monkeypatch, limit, cap, message, roles):
     workspace, _, base, _ = organized
     with monkeypatch.context() as patch:
-        patch.setitem(organizer.LIMITS_V8, limit, cap)
+        patch.setitem(organizer.LIMITS_V9, limit, cap)
         plan = organizer.plan(workspace[2], "sample", "dream-memory", now=NOW, terms=AREA_TERMS, **AREA)
     author, cross = Seat("claude-fixture-1"), Seat("codex-fixture-1", reject=True)
     with pytest.raises(dream.DreamError, match=message):
@@ -1464,7 +1481,7 @@ def test_tied_scores_and_instants_pack_by_note_id_then_item(workspace, tmp_path,
     with organizer._job(config, first["plan_path"]) as (fd, _):
         source = organizer._source(config, first, time.monotonic() + 30)
         unit = organizer.frozen(source, first, fd).units["note:" + ids[0] + ":0"]
-    monkeypatch.setitem(organizer.LIMITS_V8, "max_note_bytes", len(dream.canonical(unit)))
+    monkeypatch.setitem(organizer.LIMITS_V9, "max_note_bytes", len(dream.canonical(unit)))
     limited = plan()
     assert [(n["note_id"], n["items"]) for n in limited["notes"]] == [(ids[0], [0])]
     assert [(n["note_id"], n["max_note_bytes"]) for n in limited["notes_omitted"]] == [(ids[0], [1]), (ids[1], [0, 1])]
@@ -1495,7 +1512,7 @@ def test_v8_reviews_and_absorbs_set_aside_item_without_hub_repair(organized):
     author = Seat("claude-fixture-1", propose=lambda inputs: dict(proposal(inputs, hub=hub), set_aside=[row]))
     cross = Seat("codex-fixture-1")
     result = execute(workspace, plan, author, cross)
-    assert plan["contract"] == "wiki-organizer-plan-v8" and result["state"] == "published"
+    assert plan["contract"] == "wiki-organizer-plan-v9" and result["state"] == "published"
     assert [t["role"] for t in author.calls + cross.calls] == ["organizer", "reviewer", "cross_reviewer"]
     assert IRREGULAR_SENTENCES[0] in show(repo, MEMORY, HUB)
     assert organizer.SET_ASIDE_V8 in author.calls[0]["brief"]
@@ -1579,3 +1596,95 @@ def test_set_aside_absorption_requires_accepted_v8_receipt(organized, contract, 
             for generation in (organizer.PLAN_CONTRACT_V6, organizer.PLAN_CONTRACT_V7):
                 data = organizer.frozen(source, dict(later, contract=generation), fd)
                 assert "note:" + note_id + ":1" in data.units
+
+
+def test_absorbed_human_note_supports_carried_and_rebound_decisions(organized, monkeypatch):
+    workspace, _, _, note_id = organized
+    repo, _, config, _ = workspace
+    sentence = "The human approved reading whole sessions."
+    hub = HUB_TEXT + section("Reader scope", "reader-scope", sentence)
+    unit_id = "note:" + note_id + ":2"
+
+    def establish(inputs):
+        value = proposal(inputs, hub=hub)
+        decision = next(ref for ref in value["references"] if ref["target"] == "decisions")
+        value["references"].append(dict(decision, target="reader-scope"))
+        return value
+
+    def plan_v8():
+        # Freeze the same inputs under v8 before running either coordinator.
+        with monkeypatch.context() as patch:
+            patch.setattr(organizer, "PLAN_CONTRACT_V9", organizer.PLAN_CONTRACT_V8)
+            return organizer.plan(config, "sample", "dream-memory", now=NOW, terms=AREA_TERMS, **AREA)
+
+    first = execute(workspace, plan_v8(), Seat("claude-fixture-1", propose=establish))
+    assert first["state"] == "published"
+    receipt = json.loads(show(repo, MEMORY, W + "receipts/" + first["run_id"] + ".json"))
+    assert receipt["contract"] == organizer.CONTRACT_V8
+    assert {ref["target"] for ref in receipt["references"] if ref["path"] == HUB and
+            ref["citations"][0]["unit_id"] == unit_id} == {"decisions", "reader-scope"}
+
+    later_v8 = plan_v8()
+    later = organizer.plan(config, "sample", "dream-memory", now=NOW, terms=AREA_TERMS, **AREA)
+    assert 2 in later["notes_omitted"][0]["absorbed"] and 2 not in later["notes"][0]["items"]
+    handle, = handles(later, HUB, "reader-scope")
+    revision = hub.replace("* Reader scope\n", "* Session reader scope\n")
+
+    def revise(inputs):
+        assert all(unit["unit_id"] != unit_id for unit in inputs["sources"])
+        return dict(pages=[dict(path=HUB, content=revision)], changes=[dict(path=HUB, reason="Clarify the heading.")],
+            references=[dict(path=HUB, target="reader-scope", evidence_status="human_decision",
+                             citations=[], carried=[dict(handle=handle)])], moves=[], corrections=[], retractions=[], set_aside=[])
+
+    # v8 refuses even with the handle. v9 refuses if the revision leaves the handle in the plan.
+    for plan, carry in ((later_v8, True), (later, False)):
+        source = organizer._source(config, plan, time.monotonic() + 30)
+        with organizer._job(config, plan["plan_path"]) as (fd, _):
+            job = organizer.Organizer(plan, fd, source, time.monotonic() + 60,
+                ("claude", "author", forbidden, "fixture"), ("codex", "reviewer", forbidden, "fixture"))
+            data = organizer.frozen(source, plan, fd)
+            value = revise(job.inputs(data))
+            if not carry:
+                value["references"][0].update(carried=[], citations=[dict(unit_id="headings:docs/dream.org", quote="Memory branch")])
+            with pytest.raises(organizer.InvalidProposal) as refused:
+                job.materialize(data, value)
+        messages = [finding["message"] for finding in refused.value.findings]
+        assert any("without a cited human-origin note item: " + sentence in msg for msg in messages)
+        assert any("claims human_decision evidence" in msg and "(reader-scope)" in msg for msg in messages)
+
+    author, cross = Seat("claude-fixture-1", propose=revise), Seat("codex-fixture-1")
+    result = execute(workspace, later, author, cross)
+    assert result["state"] == "published" and show(repo, MEMORY, HUB) == revision.rstrip("\n")
+    assert [t["role"] for t in author.calls + cross.calls] == ["organizer", "reviewer", "cross_reviewer"]
+    assert "or carries support whose unit is such an item" in author.calls[0]["brief"]
+    receipt = json.loads(show(repo, MEMORY, W + "receipts/" + result["run_id"] + ".json"))
+    assert receipt["references"] == [] and receipt["lint"]["findings"] == []
+    assert {(r["target"], r["status"]) for r in receipt["inherited_support"] if r["path"] == HUB and
+            r["citations"][0]["unit"].get("note_id") == note_id} == {
+        ("decisions", "rebound_unchanged_section"), ("reader-scope", "carried_not_reread")}
+
+
+@pytest.mark.parametrize("kind,origin,basis", [
+    ("session-note", "agent", "human said"),
+    ("session-note", "human", "output shows"),
+    ("git", "human", "human said"),
+])
+def test_carried_unit_must_be_a_human_origin_human_said_note(organized, kind, origin, basis):
+    workspace, plan, _, _ = organized
+    config = workspace[2]
+    source = organizer._source(config, plan, time.monotonic() + 30)
+    with organizer._job(config, plan["plan_path"]) as (fd, _):
+        job = organizer.Organizer(plan, fd, source, time.monotonic() + 60,
+            ("claude", "author", forbidden, "fixture"), ("codex", "reviewer", forbidden, "fixture"))
+        data = organizer.frozen(source, plan, fd)
+        row, = [r for r in data.support if (r["path"], r["target"]) == (REPLIES, "reply-proof")]
+        row["unit"] = dict(row["unit"], kind=kind, origin=origin, basis=basis)
+        sentence = "The human approved the reply rule."
+        value = proposal(job.inputs(data), hub=HUB_TEXT.replace("after delivery does.", "after delivery does. " + sentence))
+        ref = next(ref for ref in value["references"] if ref["target"] == "reply-proof")
+        ref["evidence_status"] = "human_decision"
+        with pytest.raises(organizer.InvalidProposal) as refused:
+            job.materialize(data, value)
+    messages = [finding["message"] for finding in refused.value.findings]
+    assert any("without a cited human-origin note item: " + sentence in msg for msg in messages)
+    assert any("claims human_decision evidence" in msg and "(reply-proof)" in msg for msg in messages)
