@@ -1004,6 +1004,28 @@ def test_move_with_64_distinct_handles_and_repeated_receipt_evidence(workspace, 
     assert all(r["path"] == HUB and r["target"] == "proof" and r["citations"][0]["unit"] == unit for r in carried)
 
 
+def test_receipt_history_allowance_is_separate_from_the_per_receipt_cap(workspace, monkeypatch):
+    project = legacy_history(workspace, monkeypatch)
+    config = workspace[2]
+    first = organizer.plan(config, "sample", "dream-memory", project=project)
+    record_inherited(workspace, first, [dict(unit=first["support"][0]["unit"], byte_start=20, byte_end=21)])
+    plan = organizer.plan(config, "sample", "dream-memory", project=project, now="2026-11-28T12:00:00Z")
+    source = dream.GitSource(config, "sample", time.monotonic() + 30)
+    sizes = [len(source.blob(row["blob"])) for row in plan["receipts"]]
+    assert len(sizes) == 2
+    # Together the receipts exceed what one receipt may hold, as SuCoder's did on 2026-11-28; planning is unchanged.
+    monkeypatch.setattr(organizer, "MAX_RECEIPT_BYTES", max(sizes))
+    again = organizer.plan(config, "sample", "dream-memory", project=project, now="2026-11-28T12:00:01Z")
+    assert [again[key] for key in ("receipts", "support", "areas")] == [plan[key] for key in ("receipts", "support", "areas")]
+    monkeypatch.setattr(organizer, "MAX_RECEIPT_HISTORY_BYTES", sum(sizes) - 1)
+    with pytest.raises(dream.DreamError, match="Receipt history exceeds its byte allowance"):
+        organizer.plan(config, "sample", "dream-memory", project=project, now="2026-11-28T12:00:02Z")
+    monkeypatch.setattr(organizer, "MAX_RECEIPT_HISTORY_BYTES", sum(sizes))
+    monkeypatch.setattr(organizer, "MAX_RECEIPT_BYTES", max(sizes) - 1)
+    with pytest.raises(dream.DreamError, match="inspection byte allowance"):
+        organizer.plan(config, "sample", "dream-memory", project=project, now="2026-11-28T12:00:03Z")
+
+
 def test_unaccepted_v2_cross_review_establishes_no_support_or_area(workspace, monkeypatch):
     project = legacy_history(workspace, monkeypatch)
     config = workspace[2]

@@ -42,7 +42,9 @@ Planning freezes every input; running reads only what the plan names and checks 
   Archive pages and metadata are listed, not delivered, so links into them keep their meaning (=sucoder/dream_wiki.py:201-207=).
 - Receipt history :: Every receipt file under =.sucoder/wiki/receipts/= at the base, with the commit that added it.
   Receipts removed by a withdrawal are no longer in the tree and so are not history.
-  More than 256 receipts or 4 MiB of receipts refuses planning, because a partial history cannot prove that support survives.
+  More than 256 receipts, a receipt over 4 MiB, or 32 MiB of receipts in all refuses planning, because a partial history cannot prove that support survives.
+  Until 2026-11-28 the total was also 4 MiB. The memory branch then held 1.58 MB of receipts, of which the fields planning keeps (outputs, references, inherited support, cited units, area records, corrections and set-aside rows) were 677 KB; the rest is audit record that planning reads and discards.
+  The allowance only refuses, so raising it changed no plan bytes, run identity or receipt digest.
 - Session notes :: Planning reads accepted notes from the private store. [[#organizer-inputs-v2][Version 2]] raised =max_note_bytes= from 64 to 256 KiB. [[#organizer-notes-v6][Version 6]] spends that allowance on individual items selected for the area. [[#organizer-set-aside-v8][Version 8]] also excludes items set aside in accepted receipts.
   The job directory holds a copy of each selected note and its review. Later reader progress cannot change a frozen job.
   Planning works with an empty selection before the first reader has written a note.

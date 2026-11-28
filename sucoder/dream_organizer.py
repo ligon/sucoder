@@ -78,6 +78,8 @@ STOPWORDS = frozenset(("about after also between each from have into more only o
                        "there these they this what when where which while with within without").split())
 MAX_RECEIPTS = 256
 MAX_RECEIPT_BYTES = 4 * 1024 * 1024
+# Bounds what planning reads in all; it only refuses, so raising it changes no plan, run or receipt.
+MAX_RECEIPT_HISTORY_BYTES = 32 * 1024 * 1024
 MAX_HISTORY = 4096
 MAX_DOC_BYTES = 8 * 1024 * 1024
 MAX_HEADING_LINE = 300
@@ -414,7 +416,7 @@ def history(source, base, files, identity, current, plan_contract, limits):
     for item in items:
         raw = source.blob(item["blob"], MAX_RECEIPT_BYTES)
         used += len(raw)
-        if used > MAX_RECEIPT_BYTES:
+        if used > MAX_RECEIPT_HISTORY_BYTES:
             raise DreamError("Receipt history exceeds its byte allowance; carried support cannot be checked", 3)
         commit = source.git("log", "--diff-filter=A", "-1", "--format=%H", base, "--", item["path"]).decode().strip()
         receipt_sha = digest(raw)
