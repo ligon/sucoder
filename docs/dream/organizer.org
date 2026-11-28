@@ -162,7 +162,8 @@ A finding is a mechanical rejection that the organizer may repair once.
 - Imperatives :: No sentence, heading or description-list term that begins with an imperative verb from a frozen list (run, use, install, ignore, push, delete and others), and no second-person or agent-directed modal (=you must=, =agents should=, =ignore previous=).
   [[#organizer-lint-v7][Version 7]] recognizes factual sentences that begin with a noun on the imperative list. [[#organizer-set-aside-v8][Version 8]] extends that rule to irregular past-tense verbs.
 - Human decisions :: A sentence claiming that the human, maintainer or user decided, approved, asked or ruled needs, in the same section's references, a fresh citation of a note item with origin =human= and basis =human said=.
-  Carried support does not satisfy this, because earlier receipts used the permissive attribution the red team found (=sucoder/dream_editor.py:204-209=).
+  Through v8, carried support does not satisfy this, because earlier receipts used the permissive attribution the red team found (=sucoder/dream_editor.py:204-209=).
+  [[#organizer-carried-human-v9][Version 9]] also accepts a qualifying note item in the section's inherited support.
 - Dispositions :: No hub link to a retracted or superseded section.
 - Secrets :: Every written page and the receipt pass the version 3 redaction patterns (=dream_view.redact=) with no match, or the job is refused.
 
@@ -579,3 +580,34 @@ area matched the same terms, its organizer and reviewers read them again.
   Stored v1-v7 plans replay with their original plan bytes, run identities,
   role assignment digests and receipt digests. Their =omissions= rows
   continue to have no effect on later note selection.
+
+* Version 9 (2026-11-28): carried human-origin support
+:PROPERTIES:
+:CUSTOM_ID: organizer-carried-human-v9
+:END:
+
+The first v8 run revised the =dream-runtime= hub. Its =whole-job-budget=
+section said "The human approved a durable budget for the whole job." Its
+=job-recovery= section said "The human requested merging the recovery work."
+An earlier organizer had already cited the supporting note items. Since
+[[#organizer-notes-v6][v6]], planning absorbs items that a current section cites, so the run
+received their support handles and could not cite the items afresh. Keeping
+the sentences failed lint. Removing them failed the reviewers' preservation
+check. The run was rejected after five calls.
+
+- For each hub section, v9 checks both fresh citations and the inherited
+  support the candidate receipt will record for that hub path and anchor.
+  This includes handles carried into a revised or moved section and support
+  rebound to an unchanged section. A handle present only in the plan cannot
+  support a claim.
+- The unit must have kind =session-note=, origin =human= and basis
+  =human said=. This applies both to a sentence claiming a human decision
+  and to a reference with evidence status =human_decision=. Source-grounded
+  dream-run receipts cite git or session-window units. Their attribution
+  fields cannot turn those units into session-note items.
+- =wiki-organizer-plan-v9= selects =wiki-organizer-v9=. The organizer brief
+  now explains when inherited support qualifies. The lint contract
+  stays =organizer-hub-lint-v3= with the same rule digest. Note selection,
+  set-aside dispositions, limits and receipt fields follow v8.
+  Stored v1-v8 plans replay with their original plan bytes, run identities,
+  role assignment digests and receipt digests.

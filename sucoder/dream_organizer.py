@@ -45,13 +45,17 @@ CONTRACT_V7 = "wiki-organizer-v7"
 PLAN_CONTRACT_V7 = "wiki-organizer-plan-v7"
 CONTRACT_V8 = "wiki-organizer-v8"
 PLAN_CONTRACT_V8 = "wiki-organizer-plan-v8"
+CONTRACT_V9 = "wiki-organizer-v9"
+PLAN_CONTRACT_V9 = "wiki-organizer-plan-v9"
 ORGANIZER_CONTRACTS_V6 = (CONTRACT, CONTRACT_V2, CONTRACT_V3, CONTRACT_V4, CONTRACT_V5, CONTRACT_V6)
 ORGANIZER_CONTRACTS_V7 = ORGANIZER_CONTRACTS_V6 + (CONTRACT_V7,)
 ORGANIZER_CONTRACTS_V8 = ORGANIZER_CONTRACTS_V7 + (CONTRACT_V8,)
+ORGANIZER_CONTRACTS_V9 = ORGANIZER_CONTRACTS_V8 + (CONTRACT_V9,)
 GENERATIONS = {PLAN_CONTRACT: (CONTRACT, SUPPORT_CONTRACT), PLAN_CONTRACT_V2: (CONTRACT_V2, SUPPORT_CONTRACT_V2),
                PLAN_CONTRACT_V3: (CONTRACT_V3, SUPPORT_CONTRACT_V2), PLAN_CONTRACT_V4: (CONTRACT_V4, SUPPORT_CONTRACT_V2),
                PLAN_CONTRACT_V5: (CONTRACT_V5, SUPPORT_CONTRACT_V2), PLAN_CONTRACT_V6: (CONTRACT_V6, SUPPORT_CONTRACT_V2),
-               PLAN_CONTRACT_V7: (CONTRACT_V7, SUPPORT_CONTRACT_V2), PLAN_CONTRACT_V8: (CONTRACT_V8, SUPPORT_CONTRACT_V2)}
+               PLAN_CONTRACT_V7: (CONTRACT_V7, SUPPORT_CONTRACT_V2), PLAN_CONTRACT_V8: (CONTRACT_V8, SUPPORT_CONTRACT_V2),
+               PLAN_CONTRACT_V9: (CONTRACT_V9, SUPPORT_CONTRACT_V2)}
 INDEX_CONTRACT = "organizer-index-v1"
 INDEX_CONTRACT_V2 = "organizer-index-v2"
 LINT_CONTRACT = "organizer-hub-lint-v1"
@@ -73,6 +77,7 @@ LIMITS_V5 = dict(LIMITS_V4, max_repairs=3, max_role_invocations=12)
 LIMITS_V6 = dict(LIMITS_V5)
 LIMITS_V7 = dict(LIMITS_V6)
 LIMITS_V8 = dict(LIMITS_V7)
+LIMITS_V9 = dict(LIMITS_V8)
 NOTE_TERM = re.compile(r"[a-z0-9 ._/-]{2,40}")
 STOPWORDS = frozenset(("about after also between each from have into more only over such than that their them then "
                        "there these they this what when where which while with within without").split())
@@ -203,7 +208,7 @@ def schema(role, max_carried=32, contract=CONTRACT):
                                                               supported=YES, reason=TEXT)), 32),
             retraction_checks=array_schema(object_schema(dict(path=TEXT, target=TEXT, supported=YES, reason=TEXT)), 16))
     else:
-        change = dict(path=TEXT, reason=TEXT) if contract in (CONTRACT_V5, CONTRACT_V6, CONTRACT_V7, CONTRACT_V8) else dict(path=TEXT, before_sha256=TEXT, reason=TEXT)
+        change = dict(path=TEXT, reason=TEXT) if contract in (CONTRACT_V5, CONTRACT_V6, CONTRACT_V7, CONTRACT_V8, CONTRACT_V9) else dict(path=TEXT, before_sha256=TEXT, reason=TEXT)
         fields.update(
             pages=array_schema(object_schema(dict(path=TEXT, content=dict(type="string", maxLength=65536))), 8),
             changes=array_schema(object_schema(change), 8),
@@ -216,7 +221,7 @@ def schema(role, max_carried=32, contract=CONTRACT):
             retractions=array_schema(object_schema(dict(path=TEXT, target=TEXT,
                 disposition=dict(type="string", enum=["retracted", "superseded"]), superseded_by=TEXT, reason=TEXT,
                 evidence=array_schema(QUOTE, 8))), 16))
-        if contract == CONTRACT_V8:
+        if contract in (CONTRACT_V8, CONTRACT_V9):
             fields["set_aside"] = array_schema(object_schema(dict(note_id=TEXT, item=dict(type="integer", minimum=0),
                 reason_kind=dict(type="string", enum=["transient", "duplicate", "superseded", "unrelated"]), reason=TEXT)), 128)
         else:
@@ -409,7 +414,7 @@ def history(source, base, files, identity, current, plan_contract, limits):
         PLAN_CONTRACT_V4: (CONTRACT, CONTRACT_V2, CONTRACT_V3, CONTRACT_V4),
         PLAN_CONTRACT_V5: (CONTRACT, CONTRACT_V2, CONTRACT_V3, CONTRACT_V4, CONTRACT_V5),
         PLAN_CONTRACT_V6: ORGANIZER_CONTRACTS_V6, PLAN_CONTRACT_V7: ORGANIZER_CONTRACTS_V7,
-        PLAN_CONTRACT_V8: ORGANIZER_CONTRACTS_V8,
+        PLAN_CONTRACT_V8: ORGANIZER_CONTRACTS_V8, PLAN_CONTRACT_V9: ORGANIZER_CONTRACTS_V9,
     }[plan_contract]
     now = {path: own_texts(text) for path, text in current.items()}
     receipts, catalog, areas, used = [], {}, {}, 0
@@ -450,7 +455,7 @@ def history(source, base, files, identity, current, plan_contract, limits):
                 continue
             evidence = [path, target, unit, start, end]
             locator = {}
-            if plan_contract in (PLAN_CONTRACT_V4, PLAN_CONTRACT_V5, PLAN_CONTRACT_V6, PLAN_CONTRACT_V7, PLAN_CONTRACT_V8) and unit.get("kind") == "session-note" and "field" in citation:
+            if plan_contract in (PLAN_CONTRACT_V4, PLAN_CONTRACT_V5, PLAN_CONTRACT_V6, PLAN_CONTRACT_V7, PLAN_CONTRACT_V8, PLAN_CONTRACT_V9) and unit.get("kind") == "session-note" and "field" in citation:
                 locator = {key: citation[key] for key in ("field", "quote_index", "sha256") if key in citation}
                 if locator["field"] == "quotes":
                     # Equal offsets in different support quotes identify distinct evidence.
@@ -471,7 +476,7 @@ def history(source, base, files, identity, current, plan_contract, limits):
     support = sorted(catalog.values(), key=lambda row: (row["path"], row["target"], row["handle"]))
     # v7 bounds the compact rows the roles receive, as v6 does for note items; the plan allowance bounds the rest.
     measured = ([_delivered_support(row, GENERATIONS[plan_contract][0]) for row in support]
-                if plan_contract in (PLAN_CONTRACT_V7, PLAN_CONTRACT_V8) else support)
+                if plan_contract in (PLAN_CONTRACT_V7, PLAN_CONTRACT_V8, PLAN_CONTRACT_V9) else support)
     if len(canonical(measured)) > limits["max_support_bytes"]:
         raise DreamError("Receipt-backed support exceeds max_support_bytes", 3)
     return receipts, support, [record for _, record in sorted(areas.values(), key=lambda pair: pair[1]["id"])]
@@ -612,7 +617,7 @@ def _absorbed_items(source, identity, receipts, support, organizer_contracts):
                     if isinstance(row, dict) and row.get("disposition") in ("applied", "declined"):
                         add(row)
             set_aside = receipt.get("set_aside", [])
-            if receipt["contract"] == CONTRACT_V8 and isinstance(set_aside, list):
+            if receipt["contract"] in (CONTRACT_V8, CONTRACT_V9) and isinstance(set_aside, list):
                 for row in set_aside:
                     add(row)
     return absorbed
@@ -695,7 +700,7 @@ def plan(config, mirror, area, *, title=None, group=None, summary=None, project=
     if registry["provisional"]:
         raise DreamError("Organizer jobs need the memory registry's accepted repository_uuid", 3)
     identity = registry["repository_uuid"]
-    limits = dict(LIMITS_V8)
+    limits = dict(LIMITS_V9)
     files = _tree(source, base)
     pages, texts, used = [], {}, 0
     for item in files:
@@ -707,7 +712,7 @@ def plan(config, mirror, area, *, title=None, group=None, summary=None, project=
             raise DreamError("Active wiki pages exceed max_prior_bytes", 3)
         texts[item["path"]] = raw.decode("utf-8")
         pages.append(dict(path=item["path"], blob=item["blob"], sha256=digest(raw)))
-    receipts, support, areas = history(source, base, files, identity, texts, PLAN_CONTRACT_V8, limits)
+    receipts, support, areas = history(source, base, files, identity, texts, PLAN_CONTRACT_V9, limits)
     record = _area(area, title, group, summary, areas)
     note_terms = _note_terms(record, terms)
     listing = dream.project_files(source, project)
@@ -715,7 +720,7 @@ def plan(config, mirror, area, *, title=None, group=None, summary=None, project=
         raise DreamError("The project file listing exceeds its allowance", 3)
     docs, docs_omitted = _docs(source, listing, limits["max_heading_bytes"])
     rows = _accepted_notes(config, source, base, identity) if notes else []
-    absorbed = _absorbed_items(source, identity, receipts, support, ORGANIZER_CONTRACTS_V8) if rows else set()
+    absorbed = _absorbed_items(source, identity, receipts, support, ORGANIZER_CONTRACTS_V9) if rows else set()
     selected, notes_omitted, counts = _notes(rows, note_terms, absorbed, limits["max_note_bytes"])
     settings = config.mirrors[mirror].dream or config.dream
     records = [r for r in areas if r["id"] != area and r["hub"] in texts] + [record]
@@ -723,7 +728,7 @@ def plan(config, mirror, area, *, title=None, group=None, summary=None, project=
     if minimum_size > settings.inject_bytes:
         raise DreamError("The area records alone exceed dream.inject_bytes; shorten the summaries or raise the cap")
     stamp = now or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    value = dict(schema_version=1, operation="organizer_plan", contract=PLAN_CONTRACT_V8, state="planned",
+    value = dict(schema_version=1, operation="organizer_plan", contract=PLAN_CONTRACT_V9, state="planned",
         repository=mirror, repository_path=str(source.path), repository_uuid=identity,
         integration_ref=ref, base_commit=base, publication="in_place",
         prior_wiki=dict(files=files, pages=pages), receipts=receipts, support=support, areas=areas, area=record,
@@ -791,7 +796,7 @@ def _job(config, plan_path):
 def _load(fd, identity, mirror):
     value = dream._json(dream_run._read(fd, "plan.json", dream_run.MAX_PLAN_BYTES))
     try:
-        extra = ("note_terms", "note_selection") if value.get("contract") in (PLAN_CONTRACT_V6, PLAN_CONTRACT_V7, PLAN_CONTRACT_V8) else ()
+        extra = ("note_terms", "note_selection") if value.get("contract") in (PLAN_CONTRACT_V6, PLAN_CONTRACT_V7, PLAN_CONTRACT_V8, PLAN_CONTRACT_V9) else ()
         dream._object(value, ("schema_version", "operation", "contract", "state", "repository", "repository_path",
             "repository_uuid", "integration_ref", "base_commit", "publication", "prior_wiki", "receipts", "support",
             "areas", "area", "project", "docs", "docs_omitted", "notes", "notes_omitted", "limits", "inject_bytes",
@@ -863,9 +868,9 @@ def frozen(source, plan, fd):
             source_id=digest(canonical([plan["repository_uuid"], "git", doc["path"]])), repository=plan["repository"],
             repository_uuid=plan["repository_uuid"], commit=doc["commit"], blob=doc["blob"], path=doc["path"],
             sha256=doc["sha256"]))
-    v6 = plan["contract"] in (PLAN_CONTRACT_V6, PLAN_CONTRACT_V7, PLAN_CONTRACT_V8)
-    organizer_contracts = {PLAN_CONTRACT_V7: ORGANIZER_CONTRACTS_V7, PLAN_CONTRACT_V8: ORGANIZER_CONTRACTS_V8}.get(
-        plan["contract"], ORGANIZER_CONTRACTS_V6)
+    v6 = plan["contract"] in (PLAN_CONTRACT_V6, PLAN_CONTRACT_V7, PLAN_CONTRACT_V8, PLAN_CONTRACT_V9)
+    organizer_contracts = {PLAN_CONTRACT_V7: ORGANIZER_CONTRACTS_V7, PLAN_CONTRACT_V8: ORGANIZER_CONTRACTS_V8,
+                           PLAN_CONTRACT_V9: ORGANIZER_CONTRACTS_V9}.get(plan["contract"], ORGANIZER_CONTRACTS_V6)
     absorbed = _absorbed_items(source, plan["repository_uuid"], receipts, support, organizer_contracts) if v6 and plan["notes"] else set()
     note_bytes = 0
     for meta in plan["notes"]:
@@ -1263,11 +1268,12 @@ class Organizer:
         self.contract, self.support_contract = GENERATIONS[plan["contract"]]
         self.lint_contract, self.lint_rules = {
             CONTRACT_V7: (LINT_CONTRACT_V2, LINT_RULES_V2), CONTRACT_V8: (LINT_CONTRACT_V3, LINT_RULES_V3),
+            CONTRACT_V9: (LINT_CONTRACT_V3, LINT_RULES_V3),
         }.get(self.contract, (LINT_CONTRACT, LINT_RULES))
-        self.index_contract = INDEX_CONTRACT_V2 if self.contract in (CONTRACT_V4, CONTRACT_V5, CONTRACT_V6, CONTRACT_V7, CONTRACT_V8) else INDEX_CONTRACT
-        v5_editing = self.contract in (CONTRACT_V5, CONTRACT_V6, CONTRACT_V7, CONTRACT_V8)
+        self.index_contract = INDEX_CONTRACT_V2 if self.contract in (CONTRACT_V4, CONTRACT_V5, CONTRACT_V6, CONTRACT_V7, CONTRACT_V8, CONTRACT_V9) else INDEX_CONTRACT
+        v5_editing = self.contract in (CONTRACT_V5, CONTRACT_V6, CONTRACT_V7, CONTRACT_V8, CONTRACT_V9)
         self.editing = {CONTRACT_V4: EDITING_V4, CONTRACT_V5: EDITING_V5, CONTRACT_V6: EDITING_V5,
-                        CONTRACT_V7: EDITING_V5, CONTRACT_V8: EDITING_V5}.get(self.contract, EDITING)
+                        CONTRACT_V7: EDITING_V5, CONTRACT_V8: EDITING_V5, CONTRACT_V9: EDITING_V5}.get(self.contract, EDITING)
         author_options = dream_native.effort_fields(author[0], effort)
         cross_options = dream_native.effort_fields(cross[0], cross_effort)
         self.options = dict(author_options)
@@ -1278,18 +1284,21 @@ class Organizer:
         if not cross_family:
             self.options["cross_brief"] = SAME_FAMILY_BRIEF
         self.briefs = BRIEFS if cross_family else SAME_FAMILY_BRIEFS
-        if self.contract in (CONTRACT_V3, CONTRACT_V4, CONTRACT_V5, CONTRACT_V6, CONTRACT_V7, CONTRACT_V8):
+        if self.contract in (CONTRACT_V3, CONTRACT_V4, CONTRACT_V5, CONTRACT_V6, CONTRACT_V7, CONTRACT_V8, CONTRACT_V9):
             citations = CITATIONS_V5 if v5_editing else CITATIONS_V3
             author_brief = self.briefs["organizer"].replace(CITATIONS_V1, citations)
             if v5_editing:
                 author_brief = author_brief.replace(PRESERVATION_V1, PRESERVATION_V5)
+            if self.contract == CONTRACT_V9:
+                author_brief = author_brief.replace("human and basis human said.",
+                    "human and basis human said or carries support whose unit is such an item.")
             self.briefs = dict(self.briefs, organizer=author_brief, repair=self.briefs["repair"] + " " + citations)
         if self.index_contract == INDEX_CONTRACT_V2:
             extra = BRIEF_V4 + BRIEF_V5 if v5_editing else BRIEF_V4
             self.briefs = {role: brief + extra for role, brief in self.briefs.items()}
-        if self.contract in (CONTRACT_V6, CONTRACT_V7, CONTRACT_V8):
+        if self.contract in (CONTRACT_V6, CONTRACT_V7, CONTRACT_V8, CONTRACT_V9):
             self.briefs["organizer"] += NOTES_V6
-        if self.contract == CONTRACT_V8:
+        if self.contract in (CONTRACT_V8, CONTRACT_V9):
             self.briefs["organizer"] += SET_ASIDE_V8
             for role in REVIEWERS:
                 self.briefs[role] += REVIEW_SET_ASIDE_V8
@@ -1324,12 +1333,12 @@ class Organizer:
                          own_sha256=digest(text[row.start:row.own_end].encode()), support=handles.get((path, row.target), []))
                     for row in sections(text) if row.target]
             prior.append(dict(path=path, content=text, sha256=digest(text.encode()), sections=rows))
-        extra = dict(note_terms=self.plan["note_terms"]) if self.contract in (CONTRACT_V6, CONTRACT_V7, CONTRACT_V8) else {}
+        extra = dict(note_terms=self.plan["note_terms"]) if self.contract in (CONTRACT_V6, CONTRACT_V7, CONTRACT_V8, CONTRACT_V9) else {}
         return dict(contract=self.contract, area=self.area, editing=self.editing, timestamp=self.plan["created_at"], prior=prior,
             support=[_delivered_support(row, self.contract) for row in data.support],
             sources=[data.units[key] for key in sorted(data.units)],
             omitted=dict(docs=self.plan["docs_omitted"],
-                         notes=self.plan["note_selection"] if self.contract in (CONTRACT_V6, CONTRACT_V7, CONTRACT_V8) else self.plan["notes_omitted"]),
+                         notes=self.plan["note_selection"] if self.contract in (CONTRACT_V6, CONTRACT_V7, CONTRACT_V8, CONTRACT_V9) else self.plan["notes_omitted"]),
             index=dict(contract=self.index_contract, inject_bytes=self.plan["inject_bytes"],
                        areas=[record for record in data.records if record["id"] != self.area["id"]]), **extra)
 
@@ -1338,11 +1347,11 @@ class Organizer:
         found = data.resolve.get(unit_id)
         if found is None:
             raise DreamError("A citation names an undelivered unit: " + str(unit_id)[:80])
-        if self.contract in (CONTRACT_V4, CONTRACT_V5, CONTRACT_V6, CONTRACT_V7, CONTRACT_V8) and "rows" not in found:
+        if self.contract in (CONTRACT_V4, CONTRACT_V5, CONTRACT_V6, CONTRACT_V7, CONTRACT_V8, CONTRACT_V9) and "rows" not in found:
             return _note_citation(unit_id, data.units[unit_id], quote)
         encoded = quote.encode()
         if "rows" in found:
-            if self.contract in (CONTRACT_V3, CONTRACT_V4, CONTRACT_V5, CONTRACT_V6, CONTRACT_V7, CONTRACT_V8):
+            if self.contract in (CONTRACT_V3, CONTRACT_V4, CONTRACT_V5, CONTRACT_V6, CONTRACT_V7, CONTRACT_V8, CONTRACT_V9):
                 return _heading_citation(unit_id, found["rows"], quote)
             hits = [(row, row[3].find(quote)) for row in found["rows"] if quote and quote in row[3]]
             if len(hits) != 1 or hits[0][0][3].count(quote) != 1:
@@ -1359,7 +1368,7 @@ class Organizer:
     def materialize(self, data, proposal):
         """Apply the proposal and every coordinator-owned change, then check it all mechanically."""
         prior, hub, title, date = data.prior, self.area["hub"], self.area["title"], self.plan["created_at"][:10]
-        collect = self.contract in (CONTRACT_V3, CONTRACT_V4, CONTRACT_V5, CONTRACT_V6, CONTRACT_V7, CONTRACT_V8)
+        collect = self.contract in (CONTRACT_V3, CONTRACT_V4, CONTRACT_V5, CONTRACT_V6, CONTRACT_V7, CONTRACT_V8, CONTRACT_V9)
         problems = []
 
         def reject(message, path="", target=""):
@@ -1402,7 +1411,7 @@ class Organizer:
             path = change["path"]
             if path in changes or path not in authored:
                 reject("Each authored page needs exactly one change disposition", path)
-            if self.contract in (CONTRACT_V5, CONTRACT_V6, CONTRACT_V7, CONTRACT_V8):
+            if self.contract in (CONTRACT_V5, CONTRACT_V6, CONTRACT_V7, CONTRACT_V8, CONTRACT_V9):
                 if not change["reason"].strip():
                     reject("A change must give a reason: " + path[:120], path)
             elif change["before_sha256"] != (digest(prior[path].encode()) if path in prior else "") or not change["reason"].strip():
@@ -1619,9 +1628,14 @@ class Organizer:
                             own_sha256=row["own_sha256"], handle=row["handle"], receipt_sha256=row["receipt_sha256"]))
                    for path in sorted(pages) if path not in (INDEX, SETTINGS)
                    for row in data.support if row["path"] == path and after.get(path, {}).get(row["target"]) == row["own_sha256"]]
+        def human_note(unit):
+            return unit.get("kind") == "session-note" and unit.get("origin") == "human" and unit.get("basis") == "human said"
+
         human = {ref["target"] for ref in result["fresh"] if ref["path"] == hub and any(
-            data.units[c["unit_id"]]["kind"] == "session-note" and data.units[c["unit_id"]]["origin"] == "human" and
-            data.units[c["unit_id"]]["basis"] == "human said" for c in ref["citations"])}
+            human_note(data.units[c["unit_id"]]) for c in ref["citations"])}
+        if self.contract == CONTRACT_V9:
+            human.update(row["target"] for row in result["carried"] + rebound if row["path"] == hub and any(
+                human_note(c["unit"]) for c in row["citations"]))
         statuses = {ref["target"]: ref["evidence_status"] for ref in proposal["references"] if ref["path"] == hub}
         findings = []
         if not collect or hub in pages:
@@ -1651,7 +1665,7 @@ class Organizer:
                 if unit_id not in cited.get(place, set()):
                     reject("An applied correction must revise " + "::#".join(place) + " and cite " + unit_id, place[0])
             corrections.append(dict(item, unit_id=unit_id))
-        if self.contract == CONTRACT_V8:
+        if self.contract in (CONTRACT_V8, CONTRACT_V9):
             _check_set_aside(data.units, proposal, reject)
         else:
             for omission in proposal["omissions"]:
@@ -1698,7 +1712,7 @@ class Organizer:
                     break
             if repair >= limit:
                 messages = "; ".join(f["message"] for f in findings)
-                if self.contract in (CONTRACT_V3, CONTRACT_V4, CONTRACT_V5, CONTRACT_V6, CONTRACT_V7, CONTRACT_V8) and len(messages) > 4096:
+                if self.contract in (CONTRACT_V3, CONTRACT_V4, CONTRACT_V5, CONTRACT_V6, CONTRACT_V7, CONTRACT_V8, CONTRACT_V9) and len(messages) > 4096:
                     suffix = "... (" + str(len(findings)) + " findings total)"
                     messages = messages[:4096 - len(suffix)] + suffix
                 raise DreamError("Organizer generation did not pass mechanical and independent review: " +
@@ -1707,7 +1721,7 @@ class Organizer:
         return candidate.pages, self.receipt(data, candidate, review, cross)
 
     def receipt(self, data, candidate, review, cross):
-        note_keys = ("note_id", "review_sha256", "items") if self.contract in (CONTRACT_V6, CONTRACT_V7, CONTRACT_V8) else ("note_id", "review_sha256")
+        note_keys = ("note_id", "review_sha256", "items") if self.contract in (CONTRACT_V6, CONTRACT_V7, CONTRACT_V8, CONTRACT_V9) else ("note_id", "review_sha256")
         receipt = dict(schema_version=1, contract=self.contract, run_id=self.run_id, plan_id=self.plan["plan_id"],
             repository_uuid=self.plan["repository_uuid"], base_commit=self.plan["base_commit"],
             harness=self.author.harness, model=self.author.model, native_version=self.author.version,
@@ -1733,9 +1747,9 @@ class Organizer:
             review=review, cross_review=cross, assignments=self.traces,
             units=[candidate.units[key] for key in sorted(candidate.units)],
             usage=dict(role_invocations=len(self.traces), native=self.usage, tokens=None, currency=None), **self.options)
-        disposition = "set_aside" if self.contract == CONTRACT_V8 else "omissions"
+        disposition = "set_aside" if self.contract in (CONTRACT_V8, CONTRACT_V9) else "omissions"
         receipt[disposition] = candidate.proposal[disposition]
-        if self.contract in (CONTRACT_V6, CONTRACT_V7, CONTRACT_V8):
+        if self.contract in (CONTRACT_V6, CONTRACT_V7, CONTRACT_V8, CONTRACT_V9):
             # Per-item omission lists stay in the private plan; the published receipt keeps the counts.
             receipt.update(note_terms=self.plan["note_terms"], note_selection=self.plan["note_selection"])
         dream_support.check_receipt(receipt)
@@ -1805,7 +1819,7 @@ def status(config, mirror, plan_path, run_id=None):
         specs = sorted(name[len("organizer-"):-len("-spec.json")] for name in os.listdir(fd)
                        if re.fullmatch(r"organizer-[0-9a-f]{64}-spec\.json", name))
         base = dict(schema_version=1, operation="organizer_status", plan_id=plan["plan_id"], area=plan["area"]["id"])
-        if plan["contract"] in (PLAN_CONTRACT_V6, PLAN_CONTRACT_V7, PLAN_CONTRACT_V8):
+        if plan["contract"] in (PLAN_CONTRACT_V6, PLAN_CONTRACT_V7, PLAN_CONTRACT_V8, PLAN_CONTRACT_V9):
             base["note_selection"] = plan["note_selection"]
         if run_id is None:
             if not specs:
