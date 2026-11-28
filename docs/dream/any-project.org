@@ -37,7 +37,10 @@ The measurements below were taken that day on vantage, against project =3cd5fe3=
 - The human's account :: The agent account cannot read =/home/ligon/.claude/projects= (mode 0770, group =ligon=) and can read =/home/ligon/.codex/sessions= (mode 2770, group =coder=).
   =coder= may run =/usr/local/bin/sucoder relay *= as =ligon= without a password; the relay has five subcommands (=capabilities=, =sessions=, =message=, =peek=, =attention=), each with a fixed set of options.
 - The relay's code is writable by the agent :: =/usr/local/bin/sucoder= is =/opt/sucoder/bin/sucoder=, an editable install of =/home/ligon/Projects/SuCoder=, where 33 of 98 Python files, =sucoder/cli.py= among them, are mode 0660 group =coder=.
-  The README requires that the relay command not be writable by =coder=; through the editable source it is.
+  The README requires that the relay command not be writable by =coder=; through the editable source it was.
+  Thirteen bytecode files in the checkout's =__pycache__= were also owned by =coder=, written when the agent ran the installed CLI; Python loads a cached file whose header matches its source, so they were a second way in.
+  The human removed both the same day: after the fix nothing in the checkout is owned by or writable by =coder=.
+  Pulls or new cache directories under a umask of 0007 would reopen it.
 - Intent in the history :: SuCoder's =main= has 969 commits, 370 of them on the first-parent line; its 169 merges carry the pull request's title and never its description.
 - Evidence the organizer can use :: Session notes, the wiki and its carried support, the project's file listing, and the heading lines of =README.org= and =docs/=.
   It reads no code and no document body, so a reason recorded in a design note reaches it only through a session that quoted it.
@@ -143,7 +146,8 @@ Code is not read; its intent is, from sessions, commit messages, pull-request de
 :CUSTOM_ID: safety
 :END:
 
-- First, the relay's code must stop being writable by =coder=: make =~/Projects/SuCoder= not group-writable now, and before any new relay subcommand have =session_relay.command= run a non-editable install in a root-owned prefix.
+- The relay's code must not be writable by =coder=.
+  The human closed the immediate exposure on 2026-11-28; before any new relay subcommand, =session_relay.command= should run a non-editable install in a root-owned prefix, so that no later pull or cache directory in the human's checkout is on the privileged path.
 - Notes from every source stay in the agent account's private store, mode 0600, and reach the wiki only through the organizer's two reviewers.
 - Cluster transcripts in the archive are as private as the store; the archive is mode 0700 and never published.
 - Coordinator and cluster sessions can mention other projects and people; the reader brief confines items to the reading mirror's project, and both reviewers see every quotation the organizer cites.
@@ -154,7 +158,7 @@ Code is not read; its intent is, from sessions, commit messages, pull-request de
 :CUSTOM_ID: slices
 :END:
 
-0. Safety and one writer :: The relay permission fix (the human's), and the =dream run= guard.
+0. Safety and one writer :: A non-editable install for the relay (the immediate permission fix is done), and the =dream run= guard.
 1. Every session of a mirror :: The workspace list, Codex discovery over it, and prefix reading of large sessions.
 2. Bootstrap and adoption :: =dream init=, adoption of LSMS_Library's memory, and first organizer areas for a vantage-only project such as Emu-GMM.
 3. Other hosts :: The Savio pull (or remote rendering) and an LSMS_Library pilot.
