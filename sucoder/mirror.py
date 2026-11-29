@@ -13,7 +13,7 @@ import shlex
 import shutil
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Mapping, NamedTuple, NoReturn, Optional, Sequence, Tuple
 
@@ -3835,6 +3835,7 @@ class MirrorManager:
         codex_state_from: Optional[str] = None,
         codex_state_fresh: bool = False,
         codex_state_unattended: bool = False,
+        project_private_home: bool = False,
         replace_job: Optional[int] = None,
         detached: bool = False,
     ) -> int:
@@ -3949,6 +3950,7 @@ class MirrorManager:
         self._auth_helper_path: Optional[str] = None
         if (
             auth_mode == "subscription"
+            and not project_private_home
             and self._detected_agent_type == AgentType.CODEX
             and not ctx.is_remote  # a remote target has its own CODEX_HOME
         ):
@@ -4018,6 +4020,10 @@ class MirrorManager:
             ctx, restore=codex_state_from, fresh=codex_state_fresh, unattended=codex_state_unattended,
             remote_control=remote_enabled or self._service_launch is not None,
         )
+        if project_private_home:
+            if state is None or not state.remote_control or ctx.is_remote:
+                raise MirrorError("A private project home requires a local managed Codex remote-control launch.")
+            state = replace(state, temporary_local_root=False)
         self._log_codex_state_placement(ctx, state)
         # What a renewal must know to replace this managed owner with its
         # own history: the command and model as this launch received them
@@ -4181,6 +4187,7 @@ class MirrorManager:
                 selected_mode = remote_mode if remote_enabled and remote_mode is not None else "server"
                 command = build_remote_command(command, selected_mode,
                                                instructions=instructions,
+                                               project_client=project_private_home,
                                                legacy_service=self._service_launch is not None)
             except ValueError as exc:
                 raise MirrorError(str(exc)) from exc
@@ -4197,6 +4204,10 @@ class MirrorManager:
             # root at run time, substitutes the placeholder, verifies
             # placement, replicates rollouts and captures generations under
             # the durable root; it refuses rather than fall back.
+            remote_helper = self._stage_codex_remote_helper(ctx) if state.remote_control else None
+            project_login = None
+            if project_private_home and remote_helper:
+                project_login = self._wrap_with_nvm([self._target_python(ctx), remote_helper, "project-login", base_command[0]], launcher)
             command = _state_runner_command(
                 self._stage_codex_state_runner(ctx), state.scope, command,
                 durable_root=state.durable_root,
@@ -4205,7 +4216,8 @@ class MirrorManager:
                 restore=state.restore, fresh=state.fresh, unattended=state.unattended,
                 app_server=self._wrap_with_nvm(state_app_server, launcher) if state_app_server else None,
                 temporary_local_root=state.temporary_local_root,
-                remote_helper=self._stage_codex_remote_helper(ctx) if state.remote_control else None,
+                private_home=project_private_home,
+                remote_helper=remote_helper, project_login=project_login,
                 publish_run=state.remote_control,
                 python=self._target_python(ctx),
             )
@@ -5714,6 +5726,10 @@ class MirrorManager:
 
     def _render_flag_template(self, template: str, **values: str) -> List[str]:
         try:
+            if "path" in values or "paths" in values:
+                # The shell-like syntax belongs to the template. A path
+                # supplied by the filesystem is already one literal value.
+                return [word.format(**values) for word in shlex.split(template)]
             rendered = template.format(**values)
         except KeyError as exc:
             self.logger.warning("Missing placeholder %s while rendering flag template %s", exc, template)

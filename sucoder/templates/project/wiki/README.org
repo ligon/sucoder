@@ -1,0 +1,4 @@
+#+title: Project wiki
+
+Use this directory for the project's current understanding and references to supporting evidence.
+Record where the maintained wiki lives if another repository or memory branch publishes it.

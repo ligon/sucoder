@@ -293,6 +293,71 @@ enable forced publication or bypass initialization checks.
 Likewise =pull= exits non-zero when it could not read the mirror,
 instead of reporting =Pull complete.= after pulling nothing.
 
+** Local projects with several repositories
+
+Use =sucoder project NAME= to create or reopen a local Linux workspace shared by the agent and its Unix group.
+Setgid directories and a default POSIX ACL give the configured shared Unix group access to ordinary project files, including =project.yaml= and newly written handoffs.
+Project directories use mode =2770= and ordinary files use =0660=. Codex maintains owner-only runtime databases under =.sucoder-state/=.
+The harness starts in =~AGENT/projects/NAME_agent/=, where =AGENT= is the configured agent account.
+The project has its own Git history for instructions, skills, handoffs, prior-art ledgers, transcripts and wiki material.
+The source repositories are accessible by name from that directory.
+Each keeps its own working tree, commits and publication workflow.
+Use a standalone checkout for the agent project so its member links have private Git exclusions.
+A member can itself be a linked Git worktree.
+
+=sucoder project SuCoder= starts local Codex remote control with a persistent home for this project and host.
+Run it from the operator account; SuCoder switches to the configured agent account for project work.
+An explicit remote-control setting of =off= or an API-key launcher retains its configured behavior.
+=--no-private-home= selects the earlier launcher for one invocation.
+The runner keeps the active home and databases under =~AGENT/.sucoder-project-state/HOST/= and publishes database checkpoints and transcript replicas under the usual private state directory.
+On first launch it copies the agent account's Codex settings, named profile files and global instructions once.
+At an interactive first launch, complete Codex's device login in the browser; the same command continues into the session.
+The project keeps its own credentials through restarts.
+Reopen with the same project name to attach to its live server or start its successor.
+The terminal offers the most recent project conversation, the Codex picker and a fresh conversation.
+Press Enter to confirm continuation.
+With no terminal, reopening a live project reports its server status.
+Each new server receives its own relay identity.
+
+For example, initialize an agent project without starting a model:
+
+#+begin_src sh
+sucoder project Analysis --apply
+#+end_src
+
+Edit its =project.yaml= as the agent. A manifest for co-developing two existing mirror checkouts could read:
+
+#+begin_src yaml
+version: 1
+repos:
+  Analysis:
+    mirror: Analysis
+  DataTools:
+    mirror: DataTools
+#+end_src
+
+From inside the agent project run =sucoder project --apply=, or run =sucoder project Analysis --apply= by name.
+Use the named form when your shell is inside a linked member: its physical working directory belongs to that repository.
+Apply reads the working copy of the manifest, including uncommitted edits.
+Each member key is a single directory name. Use =mirror= for a configured mirror or an existing checkout by name under =mirror_root=.
+Use =url= in place of =mirror= to clone a member, for example =url: https://github.com/ligon/sucoder-skills.git= with the agent's own access.
+Unpinned URL members use a normal named checkout under the mirror root, which another project can reuse.
+An optional =commit= on either source pins a full Git commit ID. Quote the hash as a YAML string.
+Without a pin, the project follows that checkout's current branch and working edits.
+Apply leaves an existing working checkout at its current revision. A pin gets a separate detached checkout, and a dirty pinned checkout requires attention.
+
+Inspect the physical checkout with =readlink -f DataTools= and its work with =git -C DataTools status=.
+Change or remove a binding by editing the manifest and applying it again.
+SuCoder recognizes the links it installed and preserves the underlying repositories when a binding changes.
+A collision with an existing file, directory, or user-created link is reported for the caller to resolve.
+To reproduce a completed run while continuing development, record the member commits and any necessary uncommitted changes in a handoff.
+
+Start the session with =sucoder project Analysis=, or choose a harness and model with =-H= and =-m=.
+Relaunch a sandboxed harness after adding a member or changing its pin so it receives the new writable checkout paths.
+The harness and Git operations run as the agent account. Use a native harness login or other configuration available to that account; project launch does not switch to the human account to read a pass-backed API key.
+The project manifest is portable. Materialized links belong to this checkout.
+Creating a local project initializes its template in Git. Add a private publication remote separately if the project owner chooses one.
+
 ** Headless workers on Slurm
 
 =sucoder dispatch= lets a coordinating agent submit independent headless
@@ -1190,11 +1255,20 @@ snapshot rewritten in between is left alone.
 
 *** Messaging a running session
 
-Two agents working one mirror --- one in a job, one on the laptop ---
-have no channel to each other; on 2026-09-21 the only link was a human
-copying between terminals, and a wrong diagnosis was overturned only
-because of it.  =sucoder message= types a line into a running agent's
-session from wherever you are.
+A named message first looks on this host for a top-level conversation in the selected mirror or agent project, served by a SuCoder-managed Codex app server.
+For example, an agent can ask the local SuCoder project to acknowledge a handoff:
+
+#+begin_src shell
+sucoder message SuCoder "The local project is ready for review." --wait 30
+#+end_src
+
+The agent account delivers directly through the owned socket. The operator uses the configured agent account to access the same socket.
+An idle conversation receives a new turn; a busy conversation receives input for its current turn.
+Use =local:SuCoder_agent= to require a local recipient. If several top-level conversations match, the command lists their =local:THREAD-UUID@RUN-ID= addresses and asks you to select one. A thread UUID alone suffices when it is unique.
+A message sent from Codex includes the sender's exact thread address for a separate return message.
+The usual =REPLY <id>= convention also works with =--wait= and =peek --reply=.
+
+An unqualified name with no local match falls back to cluster discovery. Use =-T= to select a cluster directly.
 
 #+begin_src shell
 sucoder message LSMS_Library "ln001's Lustre client is wedged; read from dtn, stop repairing"
@@ -1206,7 +1280,7 @@ sucoder -T carleton-htc message LSMS_Library "..."          # one target, when a
 For a terminal agent stdin is the API and tmux owns it, so the line is
 =tmux send-keys= into the session's pane --- through =srun --overlap=
 for a job, where the tmux server lives inside the allocation, exactly
-as the pane probe reaches it.  Recipients are the sessions =sucoder
+as the pane probe reaches it.  Cluster recipients are the sessions =sucoder
 sessions= shows, enumerated from the scheduler and the login nodes, so
 a job whose record was lost can still be reached.
 
@@ -1312,7 +1386,7 @@ it.
 =peek= is the read half on its own, for looking at a session without
 sending anything; unlike =message= it will happily show a pane that is
 a bare shell.  Whether an agent acts on a message is still up to it.
-For a Codex remote-control service, =peek= shows server logs and =message= refuses terminal delivery, including with =--force=.
+For a cluster Codex remote-control service, =peek= shows server logs and =message= refuses terminal delivery, including with =--force=.
 Read and steer its chats through the connected Codex client.
 The cheaper half of the same fix is the bulletin,
 =~/.sucoder/bulletin.org= on the host the mirror lives on, which the

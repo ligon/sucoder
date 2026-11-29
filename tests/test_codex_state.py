@@ -40,7 +40,7 @@ SELECTOR = "0123456789abcdef0123456789abcdef/000412-0a1b2c3d"
 
 RUNNER = Path(codex_state.__file__).with_name("codex_state_runner.py")
 FAKE_CODEX = r'''#!/usr/bin/env python3
-import os, re, signal, sqlite3, sys, time
+import os, re, signal, sqlite3, subprocess, sys, time
 home = os.environ["CODEX_HOME"]
 sqlite_home = None
 for arg in sys.argv[1:]:
@@ -59,10 +59,14 @@ rollout.write('{"fake": 1}\n')
 rollout.flush()
 code = {"value": None}
 signal.signal(signal.SIGTERM, lambda s, f: code.update(value=37))
+worker = subprocess.Popen(["sleep", "60"]) if os.environ.get("FAKE_WITH_WORKER") else None
 sys.stdout.write("FAKE_READY\n")
 sys.stdout.flush()
 while code["value"] is None:
     time.sleep(0.05)
+if worker is not None:
+    worker.terminate()
+    worker.wait()
 sys.exit(code["value"])
 '''
 needs_bwrap = pytest.mark.skipif(not shutil.which("bwrap"), reason="bwrap not installed")
@@ -790,6 +794,24 @@ def _alive(script):
         except OSError:
             continue
     return found
+
+
+def test_private_home_signals_the_command_that_owns_the_store(home):
+    # A subprocess of Codex must not become the runner's SIGTERM target.
+    argv = [sys.executable, str(RUNNER), "--scope", home["scope"], "--durable-root", str(home["durable"]),
+            "--private-home", "--", sys.executable, str(home["fake"]), "-c", f'sqlite_home="{PLACEHOLDER}"']
+    proc = subprocess.Popen(argv, env=_env(home, FAKE_WITH_WORKER="1"), start_new_session=True, stderr=subprocess.PIPE, text=True)
+    try:
+        _, directory = _wait_state(home, {"placed"})
+        owner = json.loads((directory / "owner.json").read_text())
+        assert owner["private_home"] and owner["codex_home"] == str(directory / "home")
+        assert owner["bound"] == []
+        proc.terminate()
+        assert proc.wait(timeout=15) == 37, proc.stderr.read()
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=5)
 
 
 @needs_bwrap
