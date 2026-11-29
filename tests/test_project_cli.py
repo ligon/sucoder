@@ -122,6 +122,36 @@ def test_cross_account_enters_worker_before_project_io(tmp_path, monkeypatch):
         project_cli.run_project(config, None, "Foo", True, None, None, False)
 
 
+def test_project_server_gets_attention_hooks_from_operator_config(project_env, monkeypatch, tmp_path):
+    projects, _, _, cfg = project_env
+    account = pwd.getpwuid(os.geteuid())
+    raw = yaml.safe_load(cfg.read_text())
+    raw.update(attention={"hooks": True}, agent_launcher={
+        "command": ["codex"], "codex_remote_control": "server", "launch_mode": "exec",
+        "needs_yolo": False, "accepts_inline_prompt": False,
+    })
+    cfg.write_text(yaml.safe_dump(raw))
+    config = project_cli.load_config(cfg)
+    request = {"agent": account.pw_name, "human": "human", "home": str(Path.home()), "config": str(cfg),
+               "cwd": str(tmp_path), "digest": project_cli._config_digest(config),
+               "name": "Example", "apply": False, "model": None, "command": None}
+    monkeypatch.setenv("HOME", str(Path.home()))
+    monkeypatch.setattr(project_cli.sys, "argv", ["sucoder.project_cli", json.dumps(request)])
+    monkeypatch.setattr(project_cli, "project_state_root", lambda _home: tmp_path / "project-state")
+    monkeypatch.setattr(project_cli.MirrorManager, "_stage_codex_state_runner", lambda *_: "runner.py")
+    monkeypatch.setattr(project_cli.MirrorManager, "_stage_codex_remote_helper", lambda *_: "helper.py")
+    launches = []
+    monkeypatch.setattr(project_cli.MirrorManager, "_exec_agent",
+                        lambda self, command, cwd, env: launches.append((command, cwd)))
+    assert project_cli._agent_main() == 0
+    ((argv, cwd),) = launches
+    assert cwd == projects / "Example_agent"
+    assert "SUCODER_ATTENTION_KEY=Example_agent--local" in argv
+    size = argv.index("sucoder-codex-remote") + 2
+    server = argv[size + 1:size + 1 + int(argv[size])]
+    assert any(arg.startswith("hooks.Stop=") for arg in server)
+
+
 def test_worker_preserves_operator_config_paths_and_restores_agent_home(project_env, monkeypatch, tmp_path):
     _, _, _, cfg = project_env
     account = pwd.getpwuid(os.geteuid())

@@ -5293,9 +5293,9 @@ def _collect_attention(config, *, local_only: bool, warm_only: bool, logger, deb
     )
 
     def finish(found):
-        # Newest record per key; a Codex turn idle a minute is waiting (as
-        # Claude's own idle_prompt says); then live sessions with no record.
-        return mark_untracked(synthesize_idle_waits(merge_statuses(found), time.time()), live)
+        # Compare actual event times to live processes before advancing a
+        # Codex Stop timestamp for the synthesized idle wait.
+        return synthesize_idle_waits(mark_untracked(merge_statuses(found), live), time.time())
     from .sessions_report import group_targets_by_cluster, login_hosts_for
 
     statuses = []
@@ -5371,7 +5371,7 @@ def _collect_attention(config, *, local_only: bool, warm_only: bool, logger, deb
 
 def _attention_local_live(config, logger) -> list:
     """Agent sessions running on this host, from the process table."""
-    from .attention import AGENT_COMMANDS, local_live_sessions, scan_local_launches
+    from .attention import AGENT_COMMANDS, local_live_sessions, scan_local_launches, scan_local_project_servers
 
     try:
         entry = pwd.getpwnam(config.agent_user)
@@ -5394,9 +5394,11 @@ def _attention_local_live(config, logger) -> list:
         str(Path(config.mirror_root) / settings.mirror_dirname).rstrip("/"): name
         for name, settings in config.mirrors.items()
     }
-    return local_live_sessions(launches, mirror_paths=mirror_paths,
-                               mirror_root=str(config.mirror_root), agent_home=agent_home,
-                               host=socket.gethostname())
+    host = socket.gethostname()
+    return (local_live_sessions(launches, mirror_paths=mirror_paths,
+                                mirror_root=str(config.mirror_root), agent_home=agent_home, host=host)
+            + scan_local_project_servers(agent_user=config.agent_user, agent_uid=agent_uid,
+                                         agent_home=agent_home, host=host))
 
 
 def _write_attention_cache(path: Path, payload) -> None:
