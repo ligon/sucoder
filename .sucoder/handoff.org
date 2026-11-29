@@ -1,10 +1,16 @@
 #+TITLE: Reading and organizing the dream wiki
 #+DATE: 2026-11-28
-#+STATUS: READY -- organize the next areas from the uncited-note inventory, then read the unread Codex threads
+#+STATUS: READY -- merge organizer v10, take the human's answers on the any-project design, then slice 1
 #+AUTHOR: Sue
 #+PROPERTY: header-args :eval never-export :tangle no :results output :exports code
 
-* Current: organizer v6 and v7 and the first hubs, 2026-11-28
+* Current: organizer v8-v10 and dreaming any project, 2026-11-28 (evening)
+
+Start with the [[file:handoffs/2026-11-28-organizer-v8-v10-and-any-project.org][evening handoff]], which continues the morning one below.
+Organizer v8 (set-aside items, lint v3) and v9 (carried human-origin support) are merged, the receipt history allowance is 32 MiB, and seven hubs now cover 321 of the 698 accepted note items.
+The draft design for dreaming any project is PR 149 and awaits the human's answers; its first slice, the =dream run= guard, is PR 151 and awaits the human's go-ahead.
+
+* Organizer v6 and v7 and the first hubs, 2026-11-28 (morning)
 
 Start with the [[file:handoffs/2026-11-28-organizer-v6-v7.org][dated handoff]]; it and this section supersede operational statements in the sections below, which are now history.
 The [[file:../docs/dream/read-and-organize.org][reading-and-organizing design]]'s shared slice and its organizer and reader tracks are merged in a first form: the session-note store, the Claude and Codex session readers, and organizer generations v1-v7 (PRs 128-145).
