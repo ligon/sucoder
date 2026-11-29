@@ -1,10 +1,16 @@
 #+TITLE: Reading and organizing the dream wiki
 #+DATE: 2026-11-28
-#+STATUS: READY -- merge organizer v10, take the human's answers on the any-project design, then slice 1
+#+STATUS: PAUSED -- the human may rethink how this work is organized; see the 2026-11-29 status note
 #+AUTHOR: Sue
 #+PROPERTY: header-args :eval never-export :tangle no :results output :exports code
 
-* Current: organizer v8-v10 and dreaming any project, 2026-11-28 (evening)
+* Current: paused, 2026-11-29
+
+Start with the [[file:handoffs/2026-11-29-status.org][status note of 2026-11-29]].
+The human said: "I may want to rethink the organization of this a bit."
+Nothing is in flight: organizer v10 and the =dream run= guard are merged, seven hubs and fifteen topic pages cite 432 of the 698 accepted note items, and the any-project design (PR 149) awaits the human's answers to its open questions 1 and 3.
+
+* Organizer v8-v10 and dreaming any project, 2026-11-28 (evening)
 
 Start with the [[file:handoffs/2026-11-28-organizer-v8-v10-and-any-project.org][evening handoff]], which continues the morning one below.
 Organizer v8 (set-aside items, lint v3) and v9 (carried human-origin support) are merged, the receipt history allowance is 32 MiB, and seven hubs now cover 321 of the 698 accepted note items.
