@@ -65,7 +65,9 @@ Planning freezes every input; running reads only what the plan names and checks 
 A job writes exactly one hub, the area's own.
 It may also rewrite existing topic pages to apply corrections, and the coordinator rewrites the pages that lose sections and the index.
 It may not write other hubs, settings, archives or the index.
-One area keeps the change inside today's review sizes: the review sees every changed page whole, and the whole input stays within =max_consolidation_bytes= (512 KiB for organizer jobs).
+Each reviewer sees every changed page whole. The input must fit within
+=max_consolidation_bytes= (512 KiB in v1, 768 KiB since [[#organizer-inputs-v2][v2]]).
+[[#organizer-proposal-v10][Version 10]] also checks the proposal allowance before review.
 
 * Outputs
 :PROPERTIES:
@@ -74,6 +76,7 @@ One area keeps the change inside today's review sizes: the review sees every cha
 
 - Hub :: =.sucoder/wiki/hubs/<id>.org= explains the area, links its topic pages and maintained docs, and carries moved sections.
   Its =#+title:= is the frozen area title; it has no other keyword, every heading has a =CUSTOM_ID=, and it has no tasks.
+- Area topic pages :: Since [[#organizer-proposal-v10][Version 10]], a job can create linked =topics/AREA-NAME.org= pages and move detailed sections from the hub into them.
 - Moves :: The organizer names each section it moves: origin page and anchor, destination anchor in the hub, and a reason.
   A move takes the section's own text: its heading, drawer and body up to its first child heading.
   Children stay where they are, under the forwarding heading, so no anchor and no editorial task moves or disappears.
@@ -165,6 +168,7 @@ A finding is a mechanical rejection that the organizer may repair once.
   Through v8, carried support does not satisfy this, because earlier receipts used the permissive attribution the red team found (=sucoder/dream_editor.py:204-209=).
   [[#organizer-carried-human-v9][Version 9]] also accepts a qualifying note item in the section's inherited support.
 - Dispositions :: No hub link to a retracted or superseded section.
+- Hub size :: [[#organizer-proposal-v10][Version 10]] checks the whole hub against =max_hub_bytes= after writing forwarding lines.
 - Secrets :: Every written page and the receipt pass the version 3 redaction patterns (=dream_view.redact=) with no match, or the job is refused.
 
 * Review
@@ -195,6 +199,7 @@ A finding is a mechanical rejection that the organizer may repair once.
 - Lost compare-and-swap :: When the branch moves between that check and publication, the ref update fails, nothing is published, and the reviewed generation stays private in the job directory, as for dreams.
   O1 does not merge or rebase: the operator plans again against the new tip, and that job is reviewed again.
 - Receipt :: =.sucoder/wiki/receipts/<run_id>.json= with the area, output bindings, fresh references, carried and re-bound support, moves, corrections, retractions, the index digest, the lint contract, the receipts the support check read, the note and doc digests, both reviews, the role traces and usage.
+- Proposal size :: Publication counts the UTF-8 bytes of the written pages and the canonical receipt against the plan's =max_proposal_bytes=. See [[#organizer-proposal-v10][Version 10]] for the allowance and the estimate before review.
 
 * Replay and status
 :PROPERTIES:
@@ -611,3 +616,53 @@ check. The run was rejected after five calls.
   set-aside dispositions, limits and receipt fields follow v8.
   Stored v1-v8 plans replay with their original plan bytes, run identities,
   role assignment digests and receipt digests.
+
+* Version 10 (2026-11-28): proposal allowance, area topic pages and short hubs
+:PROPERTIES:
+:CUSTOM_ID: organizer-proposal-v10
+:END:
+
+The human decided on 2026-11-28: "Organizer should be allowed to create topic pages for its area and keep hubs short overviews."
+
+The =dream-runtime= hub had 18 sections and occupied 20 KB. Rewriting it
+produced receipts of 142 KB and then 202 KB. Each receipt embedded the
+full cited units for support carried into revised sections and support
+rebound to unchanged sections. The next candidate's pages and receipt
+exceeded 256 KiB. Both reviewers accepted it, but publication refused
+after five calls and 617,000 input tokens.
+Once a detailed section moves to a topic page, later jobs that rewrite
+only the hub no longer record that section's support or lint its prose.
+
+- =wiki-organizer-plan-v10= selects =wiki-organizer-v10= and freezes
+  =max_proposal_bytes= at 1 MiB and =max_hub_bytes= at 8192. The separate
+  768 KiB cap on staged output still applies.
+- The hub explains what the area covers, how its parts relate and where the
+  detail lives. New pages use =.sucoder/wiki/topics/AREA-NAME.org=, where
+  =AREA= is the plan's area ID and =NAME= matches =[a-z0-9]+(-[a-z0-9]+)*=.
+  The full =AREA-NAME= stem fits the existing 128-character topic name limit.
+  Each page needs a =#+title:=, a =CUSTOM_ID= on every heading, no tasks and a link
+  from the final hub. That link places it in the existing index scheme.
+  The organizer can still revise existing topic pages.
+- Each move names =from_path=, =from_target=, =to_path=, =to_target= and a
+  reason. The source can be an existing topic page, the retained index or
+  the area's base hub. The destination is an anchor on the hub or an
+  area-named topic page written in the proposal. Leave the source section
+  untouched. The coordinator replaces its body with a dated forwarding
+  link and binds its carried support to the destination. Copying text
+  cannot transfer that support. Both reviewers check each move for lost
+  claims and qualifications.
+- =organizer-hub-lint-v4= retains the v3 rules and also measures the final
+  hub file in UTF-8 bytes. A hub over 8192 bytes goes back for repair with
+  instructions to move detailed sections into area topic pages. Topic pages
+  have their own structure checks and do not undergo hub lint.
+- After materializing the draft or any repair, the coordinator counts the
+  UTF-8 bytes of every page it would write, including new topic pages and the generated index.
+  It adds the canonical receipt with empty review objects, then reserves
+  32 KiB in total for the two reviews. If the estimate exceeds the frozen
+  allowance, the run reports the estimated and allowed byte counts and
+  stops before review. A repair cannot shrink the required carried support.
+  At publication the shared writer checks the actual pages and completed receipt.
+- Set-aside dispositions and carried human-origin support follow v9. Stored
+  v1-v9 plans retain their original briefs, move schemas, lint contracts, the 256 KiB
+  default and their publication-time size check. Their plan bytes, run
+  identities, role assignment digests and receipt digests replay unchanged.
