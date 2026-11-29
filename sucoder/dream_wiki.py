@@ -445,7 +445,11 @@ def run(config, mirror, plan_path, harness, model, attempt=1, mode="wiki", purpo
         raise DreamError("Invalid native attempt number")
     with dream_run._directory(config, plan_path) as (fd, directory):
         plan = dream_run._load(fd, directory.name, mirror)
+        cached = dream_run.check_run(config, plan, plan_path, fd, harness=harness, model=model, attempt=attempt,
+                                     purpose=purpose, budget_path=budget_path, budget_limits=budget_limits)
         prompt_profile = frozen_profile(config, plan, fd, harness, model, attempt, purpose, layout, prompt_profile)
+        if cached is not None:
+            return cached
         if any(not unit["shareable"] for unit in plan["units"]):
             raise DreamError("Wiki publication requires shareable sources")
         if any(name != mirror and item["provisional"] for name, item in plan["repositories"].items()):
@@ -493,6 +497,7 @@ def run(config, mirror, plan_path, harness, model, attempt=1, mode="wiki", purpo
                 pages, receipt = coordinator.prepare()
                 if not pages:
                     return dream_curate.record_unchanged(plan, fd, source_readers, receipt, deadline)
+                dream_run.check_publication(plan, source_readers[mirror])
                 return dream_run.publish(plan, fd, directory, source_readers, deadline, INDEX, pages.get(INDEX, ""), receipt, "",
                     receipt_name=prefix + "-receipt.json", result_name=prefix + "-run.json", wiki_files=pages)
 

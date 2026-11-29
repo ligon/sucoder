@@ -195,6 +195,7 @@ A finding is a mechanical rejection that the organizer may repair once.
 
 - One writer :: The organizer publishes through =dream_run.publish= with =publication: in_place=, the existing compare-and-swap from the frozen base to the new generation (=sucoder/dream_run.py:574-593=).
   Readers write only the private note store, so they never move the branch.
+  As of 2026-11-28, a dream run refuses to publish onto a memory branch holding an organizer receipt, and =sucoder dream organize= maintains that branch.
 - Before any call :: A run first compares the memory tip with the frozen base and refuses, before any native call, when another writer moved it.
 - Lost compare-and-swap :: When the branch moves between that check and publication, the ref update fails, nothing is published, and the reviewed generation stays private in the job directory, as for dreams.
   O1 does not merge or rebase: the operator plans again against the new tip, and that job is reviewed again.

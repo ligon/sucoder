@@ -188,10 +188,6 @@ def prepare(config, job_path=None, *, cwd=None, overrides=None, budget_path=None
         raise DreamError("Configure dream.model (or agent_launcher.model), or supply --model; dreaming never prompts")
     dream._text(model, "configured native model")
     settings = replace(settings, harness=harness, model=model)
-    prompt_profile = None
-    if settings.prompt_layout == "stable":
-        from . import dream_prompt_native
-        prompt_profile = dream_prompt_native.load_profile(config, harness, model, time.monotonic() + 15)
     memory_ref = dream_memory.branch_ref(settings.memory_branch) if settings.memory_branch else None
     if memory_ref == "refs/heads/" + branch:
         raise DreamError("dream.memory_branch must differ from the launch branch", 3)
@@ -203,14 +199,25 @@ def prepare(config, job_path=None, *, cwd=None, overrides=None, budget_path=None
     logs = (config.log_dir or Path("~/.sucoder/logs")).expanduser().resolve() / "dream-jobs"
     if logs == root or logs.is_relative_to(root):
         raise DreamError("Keep dream job storage outside the project")
+    job_id = uuid.uuid4().hex
+    directory = logs / job_id
+    project_binding = dict(name=name, path=str(root), base_ref="refs/heads/" + branch, base_commit=commit)
+    recognized = dream_local.recognize(config, root) if memory_ref else None
+    if memory_ref:
+        project_binding["memory_ref"] = memory_ref
+        source = _source(config, dict(project=project_binding, directory=directory), time.monotonic() + 30)
+        origin = dict(recognized, expected_tip=None) if recognized is not None else None
+        dream_memory.check_dream_ref(source, memory_ref, seed=commit, origin=origin)
+    prompt_profile = None
+    if settings.prompt_layout == "stable":
+        from . import dream_prompt_native
+        prompt_profile = dream_prompt_native.load_profile(config, harness, model, time.monotonic() + 15)
     logs.parent.mkdir(parents=True, exist_ok=True)
     parent_fd = dream._open_private_directory(logs)
     try:
         _probe_locks(parent_fd, logs)
     finally:
         os.close(parent_fd)
-    job_id = uuid.uuid4().hex
-    directory = logs / job_id
     fd = dream._open_private_directory(directory)
     try:
         target = Path(budget_path).expanduser().absolute() if budget_path is not None else directory / "budget"
@@ -237,9 +244,6 @@ def prepare(config, job_path=None, *, cwd=None, overrides=None, budget_path=None
                     reserve_calls=reserve, author_calls=1, wallet=budget.descriptor())
             elif frozen["max_discovery_calls"] is None:
                 frozen["max_discovery_calls"] = 8
-            project_binding = dict(name=name, path=str(root), base_ref="refs/heads/" + branch, base_commit=commit)
-            if memory_ref:
-                project_binding["memory_ref"] = memory_ref
             header = dict(contract=CONTRACT, job_id=job_id, directory=str(directory), created_at=time.time(),
                 project=project_binding, settings=frozen, purpose=purpose, budget_path=str(target), mode=mode,
                 authoring_version=9)
@@ -256,7 +260,6 @@ def prepare(config, job_path=None, *, cwd=None, overrides=None, budget_path=None
                 if dream_view.CONTRACT != dream_view.CONTRACT_V1:
                     # Version 1 rendering stays implicit, so earlier headers (and their digests) are unchanged.
                     header["render_contract"] = dream_view.CONTRACT
-            recognized = dream_local.recognize(config, root) if memory_ref else None
             if recognized is not None:
                 header["memory_origin"] = dream_local.synchronize(_source(config, header, time.monotonic() + 30),
                     recognized, memory_ref, directory)
@@ -288,8 +291,9 @@ def _source(config, header, deadline):
 def _base(source, header):
     project = header["project"]
     if project.get("memory_ref"):
-        # The memory branch, not the launch branch, is the publication base;
-        # evidence stays pinned to base_commit and publish checks the memory tip.
+        # On first use ensure() seeds memory from the launch commit's wiki.
+        dream_memory.check_dream_ref(source, project["memory_ref"], seed=project["base_commit"],
+                                    origin=header.get("memory_origin"))
         return
     if (source.git("symbolic-ref", "--quiet", project["base_ref"], missing=True) is not None or
             source.commit(project["base_ref"]) != project["base_commit"]):
