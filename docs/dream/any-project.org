@@ -121,7 +121,9 @@ Code is not read; its intent is, from sessions, commit messages, pull-request de
   The reader brief asks for decisions, constraints, rejected alternatives and invariants, not change logs.
 - Attribution :: Commits here are authored "Ethan Ligon & Sue Coder" and carry agent trailers, so a commit message is never the human's words.
   Its items take origin =unattributed= and cannot support a claimed human decision.
-- Pull requests :: Merge messages carry only the title, so the description must come from the forge when the project has one; whether readers may call GitHub is [[#open][open question 2]].
+- Pull requests :: Merge messages carry only the title, so the description comes from the forge when the project has one.
+  The human decided on 2026-11-29: "Yes, the history reader may fetch pr descriptions."
+  Descriptions are fetched with the agent account's =gh= login, only for pull requests by the repository's collaborators, and are delivered as quoted data.
 - Document sections :: A later organizer generation delivers, besides headings, the text of =README.org= and =docs/= sections matching the area's terms, each unit bound to its blob, byte range and the document's =#+STATUS:=.
   Draft and review documents are marked as such, files holding role briefs or prompts are excluded, and the text is delivered as quoted data.
   Carried support citing a section goes stale when that section's text changes.
@@ -171,7 +173,7 @@ Each slice adds targeted tests, freezes new contracts the way the organizer gene
 :END:
 
 1. For cluster sessions, copy raw transcripts into a private archive on vantage (simple; reuses every reader check), or render on the cluster and carry back only the redacted rendering (raw data stays put; needs a remote-attestation coverage contract)?
-2. May the history reader fetch pull-request descriptions from GitHub, or only what the repository records?
+2. Settled 2026-11-29: the history reader may fetch pull-request descriptions (see [[#intent][Intent]]).
 3. Is a mirror in the agent account on vantage acceptable for every dreamed project, including projects the agent does not otherwise work on?
 4. Should a Coordinator session's decisions about another project reach that project's memory, and if so through which store?
 5. Is group =coder='s read and write access to =/home/ligon/.codex/sessions= intended?
