@@ -170,12 +170,13 @@ def proposal(inputs, *, drop=False, hub=HUB_TEXT):
     prior = {page["path"]: page for page in inputs["prior"]}
     launch = prior[LAUNCH]["content"].replace("cut at 4096 bytes.", "cut at 2048 bytes by default.")
     landlock = handles(inputs, LAUNCH, "landlock")
+    destination = dict(to_path=HUB) if inputs["contract"] == organizer.CONTRACT_V10 else {}
     return dict(
         pages=[dict(path=HUB, content=hub), dict(path=LAUNCH, content=launch)],
         changes=[dict(path=HUB, reason="Create the dream memory hub."),
                  dict(path=LAUNCH, reason="Apply the reviewed index-size correction.")],
-        moves=[dict(from_path=REPLIES, from_target="reply-proof", to_target="reply-proof", reason="Reply evidence belongs to the hub."),
-               dict(from_path=LAUNCH, from_target="landlock", to_target="landlock", reason="Landlock is an area-wide requirement.")],
+        moves=[dict(from_path=REPLIES, from_target="reply-proof", to_target="reply-proof", reason="Reply evidence belongs to the hub.", **destination),
+               dict(from_path=LAUNCH, from_target="landlock", to_target="landlock", reason="Landlock is an area-wide requirement.", **destination)],
         references=[
             dict(path=HUB, target="scope", evidence_status="inference", carried=[],
                  citations=[dict(unit_id="headings:docs/dream.org", quote="Memory branch")]),
@@ -289,7 +290,7 @@ def test_an_area_job_publishes_hub_forwarding_index_correction_and_retraction(or
                      + INDEX_TEXT[INDEX_TEXT.index("* Orientation"):])
     assert len(organizer.injected(index).encode()) <= plan["inject_bytes"]
     receipt = json.loads(show(repo, MEMORY, W + "receipts/" + result["run_id"] + ".json"))
-    assert receipt["contract"] == "wiki-organizer-v9" and receipt["area"]["id"] == "dream-memory"
+    assert receipt["contract"] == "wiki-organizer-v10" and receipt["area"]["id"] == "dream-memory"
     assert receipt["note_terms"] == author.calls[0]["input"]["note_terms"] == plan["note_terms"] == AREA_TERMS
     assert organizer.NOTES_V6 in author.calls[0]["brief"]
     assert all(organizer.NOTES_V6 not in task["brief"] for task in [author.calls[1], cross.calls[0]])
@@ -423,7 +424,7 @@ def test_repairs_independent_findings_together(organized, repair_succeeds):
         assert str(refused.value).endswith("... (" + str(len(messages)) + " findings total)")
         assert len(str(refused.value)) < 4200
     for part in ("heading citation", "unknown-unit", "belongs to", "Duplicate carried", "unknown-handle",
-                 "drops support-", "note citation", "existing topic pages only", "must give a reason", "Duplicate custom target",
+                 "drops support-", "note citation", "revise existing topic pages", "must give a reason", "Duplicate custom target",
                  HUB + "::#absent-anchor", LAUNCH + "::#other-absent-anchor"):
         assert any(part in m for m in messages)
         if not repair_succeeds:
@@ -442,7 +443,7 @@ def test_a_lint_finding_is_repaired_before_review(organized):
     result = execute(organized[0], plan, author)
     assert [t["role"] for t in author.calls] == ["organizer", "repair", "reviewer"]
     messages = [f["message"] for f in author.calls[1]["input"]["findings"]]
-    assert all(m.startswith("Hub lint (organizer-hub-lint-v3):") for m in messages)
+    assert all(m.startswith("Hub lint (organizer-hub-lint-v4):") for m in messages)
     assert any("shell command" in m for m in messages) and any("instruction" in m for m in messages)
     assert "curl" not in show(repo, result["candidate_commit"], HUB)
 
@@ -947,6 +948,23 @@ def test_pinned_v8_replay(workspace, monkeypatch):
         "da9c50f4fa2b48734a62ad223b7fa1012f04a77f9c639eb85029257665d358be", move)
 
 
+def test_pinned_v9_replay(workspace, monkeypatch):
+    """Plan and canonical assignment/receipt digests captured with e4e51be and fake transports."""
+    def move(inputs):
+        value = legacy_move(inputs)
+        del value["changes"][0]["before_sha256"]
+        value["set_aside"] = value.pop("omissions")
+        return value
+
+    check_pinned_replay(workspace, monkeypatch, "v9",
+        "a8029e1d0de0332a87738664871b13f8e508b41bef8c74eb39965caeb27064c8", [
+            "f4fd00b5656f2f246885c29c40a827c9b8795a6d1f4b123da2b88c1d1cce6935",
+            "67f3f0465a5520188cc989388e1cba709bc57279f52adf4268aa2c5f7b2e9cb5",
+            "76c410e29cd50b82f5a3919aa8295554c5e31612229026a1747f54eaacda6fb6",
+            "febe22724c4eaee313e5d7a15a5137df0ec86aa0822bdb6843760193c4cd289a"],
+        "7278bfbad0aed061dbe10f3ac25e1cdcb38857ace033617afc3fad397b577034", move)
+
+
 def test_v4_rejects_wrong_frozen_digest(workspace, monkeypatch):
     path = pinned_plan(workspace, monkeypatch, "v4")
     base = git(workspace[0], "rev-parse", MEMORY)
@@ -1000,6 +1018,7 @@ def test_move_with_64_distinct_handles_and_repeated_receipt_evidence(workspace, 
         value = legacy_move(inputs)
         del value["changes"][0]["before_sha256"]
         value["set_aside"] = value.pop("omissions")
+        value["moves"][0]["to_path"] = HUB
         value["pages"][0]["content"] = "#+title: Dream memory\n" + section("Reply evidence", "proof",
             "A compaction summary does not establish a native reply; native assistant text after delivery does.")
         return value
@@ -1007,7 +1026,7 @@ def test_move_with_64_distinct_handles_and_repeated_receipt_evidence(workspace, 
     author, cross = Seat("claude-fixture-1", propose=move), Seat("codex-fixture-1")
     result = execute(workspace, plan, author, cross)
     for task in author.calls + cross.calls:
-        assert task["contract"] == task["input"]["contract"] == "wiki-organizer-v9"
+        assert task["contract"] == task["input"]["contract"] == "wiki-organizer-v10"
         for row in task["input"]["support"]:
             assert set(row) == {"handle", "path", "target", "evidence_status", "unit"}
             assert row["unit"] == dict(kind="git", path="README.org", lines=[2, 3])
@@ -1054,7 +1073,7 @@ def test_unaccepted_v2_cross_review_establishes_no_support_or_area(workspace, mo
     assert later["support"] == first["support"] and later["areas"] == first["areas"]
 
 
-@pytest.mark.parametrize("contract", ["wiki-organizer-v3", "wiki-organizer-v4", "wiki-organizer-v5", "wiki-organizer-v6", "wiki-organizer-v7", "wiki-organizer-v8", "wiki-organizer-v9"])
+@pytest.mark.parametrize("contract", ["wiki-organizer-v3", "wiki-organizer-v4", "wiki-organizer-v5", "wiki-organizer-v6", "wiki-organizer-v7", "wiki-organizer-v8", "wiki-organizer-v9", "wiki-organizer-v10"])
 def test_plan_inherits_organizer_receipts(workspace, monkeypatch, contract):
     project = legacy_history(workspace, monkeypatch)
     first = organizer.plan(workspace[2], "sample", "dream-memory", project=project)
@@ -1082,7 +1101,7 @@ def test_support_byte_cap_in_planning_and_replay(workspace, monkeypatch, count):
     assert 64 * 1024 < size and (size > 256 * 1024) == (count == 450)
     with organizer._job(config, plan["plan_path"]) as (fd, _):
         source = organizer._source(config, plan, time.monotonic() + 30)
-        monkeypatch.setitem(organizer.LIMITS_V9, "max_support_bytes", 0)
+        monkeypatch.setitem(organizer.LIMITS_V10, "max_support_bytes", 0)
         data = organizer.frozen(source, plan, fd)
         assert data.support == plan["support"]
         v1_limits = dict(organizer.LIMITS_V2, max_support_bytes=size - 1)
@@ -1094,7 +1113,7 @@ def test_support_byte_cap_in_planning_and_replay(workspace, monkeypatch, count):
         plan["limits"]["max_support_bytes"] = delivered - 1
         with pytest.raises(dream.DreamError, match="max_support_bytes"):
             organizer.frozen(source, plan, fd)
-    monkeypatch.setitem(organizer.LIMITS_V9, "max_support_bytes", delivered - 1)
+    monkeypatch.setitem(organizer.LIMITS_V10, "max_support_bytes", delivered - 1)
     with pytest.raises(dream.DreamError, match="max_support_bytes"):
         organizer.plan(config, "sample", "dream-memory", project=project)
 
@@ -1132,13 +1151,13 @@ def test_note_selection_packs_delivered_bytes_by_score_and_recency(workspace, tm
         units = organizer.frozen(source, all_items, fd).units
     sizes = {key: len(dream.canonical(unit)) for key, unit in units.items() if unit["kind"] == "session-note"}
     cap = sizes["note:" + old + ":1"] + sizes["note:" + new + ":0"]
-    monkeypatch.setitem(organizer.LIMITS_V9, "max_note_bytes", cap)
+    monkeypatch.setitem(organizer.LIMITS_V10, "max_note_bytes", cap)
     packed = plan()
     assert [(n["note_id"], n["items"]) for n in packed["notes"]] == [(old, [1]), (new, [0])]
     assert packed["notes_omitted"] == [dict(note_id=old, absorbed=[], unmatched=[3], max_note_bytes=[0, 2])]
     assert packed["note_selection"] == dict(candidates=5, delivered=2, unmatched=1, absorbed=0, max_note_bytes=2)
     # With space for just one, the older two-term item wins over the newer single-term item.
-    monkeypatch.setitem(organizer.LIMITS_V9, "max_note_bytes", sizes["note:" + old + ":1"])
+    monkeypatch.setitem(organizer.LIMITS_V10, "max_note_bytes", sizes["note:" + old + ":1"])
     one = plan()
     assert [(n["note_id"], n["items"]) for n in one["notes"]] == [(old, [1])]
     assert sorted(p.name for p in Path(one["plan_path"]).parent.glob("note-*.json")) == ["note-" + old + ".json"]
@@ -1184,7 +1203,8 @@ def test_compact_unit_descriptions(unit, description):
 
 def test_second_repair_publishes_with_field_relative_note_evidence(organized):
     workspace, plan, _, note_id = organized
-    assert plan["limits"] == dict(organizer.LIMITS_V4, max_repairs=3, max_role_invocations=12)
+    assert plan["limits"] == dict(organizer.LIMITS_V4, max_repairs=3, max_role_invocations=12,
+                                  max_proposal_bytes=1024 * 1024, max_hub_bytes=8192)
 
     class FirstReviewRevises(Seat):
         def __call__(self, harness, model, task, contract, deadline):
@@ -1291,7 +1311,7 @@ def test_index_move_carries_all_handles_into_reviewed_destination(organized, dro
     def move(inputs):
         links = INDEX_TEXT.split(":END:\n", 1)[1].replace("file:topics/", "file:../topics/")
         value = proposal(inputs, hub=HUB_TEXT.replace("* Decisions\n", links + "* Decisions\n"))
-        value["moves"].append(dict(from_path=wiki.INDEX, from_target="orientation", to_target="pages",
+        value["moves"].append(dict(from_path=wiki.INDEX, from_target="orientation", to_path=HUB, to_target="pages",
                                    reason="Collect the orientation links in the hub."))
         carried = handles(inputs, wiki.INDEX, "orientation")
         assert len(carried) == 2
@@ -1349,12 +1369,47 @@ def test_index_budget_counts_only_generated_prefix_and_keeps_subtrees(workspace,
 def test_run_enforces_frozen_plan_caps(organized, monkeypatch, limit, cap, message, roles):
     workspace, _, base, _ = organized
     with monkeypatch.context() as patch:
-        patch.setitem(organizer.LIMITS_V9, limit, cap)
+        patch.setitem(organizer.LIMITS_V10, limit, cap)
         plan = organizer.plan(workspace[2], "sample", "dream-memory", now=NOW, terms=AREA_TERMS, **AREA)
     author, cross = Seat("claude-fixture-1"), Seat("codex-fixture-1", reject=True)
     with pytest.raises(dream.DreamError, match=message):
         execute(workspace, plan, author, cross)
     assert [t["role"] for t in author.calls + cross.calls] == roles
+    assert git(workspace[0], "rev-parse", MEMORY) == base
+
+
+def test_proposal_allowance_in_frozen_plans(organized):
+    _, plan, _, _ = organized
+    v10 = json.loads(Path(plan["plan_path"]).read_bytes())
+    v9 = json.loads(Path(__file__).with_name("organizer-plan-v9.json").read_bytes())
+    assert v9["limits"]["max_proposal_bytes"] == 262144
+    assert v10["contract"] == organizer.PLAN_CONTRACT_V10
+    assert v10["limits"] == dict(v9["limits"], max_proposal_bytes=1048576, max_hub_bytes=8192)
+
+
+@pytest.mark.parametrize("generation,repair_first", [(9, False), (10, False), (10, True)])
+def test_oversized_candidate_stops_before_review_since_v10(organized, monkeypatch, generation, repair_first):
+    workspace, _, base, _ = organized
+    # The reviewed receipt and index alone fit in 20 KiB. All written pages plus that receipt exceed it.
+    cap = 20 * 1024
+    with monkeypatch.context() as patch:
+        if generation == 9:
+            patch.setattr(organizer, "PLAN_CONTRACT_V10", organizer.PLAN_CONTRACT_V9)
+            patch.setattr(organizer, "LIMITS_V10", organizer.LIMITS_V9)
+        patch.setitem(organizer.LIMITS_V10, "max_proposal_bytes", cap)
+        plan = organizer.plan(workspace[2], "sample", "dream-memory", now=NOW, terms=AREA_TERMS, **AREA)
+    author = Seat("claude-fixture-1", propose=lambda inputs: proposal(inputs, drop=repair_first), repair=proposal)
+    cross = Seat("codex-fixture-1")
+    if generation == 9:
+        message = "Wiki proposal exceeds max_proposal_bytes"
+        roles = ["organizer", "reviewer", "cross_reviewer"]
+    else:
+        message = r"candidate would exceed max_proposal_bytes: \d+ bytes estimated, 20480 bytes allowed"
+        roles = ["organizer", "repair"] if repair_first else ["organizer"]
+    with pytest.raises(dream.DreamError, match=message) as refused:
+        execute(workspace, plan, author, cross)
+    assert refused.value.exit_code == 3
+    assert [task["role"] for task in author.calls + cross.calls] == roles
     assert git(workspace[0], "rev-parse", MEMORY) == base
 
 
@@ -1481,7 +1536,7 @@ def test_tied_scores_and_instants_pack_by_note_id_then_item(workspace, tmp_path,
     with organizer._job(config, first["plan_path"]) as (fd, _):
         source = organizer._source(config, first, time.monotonic() + 30)
         unit = organizer.frozen(source, first, fd).units["note:" + ids[0] + ":0"]
-    monkeypatch.setitem(organizer.LIMITS_V9, "max_note_bytes", len(dream.canonical(unit)))
+    monkeypatch.setitem(organizer.LIMITS_V10, "max_note_bytes", len(dream.canonical(unit)))
     limited = plan()
     assert [(n["note_id"], n["items"]) for n in limited["notes"]] == [(ids[0], [0])]
     assert [(n["note_id"], n["max_note_bytes"]) for n in limited["notes_omitted"]] == [(ids[0], [1]), (ids[1], [0, 1])]
@@ -1512,7 +1567,7 @@ def test_v8_reviews_and_absorbs_set_aside_item_without_hub_repair(organized):
     author = Seat("claude-fixture-1", propose=lambda inputs: dict(proposal(inputs, hub=hub), set_aside=[row]))
     cross = Seat("codex-fixture-1")
     result = execute(workspace, plan, author, cross)
-    assert plan["contract"] == "wiki-organizer-plan-v9" and result["state"] == "published"
+    assert plan["contract"] == "wiki-organizer-plan-v10" and result["state"] == "published"
     assert [t["role"] for t in author.calls + cross.calls] == ["organizer", "reviewer", "cross_reviewer"]
     assert IRREGULAR_SENTENCES[0] in show(repo, MEMORY, HUB)
     assert organizer.SET_ASIDE_V8 in author.calls[0]["brief"]
@@ -1523,7 +1578,7 @@ def test_v8_reviews_and_absorbs_set_aside_item_without_hub_repair(organized):
         assert organizer.REVIEW_SET_ASIDE_V8 in task["brief"]
     receipt = json.loads(show(repo, MEMORY, W + "receipts/" + result["run_id"] + ".json"))
     assert receipt["set_aside"] == [row] and "omissions" not in receipt
-    assert receipt["lint"] == dict(contract="organizer-hub-lint-v3", rules_sha256=organizer.LINT_RULES_V3, findings=[])
+    assert receipt["lint"] == dict(contract="organizer-hub-lint-v4", rules_sha256=organizer.LINT_RULES_V4, findings=[])
     later = organizer.plan(config, "sample", "testing", title="Testing", group="Tests", summary="Project testing.",
                            now=NOW, terms=terms)
     assert later["note_selection"] == dict(candidates=4, delivered=1, absorbed=3, unmatched=0, max_note_bytes=0)
@@ -1614,7 +1669,8 @@ def test_absorbed_human_note_supports_carried_and_rebound_decisions(organized, m
     def plan_v8():
         # Freeze the same inputs under v8 before running either coordinator.
         with monkeypatch.context() as patch:
-            patch.setattr(organizer, "PLAN_CONTRACT_V9", organizer.PLAN_CONTRACT_V8)
+            patch.setattr(organizer, "PLAN_CONTRACT_V10", organizer.PLAN_CONTRACT_V8)
+            patch.setattr(organizer, "LIMITS_V10", organizer.LIMITS_V8)
             return organizer.plan(config, "sample", "dream-memory", now=NOW, terms=AREA_TERMS, **AREA)
 
     first = execute(workspace, plan_v8(), Seat("claude-fixture-1", propose=establish))
@@ -1636,7 +1692,7 @@ def test_absorbed_human_note_supports_carried_and_rebound_decisions(organized, m
             references=[dict(path=HUB, target="reader-scope", evidence_status="human_decision",
                              citations=[], carried=[dict(handle=handle)])], moves=[], corrections=[], retractions=[], set_aside=[])
 
-    # v8 refuses even with the handle. v9 refuses if the revision leaves the handle in the plan.
+    # v8 refuses even with the handle. Since v9 the coordinator refuses if the revision leaves the handle in the plan.
     for plan, carry in ((later_v8, True), (later, False)):
         source = organizer._source(config, plan, time.monotonic() + 30)
         with organizer._job(config, plan["plan_path"]) as (fd, _):
@@ -1688,3 +1744,144 @@ def test_carried_unit_must_be_a_human_origin_human_said_note(organized, kind, or
     messages = [finding["message"] for finding in refused.value.findings]
     assert any("without a cited human-origin note item: " + sentence in msg for msg in messages)
     assert any("claims human_decision evidence" in msg and "(reply-proof)" in msg for msg in messages)
+
+
+DETAIL = W + "topics/dream-memory-detail.org"
+
+
+def proposal_with_topic(inputs, path, body):
+    link = "[[file:../topics/" + Path(path).name + "][Details]]\n"
+    value = proposal(inputs, hub=HUB_TEXT.replace("* Decisions\n", link + "* Decisions\n"))
+    value["pages"].append(dict(path=path, content="#+title: Memory detail\n" + section("Details", "detail", body)))
+    value["changes"].append(dict(path=path, reason="Describe the memory branch."))
+    value["references"].append(dict(value["references"][0], path=path, target="detail"))
+    return value
+
+
+def move_hub_detail(inputs):
+    hub = next(page["content"] for page in inputs["prior"] if page["path"] == HUB)
+    row = organizer._section(hub, "decisions")
+    topic = "#+title: Reader decisions\n" + section("Reader scope", "reader-scope", hub[row.body:row.own_end].rstrip("\n"))
+    return dict(pages=[dict(path=HUB, content=hub), dict(path=DETAIL, content=topic)],
+        changes=[dict(path=HUB, reason="Forward the detailed section."), dict(path=DETAIL, reason="Collect the reader decisions.")],
+        moves=[dict(from_path=HUB, from_target="decisions", to_path=DETAIL, to_target="reader-scope",
+                    reason="Reader decisions belong on the detail page.")],
+        references=[dict(path=DETAIL, target="reader-scope", evidence_status="human_decision", citations=[],
+                         carried=[dict(handle=h) for h in handles(inputs, HUB, "decisions")])],
+        corrections=[], retractions=[], set_aside=[])
+
+
+def test_v10_repairs_oversized_v9_hub_by_moving_absorbed_note_to_topic(organized, monkeypatch):
+    workspace, _, _, note_id = organized
+    repo, _, config, _ = workspace
+    # A v9 hub can exceed 8192 bytes even when it has fewer than 8192 characters.
+    large = HUB_TEXT + ("The caf\u00e9 served cr\u00e8me. " * 310).rstrip() + "\n"
+    assert len(large) < 8192 < len(large.encode())
+    with monkeypatch.context() as patch:
+        patch.setattr(organizer, "PLAN_CONTRACT_V10", organizer.PLAN_CONTRACT_V9)
+        patch.setattr(organizer, "LIMITS_V10", organizer.LIMITS_V9)
+        old_plan = organizer.plan(config, "sample", "dream-memory", now=NOW, terms=AREA_TERMS, **AREA)
+
+    def v10_move(inputs):
+        value = proposal(inputs, hub=large)
+        value["moves"][0]["to_path"] = HUB
+        return value
+
+    with pytest.raises(dream.DreamError, match="missing or unknown fields"):
+        execute(workspace, old_plan, Seat("claude-fixture-1", propose=v10_move))
+
+    def v9_create(inputs):
+        value = proposal(inputs, hub=large)
+        value["pages"].append(dict(path=DETAIL, content="#+title: Detail\n" + section("Detail", "detail", "Detail.")))
+        value["changes"].append(dict(path=DETAIL, reason="Create an area topic."))
+        return value
+
+    v9_author = Seat("claude-fixture-1", propose=v9_create, repair=lambda i: proposal(i, hub=large))
+    first = execute(workspace, old_plan, v9_author, attempt=2)
+    assert first["state"] == "published"
+    assert any("may revise existing topic pages only" in f["message"] for f in v9_author.calls[1]["input"]["findings"])
+    old = json.loads(show(repo, MEMORY, W + "receipts/" + first["run_id"] + ".json"))
+    assert old["lint"]["contract"] == organizer.LINT_CONTRACT_V3
+
+    plan = organizer.plan(config, "sample", "dream-memory", now=NOW, terms=AREA_TERMS)
+    assert 2 in plan["notes_omitted"][0]["absorbed"]
+    def oversized(inputs):
+        return dict(pages=[dict(path=HUB, content=large.replace("* What the area covers", "* Area overview"))],
+            changes=[dict(path=HUB, reason="Clarify the overview.")], moves=[], corrections=[], retractions=[], set_aside=[],
+            references=[dict(path=HUB, target="scope", evidence_status="inference", citations=[],
+                             carried=[dict(handle=h) for h in handles(inputs, HUB, "scope")])])
+
+    author, cross = Seat("claude-fixture-1", propose=oversized, repair=move_hub_detail), Seat("codex-fixture-1")
+    result = execute(workspace, plan, author, cross)
+    assert result["state"] == "published"
+    assert [task["role"] for task in author.calls + cross.calls] == ["organizer", "repair", "reviewer", "cross_reviewer"]
+    finding, = author.calls[1]["input"]["findings"]
+    assert finding["message"].startswith("Hub lint (organizer-hub-lint-v4):")
+    assert "over max_hub_bytes 8192" in finding["message"] and "move detailed sections into dream-memory-" in finding["message"]
+    final = subprocess.check_output(["git", "-C", repo, "show", MEMORY + ":" + HUB]).decode()
+    row = organizer._section(final, "decisions")
+    assert final[row.body:row.own_end] == ("Moved to [[file:../topics/dream-memory-detail.org::#reader-scope][dream-memory-detail]] "
+                                           "by the organizer on 2026-11-27.\n")
+    assert len(final.encode()) <= plan["limits"]["max_hub_bytes"] == 8192
+    topic = subprocess.check_output(["git", "-C", repo, "show", MEMORY + ":" + DETAIL]).decode()
+    assert topic[organizer._section(topic, "reader-scope").body:] == large[organizer._section(large, "decisions").body:]
+    receipt = json.loads(show(repo, MEMORY, W + "receipts/" + result["run_id"] + ".json"))
+    assert receipt["lint"] == dict(contract=organizer.LINT_CONTRACT_V4, rules_sha256=organizer.LINT_RULES_V4, findings=[])
+    carried, = [r for r in receipt["inherited_support"] if r["path"] == DETAIL]
+    assert (carried["target"], carried["carried_from"]["path"], carried["carried_from"]["target"]) == ("reader-scope", HUB, "decisions")
+    assert carried["citations"][0]["unit"]["note_id"] == note_id and carried["page_sha256"] == sha(topic)
+    assert DETAIL not in receipt["index"]["unplaced"] and "dream-memory-detail.org" not in show(repo, MEMORY, wiki.INDEX)
+    for task in (author.calls[-1], cross.calls[0]):
+        move, = task["input"]["candidate"]["moves"]
+        assert move["to_path"] == DETAIL and move["to_target"] == "reader-scope"
+        assert organizer.REVIEW_HUB_V10 in task["brief"]
+    for review in (receipt["review"], receipt["cross_review"]):
+        check, = review["move_checks"]
+        assert (check["from_path"], check["from_target"], check["preserved"]) == (HUB, "decisions", "yes")
+
+
+def test_v10_collects_topic_creation_and_move_findings(organized):
+    workspace, first, _, _ = organized
+    unwritten = W + "topics/dream-memory-overview.org"
+    execute(workspace, first, Seat("claude-fixture-1", propose=lambda i: proposal_with_topic(i, unwritten, "Earlier detail.")))
+    plan = organizer.plan(workspace[2], "sample", "dream-memory", now=NOW)
+
+    def invalid(inputs):
+        value = move_hub_detail(inputs)
+        value["pages"][0]["content"] += "Edited while moving.\n"
+        value["pages"][1]["content"] = section("TODO Inspect", "reader-scope", "Details.") + "* Without anchor\n"
+        replies = next(page["content"] for page in inputs["prior"] if page["path"] == REPLIES)
+        value["pages"].append(dict(path=REPLIES, content=replies.replace("#+title: Reply evidence", "#+title: Replies")))
+        value["changes"].append(dict(path=REPLIES, reason="Revise an existing topic page."))
+        for path in (W + "topics/other-detail.org", W + "topics/dream-memory-bad--name.org"):
+            value["pages"].append(dict(path=path, content="#+title: Outside\n"))
+        for source, destination, anchor in (("scope", REPLIES, "reply-proof"), ("landlock", unwritten, "detail"),
+                                            ("pages", DETAIL, "absent")):
+            value["moves"].append(dict(from_path=HUB, from_target=source, to_path=destination, to_target=anchor, reason="Move the detail."))
+        return value
+
+    author = Seat("claude-fixture-1", propose=invalid, repair=move_hub_detail)
+    assert execute(workspace, plan, author)["state"] == "published"
+    findings = author.calls[1]["input"]["findings"]
+    for path, message in ((W + "topics/other-detail.org", "create "), (W + "topics/dream-memory-bad--name.org", "create "),
+                          (DETAIL, "Link the new topic page"), (DETAIL, "#+title:"), (DETAIL, "CUSTOM_ID"), (DETAIL, "no tasks"),
+                          (REPLIES, "destination page written"), (unwritten, "destination page written"),
+                          (HUB, "untouched non-task section"), (DETAIL, "destination anchor in to_path and a reason: absent")):
+        assert any(f["path"] == path and message in f["message"] for f in findings), (path, message)
+
+
+def test_v10_proposal_estimate_counts_created_topic_before_review(organized, monkeypatch):
+    workspace, _, base, _ = organized
+    cap = 72 * 1024
+    with monkeypatch.context() as patch:
+        patch.setitem(organizer.LIMITS_V10, "max_proposal_bytes", cap)
+        plan = organizer.plan(workspace[2], "sample", "dream-memory", now=NOW, terms=AREA_TERMS, **AREA)
+    body = "Some detail. " * 3500
+    author = Seat("claude-fixture-1", propose=lambda i: proposal_with_topic(i, DETAIL, body))
+    cross = Seat("codex-fixture-1")
+    with pytest.raises(dream.DreamError, match="candidate would exceed max_proposal_bytes") as refused:
+        execute(workspace, plan, author, cross)
+    estimated = int(str(refused.value).split(": ")[-1].split()[0])
+    assert estimated - len(body.encode()) <= cap < estimated
+    assert [t["role"] for t in author.calls + cross.calls] == ["organizer"]
+    assert git(workspace[0], "rev-parse", MEMORY) == base
