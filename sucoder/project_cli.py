@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import pwd
+import shlex
 import stat
 import subprocess
 import sys
@@ -25,6 +26,17 @@ from .executor import CommandError, CommandExecutor, CommandResult
 from .mirror import MirrorContext, MirrorError, MirrorManager, _detect_agent_type
 from .project_bindings import apply_project
 from .project_workspace import open_project
+
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
+
+
+CODEX_SANDBOX_MODES = ("read-only", "workspace-write", "danger-full-access")
+_CODEX_POLICY_KEYS = {"sandbox_mode", "default_permissions", "permission_profile", "permissions"}
+_CODEX_SYSTEM_CONFIG = Path("/etc/codex/config.toml")
 
 
 @contextmanager
@@ -72,7 +84,7 @@ def _config_digest(config: Config) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _attach_project(manager, launcher, binary, scope, cwd, env):
+def _attach_project(manager, launcher, binary, scope, cwd, env, *, sandbox=None):
     """Return a client exit code if this host already owns a live server."""
     try:
         run_id = (scope / "latest-run").read_text().strip()
@@ -86,6 +98,11 @@ def _attach_project(manager, launcher, binary, scope, cwd, env):
         raise MirrorError(str(exc)) from exc
     if not status["local_ready"]:
         return None
+    if sandbox is not None:
+        raise MirrorError(
+            "The project server is already running; --sandbox applies only to a new server. "
+            "Omit --sandbox to attach, or stop the existing launch normally and retry."
+        )
     print(f"Project server already running in {cwd} (relay {status['status']}).", flush=True)
     if not sys.stdin.isatty():
         return 0
@@ -99,11 +116,110 @@ def _attach_project(manager, launcher, binary, scope, cwd, env):
     return subprocess.call(client, cwd=cwd, env=client_env)
 
 
+def _codex_policy_arg(args: Sequence[str], *, include_context: bool) -> bool:
+    """Recognize permission selectors without reinterpreting the launch command."""
+    options = {"--sandbox", "--permission-profile", "--full-auto", "--yolo",
+               "--dangerously-bypass-approvals-and-sandbox"}
+    short_options: tuple[str, ...] = ("-s", "-P")
+    keys = _CODEX_POLICY_KEYS
+    if include_context:
+        options |= {"--profile", "--cd"}
+        short_options += ("-p", "-C")
+        keys = keys | {"profile"}
+    tokens = iter(args)
+    for token in tokens:
+        if token == "--":
+            break
+        name, equals, value = token.partition("=")
+        if name in options or token.startswith(short_options):
+            return True
+        if name == "--config" or name == "-c":
+            if not equals:
+                value = next(tokens, "")
+        elif token.startswith("-c"):
+            value = token[2:]
+        else:
+            continue
+        key = value.split("=", 1)[0].split(".", 1)[0].strip().strip("'\"")
+        if key in keys:
+            return True
+    return False
+
+
+def _codex_native_policy(root: Path, scope: Optional[Path], launcher: AgentLauncher) -> bool:
+    """Leave a configured or unreadable Codex permission layer to Codex."""
+    home = (launcher.env or {}).get("CODEX_HOME", os.environ.get("CODEX_HOME"))
+    account_home = root / home if home else Path.home() / ".codex"
+    project_dirs = (root, *root.parents)
+    paths = [_CODEX_SYSTEM_CONFIG, account_home / "config.toml"]
+    paths.extend(parent / ".codex" / "config.toml" for parent in project_dirs)
+    if scope is not None:
+        try:
+            run_id = (scope / "latest-run").read_text().strip()
+        except FileNotFoundError:
+            pass
+        except (OSError, UnicodeError):
+            return True
+        else:
+            if not RUN_ID.fullmatch(run_id):
+                return True
+            # A private project keeps its seeded settings across restarts.
+            paths.append(scope / run_id / "home" / "config.toml")
+    for path in paths:
+        try:
+            with path.open("rb") as handle:
+                settings = tomllib.load(handle)
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeError, tomllib.TOMLDecodeError):
+            return True
+        if settings.keys() & (_CODEX_POLICY_KEYS | {"profile"}):
+            return True
+        projects = settings.get("projects")
+        if isinstance(projects, dict):
+            for directory in project_dirs:
+                entry = projects.get(str(directory))
+                if isinstance(entry, dict) and entry.get("trust_level") == "untrusted":
+                    return True
+    return False
+
+
+def _project_codex_policy(selected: Sequence[str], launcher: AgentLauncher, root: Path,
+                          scope: Optional[Path], sandbox: Optional[str]) -> tuple[AgentLauncher, List[str]]:
+    launch_args = [*selected[1:], *(part for flag in launcher.default_flags for part in shlex.split(flag))]
+    if _codex_policy_arg(launch_args, include_context=False):
+        if sandbox is not None:
+            raise MirrorError("--sandbox cannot be combined with a sandbox or permission flag in agent_launcher.")
+        # Do not emit a second selector from the legacy needs_yolo setting.
+        return replace(launcher, needs_yolo=False), list(selected)
+    if sandbox is None:
+        # An unset needs_yolo must not pick the general launcher's unrestricted
+        # default. Preserve an explicit opt-in or a native permission choice.
+        launcher = replace(launcher, needs_yolo=bool(launcher.needs_yolo))
+        if (launcher.needs_yolo or _codex_policy_arg(launch_args, include_context=True)
+                or _codex_native_policy(root, scope, launcher)):
+            return launcher, list(selected)
+        sandbox = "workspace-write"
+    return replace(launcher, needs_yolo=False), [
+        selected[0], "-c", config_override("sandbox_mode", sandbox), *selected[1:],
+    ]
+
+
 def _local_project(config: Config, name: str, apply_only: bool, command: Optional[List[str]],
-                   model: Optional[str], default_config: bool, private_home: Optional[bool] = None) -> int:
+                   model: Optional[str], default_config: bool, private_home: Optional[bool] = None,
+                   *, sandbox: Optional[str] = None) -> int:
     """All project filesystem reads and writes take place on this side of sudo."""
     if os.geteuid() != pwd.getpwnam(config.agent_user).pw_uid:
         raise ValueError(f"Project work must run as {config.agent_user}")
+    launcher = config.agent_launcher or AgentLauncher()
+    if default_config and command is None and not apply_only:
+        command = detect_agent_command()
+    selected = command or launcher.command
+    agent_type = _detect_agent_type(selected)
+    if sandbox is not None and (apply_only or agent_type != AgentType.CODEX):
+        raise MirrorError("--sandbox is only for a Codex project launch (use --harness codex without --apply).")
+    if sandbox is not None and sandbox not in CODEX_SANDBOX_MODES:
+        raise ValueError(f"Invalid Codex sandbox mode: {sandbox}")
     projects = _project_root(config.agent_user)
     root = open_project(projects, name)
     mirrors = {key: config.mirror_root / settings.mirror_dirname for key, settings in config.mirrors.items()}
@@ -112,16 +228,12 @@ def _local_project(config: Config, name: str, apply_only: bool, command: Optiona
         print(f"Applied {root} ({len(members)} members).")
         return 0
 
-    launcher = config.agent_launcher or AgentLauncher()
-    if default_config and command is None:
-        command = detect_agent_command()
-    selected = command or launcher.command
-    agent_type = _detect_agent_type(selected)
     auth = launcher.auth.get(agent_type.name.lower())
     if private_home is None:
         private_home = (agent_type == AgentType.CODEX and launcher.codex_remote_control != "off"
                         and not (auth and auth.mode == "apikey"))
     env = {}
+    scope = None
     if private_home:
         if agent_type != AgentType.CODEX:
             raise MirrorError("--private-home requires a Codex project launch (use --harness codex).")
@@ -134,14 +246,17 @@ def _local_project(config: Config, name: str, apply_only: bool, command: Optiona
             if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
                 raise MirrorError(f"Expected an owner-only directory at {directory}")
         env["SUCODER_LOCAL_ROOT"] = str(state_root)
-        launcher = replace(launcher, codex_remote_control="server" if launcher.codex_remote_control == "server" else "terminal",
-                           needs_yolo=bool(launcher.needs_yolo))
+        scope = state_root / "state/codex" / scope_id("local", config.agent_user, str(root))
+        launcher = replace(launcher, codex_remote_control="server" if launcher.codex_remote_control == "server" else "terminal")
     if (auth and auth.mode == "apikey" and
             pwd.getpwuid(os.geteuid()).pw_name != config.human_user):
         raise MirrorError("This project launch cannot switch to a human pass-backed API key. "
                           "Use a launcher configuration with the agent's own harness login.")
     flags = launcher.flags
     writable_dirs = list(dict.fromkeys([*launcher.writable_dirs, *members]))
+    if agent_type == AgentType.CODEX:
+        launcher, selected = _project_codex_policy(selected, launcher, root, scope, sandbox)
+        command = selected
     if agent_type == AgentType.CODEX and writable_dirs:
         # Direct terminals accept --add-dir. The remote command builder
         # routes a writable-roots config override to the owned server.
@@ -164,9 +279,8 @@ def _local_project(config: Config, name: str, apply_only: bool, command: Optiona
                                 use_sudo_for_agent=False)
     manager = MirrorManager(project_config, executor, logger)
     with _project_git_environment():
-        if private_home:
-            scope = state_root / "state/codex" / scope_id("local", config.agent_user, str(root))
-            attached = _attach_project(manager, launcher, selected[0], scope, root, env)
+        if scope is not None:
+            attached = _attach_project(manager, launcher, selected[0], scope, root, env, sandbox=sandbox)
             if attached is not None:
                 return attached
         return manager.launch_agent(MirrorContext(project_config, settings), sync=False,
@@ -175,12 +289,13 @@ def _local_project(config: Config, name: str, apply_only: bool, command: Optiona
 
 
 def run_project(config: Config, config_path: Optional[Path], name: Optional[str], apply_only: bool,
-                command: Optional[List[str]], model: Optional[str], use_sudo: bool, private_home: Optional[bool] = None) -> int:
+                command: Optional[List[str]], model: Optional[str], use_sudo: bool, private_home: Optional[bool] = None,
+                *, sandbox: Optional[str] = None) -> int:
     """Transfer to the agent before inspecting its manifest, Git repositories or hooks."""
     if name is None:
         name = _name_from_directory(_project_root(config.agent_user), Path.cwd())
     if os.geteuid() == pwd.getpwnam(config.agent_user).pw_uid:
-        return _local_project(config, name, apply_only, command, model, config_path is None, private_home)
+        return _local_project(config, name, apply_only, command, model, config_path is None, private_home, sandbox=sandbox)
     if not use_sudo:
         raise ValueError(f"Project work requires the {config.agent_user} account; enable --agent-sudo")
 
@@ -191,6 +306,7 @@ def run_project(config: Config, config_path: Optional[Path], name: Optional[str]
         "config": str(config_path.absolute()) if config_path else None,
         "cwd": str(Path.cwd()), "digest": _config_digest(config) if config_path else None,
         "name": name, "apply": apply_only, "command": command, "model": model, "private_home": private_home,
+        "sandbox": sandbox,
     })
     argv = child_python.module_argv("sucoder.project_cli", request)
     argv.insert(1, "-I")
@@ -225,7 +341,8 @@ def _agent_main() -> int:
         config = Config(human_user=request["human"], agent_user=account.pw_name,
                         agent_group=account.pw_name, mirror_root=Path("/var/tmp/coder-mirrors"))
     return _local_project(config, request["name"], request["apply"],
-                          request["command"], request["model"], config_path is None, request.get("private_home"))
+                          request["command"], request["model"], config_path is None, request.get("private_home"),
+                          sandbox=request.get("sandbox"))
 
 
 if __name__ == "__main__":

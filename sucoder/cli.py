@@ -1989,21 +1989,28 @@ def project(
     name: Optional[str] = typer.Argument(None, help="Project name (default: infer from the current project)."),
     apply_only: bool = typer.Option(False, "--apply", help="Reconcile project.yaml and return without launching."),
     harness: Optional[str] = typer.Option(None, "--harness", "-H", help="Select the local harness."),
+    agent: Optional[str] = typer.Option(None, "--agent", help="Legacy alias for --harness."),
     model: Optional[str] = typer.Option(None, "--model", "-m", help="Select the model for this launch."),
     private_home: Optional[bool] = typer.Option(None, "--private-home/--no-private-home", help="Use a persistent local Codex project home (default for subscription remote control)."),
+    sandbox: Optional[str] = typer.Option(
+        None, "--sandbox", "-s", metavar="MODE",
+        help="Sandbox for a new Codex launch: read-only, workspace-write, or danger-full-access.",
+    ),
 ) -> None:
     """Open a local agent project and its member checkouts."""
-    from .project_cli import run_project
+    from .project_cli import CODEX_SANDBOX_MODES, run_project
 
     config = _get_config(ctx)
     if _get_active_target(ctx) is not None:
         raise typer.BadParameter("project currently runs on the local host; omit --target.")
-    if apply_only and (harness or model or private_home is not None):
-        raise typer.BadParameter("--harness, --model and --private-home require a launch; omit --apply.")
-    command = _resolve_harness_command(harness=harness, agent=None, agent_command=None)
+    if apply_only and (harness or agent or model or private_home is not None or sandbox is not None):
+        raise typer.BadParameter("--harness, --agent, --model, --private-home and --sandbox require a launch; omit --apply.")
+    if sandbox is not None and sandbox not in CODEX_SANDBOX_MODES:
+        raise typer.BadParameter("Choose read-only, workspace-write, or danger-full-access.", param_hint="--sandbox")
+    command = _resolve_harness_command(harness=harness, agent=agent, agent_command=None)
     try:
         status = run_project(config, ctx.obj.get("config_path"), name, apply_only,
-                             command, model, _get_use_sudo_for_agent(ctx, config), private_home)
+                             command, model, _get_use_sudo_for_agent(ctx, config), private_home, sandbox=sandbox)
     except (ValueError, OSError, ConfigError, MirrorError, CommandError) as exc:
         typer.echo(f"Project error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
