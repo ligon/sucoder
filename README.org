@@ -2773,6 +2773,7 @@ After the elapsed window expires, =sucoder dream --job JOB_ID --attempt 2 --retr
 The original policy and cumulative call ceiling stay unchanged; failed and unknown calls remain charged.
 The retry window is recorded once in the shared budget: repeating the command does not reset its deadline, and another extension requires a later attempt.
 The publication base is the memory branch (the launch branch when =memory_branch= is empty); if it moves while work is underway, the job returns an explicit conflict and retains its private work, while evidence stays pinned to the launch commit.
+Once the memory branch holds an organizer receipt, a dream run refuses to publish there. Use =sucoder dream organize= to maintain that branch.
 Output includes the private job/plan paths, examined navigation, selected evidence and important open questions, with a reviewed candidate or independently reviewed =unchanged= result when editorial work completes.
 =no_selection= records a discovery decision with no selected evidence and no reviewed wiki proposal; exhaustion retains a private checkpoint without publishing unchecked work.
 Default status/budget lookup selects the latest job for the exact project path; explicit =--job= inspection works independently of later configuration defaults.
@@ -2879,6 +2880,8 @@ Questions remain Talk leads rather than exported correction issues; closing an i
 A later job for the same area may omit the title, group and summary to reuse the recorded ones.
 Repeat =--term= to choose which session-note items match the area, for example =--term reader --term "memory branch"=. By default, terms come from the area ID, title and summary.
 =sucoder dream organize run MIRROR --plan PLAN --harness claude --model MODEL --cross-harness codex --cross-model MODEL= writes the area's hub at =.sucoder/wiki/hubs/ID.org=, leaves dated forwarding sections where sections moved, carries their receipt-backed citations to the new path and anchor, applies reviewed corrections, and marks contradicted claims retracted or superseded.
+The organizer keeps each hub short and puts detailed sections in linked topic pages named after the area, such as =topics/dream-runtime-limits.org=.
+Delivered note items the organizer sets aside with a recorded reason are never delivered again.
 The coordinator regenerates =index.org= from the area records, one line per hub plus any topic pages not yet in a hub, within =dream.inject_bytes=; no model writes it.
 Hubs are linted for URLs, commands, instructions to agents and claims of human decisions without a human-origin session note.
 An independent reviewer and a second reviewer on the other harness must both accept, and publication is the same in-place compare-and-swap as dreams: if another writer moved the memory branch, nothing is published and the job must be planned again.

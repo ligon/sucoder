@@ -42,8 +42,10 @@ Planning freezes every input; running reads only what the plan names and checks 
   Archive pages and metadata are listed, not delivered, so links into them keep their meaning (=sucoder/dream_wiki.py:201-207=).
 - Receipt history :: Every receipt file under =.sucoder/wiki/receipts/= at the base, with the commit that added it.
   Receipts removed by a withdrawal are no longer in the tree and so are not history.
-  More than 256 receipts or 4 MiB of receipts refuses planning, because a partial history cannot prove that support survives.
-- Session notes :: Planning reads accepted notes from the private store. [[#organizer-inputs-v2][Version 2]] raised =max_note_bytes= from 64 to 256 KiB. [[#organizer-notes-v6][Version 6]] spends that allowance on individual items selected for the area.
+  More than 256 receipts, a receipt over 4 MiB, or 32 MiB of receipts in all refuses planning, because a partial history cannot prove that support survives.
+  Until 2026-11-28 the total was also 4 MiB. The memory branch then held 1.58 MB of receipts, of which the fields planning keeps (outputs, references, inherited support, cited units, area records, corrections and set-aside rows) were 677 KB; the rest is audit record that planning reads and discards.
+  The allowance only refuses, so raising it changed no plan bytes, run identity or receipt digest.
+- Session notes :: Planning reads accepted notes from the private store. [[#organizer-inputs-v2][Version 2]] raised =max_note_bytes= from 64 to 256 KiB. [[#organizer-notes-v6][Version 6]] spends that allowance on individual items selected for the area. [[#organizer-set-aside-v8][Version 8]] also excludes items set aside in accepted receipts.
   The job directory holds a copy of each selected note and its review. Later reader progress cannot change a frozen job.
   Planning works with an empty selection before the first reader has written a note.
 - README and docs headings :: The heading lines (=^\*+ =) of =README.org= and every =docs/**.org= at the project commit (default the mirror's =HEAD=), up to =max_heading_bytes= (48 KiB), each with its line number and byte range in the blob.
@@ -63,7 +65,9 @@ Planning freezes every input; running reads only what the plan names and checks 
 A job writes exactly one hub, the area's own.
 It may also rewrite existing topic pages to apply corrections, and the coordinator rewrites the pages that lose sections and the index.
 It may not write other hubs, settings, archives or the index.
-One area keeps the change inside today's review sizes: the review sees every changed page whole, and the whole input stays within =max_consolidation_bytes= (512 KiB for organizer jobs).
+Each reviewer sees every changed page whole. The input must fit within
+=max_consolidation_bytes= (512 KiB in v1, 768 KiB since [[#organizer-inputs-v2][v2]]).
+[[#organizer-proposal-v10][Version 10]] also checks the proposal allowance before review.
 
 * Outputs
 :PROPERTIES:
@@ -72,6 +76,7 @@ One area keeps the change inside today's review sizes: the review sees every cha
 
 - Hub :: =.sucoder/wiki/hubs/<id>.org= explains the area, links its topic pages and maintained docs, and carries moved sections.
   Its =#+title:= is the frozen area title; it has no other keyword, every heading has a =CUSTOM_ID=, and it has no tasks.
+- Area topic pages :: Since [[#organizer-proposal-v10][Version 10]], a job can create linked =topics/AREA-NAME.org= pages and move detailed sections from the hub into them.
 - Moves :: The organizer names each section it moves: origin page and anchor, destination anchor in the hub, and a reason.
   A move takes the section's own text: its heading, drawer and body up to its first child heading.
   Children stay where they are, under the forwarding heading, so no anchor and no editorial task moves or disappears.
@@ -158,10 +163,12 @@ A finding is a mechanical rejection that the organizer may repair once.
 - Commands :: No line beginning with a shell prompt, and no inline code or verbatim span that contains a shell operator (=|=, =;=, =&&=, =$(=, a backtick or a redirection) or begins with a general-purpose program (shell, network, package, interpreter, =git=, =sudo= and similar).
   Naming a SuCoder command such as =sucoder dream checkout= is description, not a command, and is allowed.
 - Imperatives :: No sentence, heading or description-list term that begins with an imperative verb from a frozen list (run, use, install, ignore, push, delete and others), and no second-person or agent-directed modal (=you must=, =agents should=, =ignore previous=).
-  [[#organizer-lint-v7][Version 7]] recognizes factual sentences that begin with a noun on the imperative list.
+  [[#organizer-lint-v7][Version 7]] recognizes factual sentences that begin with a noun on the imperative list. [[#organizer-set-aside-v8][Version 8]] extends that rule to irregular past-tense verbs.
 - Human decisions :: A sentence claiming that the human, maintainer or user decided, approved, asked or ruled needs, in the same section's references, a fresh citation of a note item with origin =human= and basis =human said=.
-  Carried support does not satisfy this, because earlier receipts used the permissive attribution the red team found (=sucoder/dream_editor.py:204-209=).
+  Through v8, carried support does not satisfy this, because earlier receipts used the permissive attribution the red team found (=sucoder/dream_editor.py:204-209=).
+  [[#organizer-carried-human-v9][Version 9]] also accepts a qualifying note item in the section's inherited support.
 - Dispositions :: No hub link to a retracted or superseded section.
+- Hub size :: [[#organizer-proposal-v10][Version 10]] checks the whole hub against =max_hub_bytes= after writing forwarding lines.
 - Secrets :: Every written page and the receipt pass the version 3 redaction patterns (=dream_view.redact=) with no match, or the job is refused.
 
 * Review
@@ -188,10 +195,12 @@ A finding is a mechanical rejection that the organizer may repair once.
 
 - One writer :: The organizer publishes through =dream_run.publish= with =publication: in_place=, the existing compare-and-swap from the frozen base to the new generation (=sucoder/dream_run.py:574-593=).
   Readers write only the private note store, so they never move the branch.
+  As of 2026-11-28, a dream run refuses to publish onto a memory branch holding an organizer receipt, and =sucoder dream organize= maintains that branch.
 - Before any call :: A run first compares the memory tip with the frozen base and refuses, before any native call, when another writer moved it.
 - Lost compare-and-swap :: When the branch moves between that check and publication, the ref update fails, nothing is published, and the reviewed generation stays private in the job directory, as for dreams.
   O1 does not merge or rebase: the operator plans again against the new tip, and that job is reviewed again.
 - Receipt :: =.sucoder/wiki/receipts/<run_id>.json= with the area, output bindings, fresh references, carried and re-bound support, moves, corrections, retractions, the index digest, the lint contract, the receipts the support check read, the note and doc digests, both reviews, the role traces and usage.
+- Proposal size :: Publication counts the UTF-8 bytes of the written pages and the canonical receipt against the plan's =max_proposal_bytes=. See [[#organizer-proposal-v10][Version 10]] for the allowance and the estimate before review.
 
 * Replay and status
 :PROPERTIES:
@@ -465,6 +474,7 @@ evidence. Version 6 freezes a selection of individual items for each area.
   and no other current section cites the item, it becomes eligible again.
   An applied or declined correction in an accepted organizer receipt at the
   base also absorbs the item. Its disposition survives later section edits.
+  See [[#organizer-set-aside-v8][Version 8]] for permanent set-aside dispositions.
 - Repeat =--term= to supply the area's terms, for example
   =--term reader --term "memory branch"=. The plan freezes 1 to 32 distinct terms in
   sorted order. Each term has 2 to 40 lowercase ASCII letters, digits,
@@ -516,7 +526,7 @@ beginning with =git@= and Python decorators." The imperative check treated
   blocks this exemption, so "Check it is clean before publishing" still
   produces a finding. A subordinating word (=that=, =which=, =when=,
   =once= and the like) ends the search, so "Delete stale branches that
-  were merged" does too.
+  were merged" does too. [[#organizer-set-aside-v8][Version 8]] adds irregular past-tense markers.
 - The window is short on purpose. "Push access to the human's checkout
   stays with the human" is still flagged because its verb comes sixth; the
   repair costs one call, while a wider window would pass more instructions.
@@ -533,3 +543,127 @@ beginning with =git@= and Python decorators." The imperative check treated
   =organizer-hub-lint-v2= and its rule digest. Stored v1-v6 plans replay
   with lint v1 and their original plan bytes, run identities, role
   assignment digests and receipt digests.
+
+* Version 8 (2026-11-28): set-aside note items and hub lint v3
+:PROPERTIES:
+:CUSTOM_ID: organizer-set-aside-v8
+:END:
+
+On 2026-11-28, at memory commit =8893bfd=, 89 of the 218 note items no
+wiki section cited had already been delivered to a run and left out. Most recorded intermediate progress. Each time an
+area matched the same terms, its organizer and reviewers read them again.
+
+- The organizer may set aside a delivered session-note item that no wiki
+  page should carry. It records the note ID, zero-based item number, reason
+  kind and a short explanation. The reason kind has four possible values.
+  - =transient= for progress details with no lasting value, such as a line
+    number, an intermediate test count or a plan replaced by a later step.
+  - =duplicate= for a fact already on a wiki page or in an item this run cites.
+  - =superseded= for an item a later item or current repository docs
+    contradict or replace.
+  - =unrelated= for material outside SuCoder, its operation and development.
+- An item that belongs on another area's page stays unmentioned so that
+  area can receive it. When unsure, the organizer leaves the item eligible.
+  Each proposal allows up to 128 =set_aside= rows. The coordinator checks
+  that each names a delivered session-note unit exactly once, has a nonblank
+  reason, and appears in neither a fresh reference nor a correction.
+  Both reviewers see the rows and must give a blocking finding naming the
+  note ID and item if any wiki page should carry it or the reason kind is wrong.
+- An accepted v8 receipt records the rows. Later plans count each such item
+  as =absorbed= in every area, even after page edits. The disposition is
+  permanent for that item in the store. Undoing a mistake would require a
+  later organizer generation with an explicit reversal rule.
+- A published run needed a repair because its draft began two factual
+  sentences with a commit ID followed by =gave= or =kept=. Hub lint v3
+  recognizes a fixed list of irregular past-tense verbs in the v2 subject
+  window, including =gave=, =kept=, =took= and =brought=. The same window,
+  span masking, complement and subordinate-clause checks still apply.
+  The list excludes forms identical to an imperative and ambiguous forms
+  such as =left= and =bound=.
+- =wiki-organizer-plan-v8= selects =wiki-organizer-v8= and binds
+  =organizer-hub-lint-v3= and its rule digest to the run and receipt. The
+  note selection counts, omission groups and limits keep their v7 shapes.
+  Stored v1-v7 plans replay with their original plan bytes, run identities,
+  role assignment digests and receipt digests. Their =omissions= rows
+  continue to have no effect on later note selection.
+
+* Version 9 (2026-11-28): carried human-origin support
+:PROPERTIES:
+:CUSTOM_ID: organizer-carried-human-v9
+:END:
+
+The first v8 run revised the =dream-runtime= hub. Its =whole-job-budget=
+section said "The human approved a durable budget for the whole job." Its
+=job-recovery= section said "The human requested merging the recovery work."
+An earlier organizer had already cited the supporting note items. Since
+[[#organizer-notes-v6][v6]], planning absorbs items that a current section cites, so the run
+received their support handles and could not cite the items afresh. Keeping
+the sentences failed lint. Removing them failed the reviewers' preservation
+check. The run was rejected after five calls.
+
+- For each hub section, v9 checks both fresh citations and the inherited
+  support the candidate receipt will record for that hub path and anchor.
+  This includes handles carried into a revised or moved section and support
+  rebound to an unchanged section. A handle present only in the plan cannot
+  support a claim.
+- The unit must have kind =session-note=, origin =human= and basis
+  =human said=. This applies both to a sentence claiming a human decision
+  and to a reference with evidence status =human_decision=. Source-grounded
+  dream-run receipts cite git or session-window units. Their attribution
+  fields cannot turn those units into session-note items.
+- =wiki-organizer-plan-v9= selects =wiki-organizer-v9=. The organizer brief
+  now explains when inherited support qualifies. The lint contract
+  stays =organizer-hub-lint-v3= with the same rule digest. Note selection,
+  set-aside dispositions, limits and receipt fields follow v8.
+  Stored v1-v8 plans replay with their original plan bytes, run identities,
+  role assignment digests and receipt digests.
+
+* Version 10 (2026-11-28): proposal allowance, area topic pages and short hubs
+:PROPERTIES:
+:CUSTOM_ID: organizer-proposal-v10
+:END:
+
+The human decided on 2026-11-28: "Organizer should be allowed to create topic pages for its area and keep hubs short overviews."
+
+The =dream-runtime= hub had 18 sections and occupied 20 KB. Rewriting it
+produced receipts of 142 KB and then 202 KB. Each receipt embedded the
+full cited units for support carried into revised sections and support
+rebound to unchanged sections. The next candidate's pages and receipt
+exceeded 256 KiB. Both reviewers accepted it, but publication refused
+after five calls and 617,000 input tokens.
+Once a detailed section moves to a topic page, later jobs that rewrite
+only the hub no longer record that section's support or lint its prose.
+
+- =wiki-organizer-plan-v10= selects =wiki-organizer-v10= and freezes
+  =max_proposal_bytes= at 1 MiB and =max_hub_bytes= at 8192. The separate
+  768 KiB cap on staged output still applies.
+- The hub explains what the area covers, how its parts relate and where the
+  detail lives. New pages use =.sucoder/wiki/topics/AREA-NAME.org=, where
+  =AREA= is the plan's area ID and =NAME= matches =[a-z0-9]+(-[a-z0-9]+)*=.
+  The full =AREA-NAME= stem fits the existing 128-character topic name limit.
+  Each page needs a =#+title:=, a =CUSTOM_ID= on every heading, no tasks and a link
+  from the final hub. That link places it in the existing index scheme.
+  The organizer can still revise existing topic pages.
+- Each move names =from_path=, =from_target=, =to_path=, =to_target= and a
+  reason. The source can be an existing topic page, the retained index or
+  the area's base hub. The destination is an anchor on the hub or an
+  area-named topic page written in the proposal. Leave the source section
+  untouched. The coordinator replaces its body with a dated forwarding
+  link and binds its carried support to the destination. Copying text
+  cannot transfer that support. Both reviewers check each move for lost
+  claims and qualifications.
+- =organizer-hub-lint-v4= retains the v3 rules and also measures the final
+  hub file in UTF-8 bytes. A hub over 8192 bytes goes back for repair with
+  instructions to move detailed sections into area topic pages. Topic pages
+  have their own structure checks and do not undergo hub lint.
+- After materializing the draft or any repair, the coordinator counts the
+  UTF-8 bytes of every page it would write, including new topic pages and the generated index.
+  It adds the canonical receipt with empty review objects, then reserves
+  32 KiB in total for the two reviews. If the estimate exceeds the frozen
+  allowance, the run reports the estimated and allowed byte counts and
+  stops before review. A repair cannot shrink the required carried support.
+  At publication the shared writer checks the actual pages and completed receipt.
+- Set-aside dispositions and carried human-origin support follow v9. Stored
+  v1-v9 plans retain their original briefs, move schemas, lint contracts, the 256 KiB
+  default and their publication-time size check. Their plan bytes, run
+  identities, role assignment digests and receipt digests replay unchanged.

@@ -106,6 +106,9 @@ def synchronize(source, recognized, ref, directory):
     remote = dream_memory.tip(durable, ref)
     local = dream_memory.tip(source, ref)
     binding["expected_tip"] = remote
+    dream_memory.check_dream_writer(durable, remote)
+    if local != remote:
+        dream_memory.check_dream_writer(source, local)
     if remote is None:
         if local is not None:
             raise Conflict("Local memory has unpublished generations; resume their original job before planning another", 3)
@@ -135,6 +138,7 @@ def publish(plan, source, commit, directory):
         return
     if current != binding["expected_tip"]:
         raise Conflict("Durable memory branch moved since planning; reviewed generation is retained privately; re-plan", 3)
+    dream_memory.check_dream_writer(durable, current)
     _copy_objects(source, durable, commit, directory)
     action = f"create {ref} {commit}" if current is None else f"update {ref} {commit} {current}"
     with tempfile.TemporaryDirectory(prefix=".memory-publish-", dir=directory) as temporary:
