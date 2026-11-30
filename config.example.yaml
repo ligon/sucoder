@@ -90,6 +90,8 @@ system_prompt: /home/<your-username>/.sucoder/system_prompt.org
 # Requires a Codex build with `app-server --remote-control` and ChatGPT login
 # on the target. --remote-control / --remote-control-only / --no-remote-control
 # override this setting for one launch. Existing sessions keep their mode.
+# For a local `sucoder project` launch, use --sandbox to select a Codex
+# sandbox for that invocation. Without a configured policy it uses workspace-write.
 # Requires Linux bwrap namespace support. Every new remote server gets private
 # managed state and a fresh identity; renewals require pairing again. Without
 # local-tier clone placement, state uses a retained private /tmp root. An explicit

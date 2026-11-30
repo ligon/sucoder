@@ -319,6 +319,14 @@ Press Enter to confirm continuation.
 With no terminal, reopening a live project reports its server status.
 Each new server receives its own relay identity.
 
+Choose the harness with =--harness= (=-H=), or use its legacy alias =--agent=.
+For a new Codex launch, =--sandbox= (=-s=) accepts =read-only=, =workspace-write=, or =danger-full-access=.
+Without the flag, the launcher defaults to =workspace-write= and supplies the project member directories as writable roots, unless the launcher or a local Codex configuration already selects a sandbox or profile, or marks the project untrusted.
+The default does not change approval settings.
+Use =sucoder project NAME --sandbox danger-full-access= to explicitly opt out of filesystem sandboxing for a new launch.
+Remove any competing sandbox flags from the configured launcher before passing =--sandbox=.
+If the project server is already running, omit =--sandbox= to attach or end the existing launch normally before requesting a different setting.
+
 For example, initialize an agent project without starting a model:
 
 #+begin_src sh
