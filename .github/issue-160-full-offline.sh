@@ -27,8 +27,12 @@ printf '%s\n' 'human_user: root' 'agent_user: coder' 'agent_group: coder' \
 fixture_log="$RUNNER_TEMP/issue160-live.jsonl"
 fixture_job=
 cleanup() {
+  status=$?
+  if [[ "$status" != 0 ]]; then
+    sudo -n journalctl -b -u 'sucoder-local-message*' --no-pager -n 30 || true
+  fi
   sudo -n systemctl stop sucoder-local-message.socket >/dev/null 2>&1 || true
-  if [[ -n "$fixture_job" ]] && kill -0 "$fixture_job" 2>/dev/null; then
+  if [[ -n "$fixture_job" ]] && sudo -n kill -0 "$fixture_job" 2>/dev/null; then
     sudo -n kill -TERM "$fixture_job" 2>/dev/null || true
   fi
   if [[ -f "$fixture_log" ]]; then
@@ -45,7 +49,7 @@ sudo -n env PATH="$fixture_path" unshare --net /bin/bash -euc '
 fixture_job=$!
 for _ in $(seq 1 100); do
   grep -q '"state": "ready"' "$fixture_log" && break
-  kill -0 "$fixture_job"
+  sudo -n kill -0 "$fixture_job"
   sleep 0.1
 done
 project=$(jq -er 'select(.state == "ready") | .project' "$fixture_log")
@@ -72,6 +76,8 @@ sleep 0.25
 wrong_project=$(localcall local:Unlisted160_agent "$message" 2>&1)
 wrong_project_rc=$?
 set -e
+printf 'wrong UID exit=%s %s\nwrong project exit=%s %s\n' \
+  "$wrong_uid_rc" "$wrong_uid" "$wrong_project_rc" "$wrong_project"
 test "$wrong_uid_rc" = 3
 grep -F 'caller UID is not allowed' <<< "$wrong_uid"
 test "$wrong_project_rc" = 3
@@ -86,6 +92,7 @@ printf '%s\n' "$sent"
 message_id=$(sed -n "s/^sent \([0-9a-f]\{8\}\) to local:$project$/\1/p" <<< "$sent")
 test -n "$message_id"
 wait "$fixture_job"
+fixture_job=
 jq -e --arg id "$message_id" --argjson uid "$uid" \
   'select(.state == "verified" and .message_id == $id and .caller_uid == $uid and .loopback_requests == 1)' \
   "$fixture_log" >/dev/null
