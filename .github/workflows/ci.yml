@@ -1,4 +1,4 @@
-name: Issue 160 isolated peer-UID fixture
+name: Issue 160 disposable acceptance
 
 on:
   workflow_dispatch:
@@ -33,3 +33,5 @@ jobs:
             tests/test_local_message_broker.py::test_root_listener_and_distinct_accounts_with_same_socket_group \
             | tee "$RUNNER_TEMP/issue-160-result.txt"
           grep -Eq '(^|[[:space:]])1 passed([,[:space:]]|$)' "$RUNNER_TEMP/issue-160-result.txt"
+      - name: Exercise the real systemd socket, distinct UIDs and native offline Codex
+        run: bash .github/issue-160-full-offline.sh
