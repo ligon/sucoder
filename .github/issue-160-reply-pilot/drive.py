@@ -34,6 +34,29 @@ def check(stage, config, log):
                                     capture_output=True, text=True, timeout=90)
             print(result.stdout)
             if result.returncode:
+                subprocess.run(
+                    ["sudo", "-n", "-u", "coder", command[0], "-I", "-B", "-c", """
+import json, os, sys
+from pathlib import Path
+from sucoder import local_message_broker as broker, local_messages, reply_probe
+
+details = json.loads(Path(sys.argv[1]).read_text())
+for item in details["checks"][:2]:
+    msg = item["id"]
+    entry = broker._load_reply_receipt(msg)
+    print("direct broker", item["case"], broker._reply(1003, {details["project"]},
+        {"operation": "reply", "id": msg}))
+    recipient = entry["local_codex"]
+    for root, path in local_messages._rollout_paths(recipient, recipient["thread"]):
+        data = local_messages._read_broker_rollout(root, path, 1024 * 1024)
+        print("direct rollout", item["case"], len(data),
+            reply_probe.read_transcript(data, "codex", msg, entry["header"],
+                entry["sent_epoch"], expected_frame=entry["frame"]))
+""", command[5]],
+                    check=False, timeout=20)
+                subprocess.run(["sudo", "-n", "journalctl", "--no-pager", "-n", "150", "-u",
+                                "sucoder-local-message.socket", "-u", "sucoder-local-message@*.service"],
+                               check=False, timeout=20)
                 raise RuntimeError("Coordinator check failed: " + result.stderr)
             evidence = json.loads(result.stdout)
             if evidence["state"] != "verified" or evidence["caller_uid"] != 1003 \
