@@ -22,6 +22,7 @@ npm install --no-audit --no-fund --prefix "$RUNNER_TEMP/issue160-codex" @openai/
 sudo -n cp -a "$RUNNER_TEMP/issue160-codex/node_modules" "$pilot/"
 
 cfg="$pilot/coordinator.yml"
+sudo -n install -m 0644 /dev/null "$cfg"
 printf '%s\n' 'human_user: root' 'agent_user: coder' 'agent_group: coder' \
   'mirror_root: /home/coder/projects' | sudo -n tee "$cfg" >/dev/null
 fixture_log="$RUNNER_TEMP/issue160-live.jsonl"
@@ -56,6 +57,7 @@ project=$(jq -er 'select(.state == "ready") | .project' "$fixture_log")
 message=$(jq -er 'select(.state == "ready") | .message' "$fixture_log")
 uid=$(id -u coordinator)
 sudo -n install -m 0644 examples/local-message-broker/sucoder-local-message.socket /run/systemd/system/
+sudo -n install -m 0644 /dev/null /run/systemd/system/sucoder-local-message@.service
 sed -e "s|/opt/sucoder/venv/bin/python|$pilot/venv/bin/python|" \
   -e "s/--caller-uid 1003 --project SuCoder_agent/--caller-uid $uid --project $project/" \
   examples/local-message-broker/sucoder-local-message@.service |
@@ -69,7 +71,7 @@ localcall() {
   sudo -n -u coordinator "$client" --config "$cfg" --no-agent-sudo message "$@"
 }
 set +e
-wrong_uid=$(sudo -n -u www-data -g coordinator "$client" --config "$cfg" --no-agent-sudo \
+wrong_uid=$(sudo -n runuser -u www-data -G coordinator -- "$client" --config "$cfg" --no-agent-sudo \
     message "local:$project" "$message" 2>&1)
 wrong_uid_rc=$?
 sleep 0.25
