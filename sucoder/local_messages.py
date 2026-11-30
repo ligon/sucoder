@@ -19,13 +19,15 @@ import typer
 
 from . import child_python, replies, reply_probe
 from .codex_remote_client import RPC, RemoteError, load_receipt, process_start
-from .codex_state import project_state_root, scope_id
+from .codex_state import RUN_ID, project_state_root, scope_id
 from .executor import CommandExecutor, CommandError
 from .messaging import frame, frame_header, new_message_id, sanitize_reply
 
 _THREAD = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 _TMP = Path("/tmp")  # codex_state_runner's --temporary-local-root
+BROKER_ROLLOUT_BYTES = 8 * 1024 * 1024
+BROKER_ROLLOUT_FILES = 8
 
 
 @contextmanager
@@ -111,25 +113,32 @@ def _deliver(candidate, line):
             raise RemoteError("recipient cannot accept a message in state " + state)
 
 
+def _rollout_paths(recipient, tid):
+    run = Path(recipient["run"])
+    home = run / "home"
+    for path in home.joinpath("sessions").glob("*/*/*/*-" + tid + ".jsonl"):
+        yield run, path
+    for path in home.joinpath("archived_sessions").glob("*-" + tid + ".jsonl"):
+        yield run, path
+    # A run's durable replica survives retirement of its temporary directory.
+    durable = Path(recipient["durable"])
+    replica = durable / "codex" / run.parent.name / "runs" / run.name / "rollouts" / (tid + ".jsonl")
+    if replica.is_file():
+        yield durable, replica
+
+
 def _answer(entry):
     recipient = entry["local_codex"]
     tid = recipient["thread"]
     if not _THREAD.fullmatch(tid):
         raise ValueError("Invalid saved local thread id")
-    run = Path(recipient["run"])
     stamp, msg_id = entry["sent_epoch"], entry["id"]
     mailbox = reply_probe.read_mailbox([str(Path.home() / ".sucoder/mail"),
                                        str(Path(recipient["cwd"]) / ".sucoder/mail")], msg_id, stamp)
     if mailbox is not None:
         return {"status": "replied", "reply": mailbox}
-    paths = list((run / "home/sessions").glob("*/*/*/*-" + tid + ".jsonl"))
-    paths.extend((run / "home/archived_sessions").glob("*-" + tid + ".jsonl"))
-    # A run's durable replica survives retirement of its temporary directory.
-    replica = Path(recipient["durable"]) / "codex" / run.parent.name / "runs" / run.name / "rollouts" / (tid + ".jsonl")
-    if replica.is_file():
-        paths.append(replica)
     answers = []
-    for path in paths:
+    for _, path in _rollout_paths(recipient, tid):
         try:
             answer = reply_probe.read_transcript(reply_probe.read_file(path), "codex", msg_id,
                                                  entry["header"], stamp)
@@ -143,6 +152,74 @@ def _answer(entry):
             if answer["status"] == status:
                 return answer
     return reply_probe.strongest(answers) if answers else {"status": "unreadable"}
+
+
+def _read_broker_rollout(root, path, limit):
+    """Pin components and accept only an owned, bounded rollout."""
+    if root.anchor != "/" or root == Path("/") or ".." in path.parts or not path.is_relative_to(root):
+        raise ValueError("Invalid saved rollout path")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open("/", flags)
+    try:
+        for depth, component in enumerate(path.parts[1:-1], start=1):
+            child = os.open(component, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+            if depth >= len(root.parts) - 1:
+                info = os.fstat(directory)
+                if info.st_uid != os.getuid() or info.st_mode & 0o022:
+                    raise reply_probe.Unreadable("Unsafe rollout directory")
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o022 or info.st_size > limit):
+                raise reply_probe.Unreadable("Unsafe or oversized rollout")
+            data = stream.read(limit + 1)
+        if len(data) > limit:
+            raise reply_probe.Unreadable("Rollout read budget exceeded")
+        return data
+    finally:
+        os.close(directory)
+
+
+def broker_answer(entry):
+    """One tagged reply from the recorded thread, never mailbox or pane data."""
+    recipient = entry["local_codex"]
+    tid, run = recipient["thread"], Path(recipient["run"])
+    if not _THREAD.fullmatch(tid) or not RUN_ID.fullmatch(run.name):
+        raise ValueError("Invalid saved run/thread identity")
+    remaining = BROKER_ROLLOUT_BYTES
+    answers = set()
+    checked = False
+    for count, (root, path) in enumerate(_rollout_paths(recipient, tid), start=1):
+        if count > BROKER_ROLLOUT_FILES:
+            return {"state": "unavailable"}
+        try:
+            data = _read_broker_rollout(root, path, remaining)
+        except FileNotFoundError:  # the live rollout can move to the archive
+            continue
+        remaining -= len(data)
+        newline = data.find(b"\n")
+        if newline <= 0:
+            return {"state": "unavailable"}
+        meta = json.loads(data[:newline])
+        payload = meta.get("payload") if isinstance(meta, dict) else None
+        if not isinstance(payload, dict) or meta.get("type") != "session_meta" or payload.get("id") != tid:
+            return {"state": "unavailable"}
+        result = reply_probe.read_transcript(data, "codex", entry["id"], entry["header"],
+                                             entry["sent_epoch"], expected_frame=entry["frame"])
+        state = result["status"]
+        if state == "replied":
+            text = sanitize_reply(result["reply"], max_lines=1)
+            if text:
+                answers.add(text)
+        checked |= state in ("replied", "seen", "queued", "absent")
+    if len(answers) > 1:
+        return {"state": "unavailable"}
+    if answers:
+        return {"state": "replied", "reply": answers.pop()}
+    return {"state": "no_reply" if checked else "unavailable"}
 
 
 def _work(req):

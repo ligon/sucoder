@@ -1,8 +1,9 @@
-"""Send-only, socket-activated route to an allowlisted local Codex project."""
+"""Socket-activated send and caller-owned replies for local Codex projects."""
 
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import datetime
 import json
 import os
@@ -15,11 +16,11 @@ import time
 
 import typer
 
-from . import local_messages, replies
+from . import local_messages, replies, reply_probe
 from .codex_remote_client import RemoteError
 from .codex_state import scope_id
 from .dispatch_protocol import atomic_json
-from .messaging import frame, frame_header, new_message_id
+from .messaging import frame, frame_header, new_message_id, sanitize_reply
 
 ENDPOINT = "/run/sucoder-local-message.sock"
 RECEIPTS = Path("/var/lib/sucoder-local-message")
@@ -150,21 +151,123 @@ def _send(caller_uid, projects, request):
     return {"state": "accepted", "id": msg_id}
 
 
+def _load_reply_receipt(msg_id):
+    """The ID was validated by the caller. Read a private record, not a name supplied as a path."""
+    directory = os.open(RECEIPTS, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        root = os.fstat(directory)
+        if root.st_uid != os.getuid() or root.st_mode & 0o077:
+            raise PermissionError("Broker receipts require private service state")
+        try:
+            fd = os.open(msg_id + ".json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                        or info.st_mode & 0o077 or info.st_nlink != 1 or info.st_size > MAX_FRAME):
+                    return None
+                raw = stream.read(MAX_FRAME + 1)
+            if len(raw) <= MAX_FRAME:
+                entry = json.loads(raw)
+                if isinstance(entry, dict):
+                    return entry
+        except (OSError, ValueError, RecursionError):
+            # An absent or untrustworthy file cannot prove ownership. Expose
+            # neither its existence nor any OS/JSON diagnostics to the caller.
+            pass
+        return None
+    finally:
+        os.close(directory)
+
+
+def _reply(caller_uid, projects, request):
+    msg_id = request.get("id")
+    if set(request) != {"operation", "id"} or not isinstance(msg_id, str) or not replies.valid_message_id(msg_id):
+        return {"state": "invalid"}
+    try:
+        entry = _load_reply_receipt(msg_id)
+    except OSError:
+        return {"state": "unavailable"}
+    hidden = {"state": "not_found"}
+    if (entry is None or entry.get("id") != msg_id or type(entry.get("local_broker_uid")) is not int
+            or entry["local_broker_uid"] != caller_uid):
+        return hidden
+    recipient = entry.get("recipient")
+    name = recipient.get("mirror") if isinstance(recipient, dict) else None
+    if not isinstance(name, str) or not name.startswith("local:") or name[6:] not in projects:
+        return hidden
+    header, line, stamp = entry.get("header"), entry.get("frame"), entry.get("sent_epoch")
+    if (not isinstance(header, str) or not header.startswith("[message " + msg_id + " ")
+            or not isinstance(line, str) or not line.startswith(header + " ")
+            or type(stamp) not in (float, int) or not 0 < stamp < float("inf")):
+        return {"state": "unavailable"}
+    try:
+        agent = pwd.getpwuid(os.getuid())
+        project = str(Path(agent.pw_dir) / "projects" / name[6:])
+        if Path(entry["local_codex"]["run"]).parent.name != scope_id("local", agent.pw_name, project):
+            return {"state": "unavailable"}
+        return local_messages.broker_answer(entry)
+    except (OSError, KeyError, TypeError, ValueError, OverflowError, RecursionError, reply_probe.Unreadable):
+        return {"state": "unavailable"}
+
+
 def serve_connection(conn, caller_uid, projects):
     """Serve one accepted connection. Admission happens before reading text."""
     try:
-        if _peer_uid(conn) != caller_uid:
+        uid = _peer_uid(conn)
+        if uid != caller_uid:
             _write_frame(conn, {"state": "denied"})
             return
         _write_frame(conn, {"state": "ready"})
         try:
-            response = _send(caller_uid, projects, _read_frame(conn, ADMISSION_TIMEOUT))
+            request = _read_frame(conn, ADMISSION_TIMEOUT)
+            operation = _reply if request.get("operation") == "reply" else _send
+            response = operation(uid, projects, request)
         except (ValueError, RecursionError):
             response = {"state": "invalid"}
         _write_frame(conn, response)
     except OSError:
         # The caller may have disconnected. Never retry a send here.
         pass
+
+
+@contextmanager
+def _broker_channel():
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(ADMISSION_TIMEOUT)
+        conn.connect(ENDPOINT)
+        # PID 1 owns the listening socket. Send nothing to a user-owned peer.
+        if _peer_uid(conn) != 0:
+            raise PermissionError("the local message listener is not operator-owned")
+        greeting = _read_frame(conn, ADMISSION_TIMEOUT)
+        if greeting.get("state") != "ready":
+            raise PermissionError("caller UID is not allowed by the local message broker")
+        yield conn
+
+
+def peek_delegated_reply(msg_id):
+    if not replies.valid_message_id(msg_id):
+        raise typer.BadParameter("Expected --reply local:ID with an eight-digit hex ID.")
+    try:
+        with _broker_channel() as conn:
+            _write_frame(conn, {"operation": "reply", "id": msg_id})
+            response = _read_frame(conn, REPLY_TIMEOUT)
+    except (OSError, ValueError, RecursionError) as exc:
+        typer.echo("Local Codex reply lookup unavailable.", err=True)
+        raise typer.Exit(3) from exc
+    state = response.get("state")
+    if state == "replied" and isinstance(response.get("reply"), str):
+        text = sanitize_reply(response["reply"], max_lines=1)
+        if text:
+            typer.echo("REPLY " + msg_id + ": " + text)
+            return
+    if state == "no_reply":
+        typer.echo("No tagged reply for " + msg_id + ".")
+        raise typer.Exit(replies.EXIT_NO_ANSWER)
+    if state == "not_found":
+        typer.echo("Local message receipt not found.", err=True)
+        raise typer.Exit(1)
+    typer.echo("Local Codex reply lookup unavailable.", err=True)
+    raise typer.Exit(3)
 
 
 def send_delegated(project, text, wait, dry_run):
@@ -174,16 +277,7 @@ def send_delegated(project, text, wait, dry_run):
         raise typer.BadParameter("Delegated delivery needs local:NAME_agent and a nonempty message of at most 8192 bytes.")
     sent_request = False
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-            conn.settimeout(ADMISSION_TIMEOUT)
-            conn.connect(ENDPOINT)
-            # PID 1 owns the listening socket. Do not send message text to a
-            # user-owned listener, even if the endpoint path was replaced.
-            if _peer_uid(conn) != 0:
-                raise PermissionError("the local message listener is not operator-owned")
-            greeting = _read_frame(conn, ADMISSION_TIMEOUT)
-            if greeting.get("state") != "ready":
-                raise PermissionError("caller UID is not allowed by the local message broker")
+        with _broker_channel() as conn:
             sent_request = True
             _write_frame(conn, {"project": project, "text": text, "dry_run": dry_run})
             response = _read_frame(conn, REPLY_TIMEOUT)
