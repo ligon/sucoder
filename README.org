@@ -1182,8 +1182,13 @@ sucoder attention --tmux        # one line from the cache, for status-right
 A session with no record (launched before =attention.hooks= was on, or
 by a harness without hooks) is still listed, as =untracked=: running,
 state unknown.  Local ones are found in the process table, cluster ones
-by =squeue= in the same round trip as the records.  Restart such a
-session through SuCoder to track it.
+by =squeue= in the same round trip as the records.
+For a local Codex project, a live managed server is enough to show the
+project as =untracked= if its record is missing or older than the server.
+For event status, launch the project with a configuration that enables
+=attention.hooks= and review the Codex hooks in that project's home.
+Running =project= from a separate agent login uses that login's settings,
+not the operator watcher's settings.
 
 =--watch= uses warm connections only and never prompts, so it can run
 unattended in a tmux window beside the tunnel keeper.  It writes

@@ -47,6 +47,7 @@ import re
 import shlex
 import time
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 RECORD_DIR = ".sucoder/attention"  # relative to the agent's $HOME
@@ -179,6 +180,10 @@ def hook_shell_command(key: Optional[str], *, event: Optional[str] = None,
         f't="$d/.{name}.$$"; '
         f'{{ printf {stamp}; '
         f'{body}; }} > "$t" 2>/dev/null '
+        # A project worker can start under 077. Publish group-readable status
+        # only under a directory already granting its group read and search.
+        '&& { case "$(stat -Lc %a -- "$d" 2>/dev/null)" in '
+        '*[57]?) chmod g+r -- "$t" 2>/dev/null || :;; esac; } '
         f'&& mv -f "$t" "$d/{name}{RECORD_SUFFIX}" 2>/dev/null; '
         'rm -f "$t" 2>/dev/null; exit 0'
     )
@@ -555,6 +560,7 @@ class LiveSession:
     session_id: Optional[str] = None
     cwd: Optional[str] = None
     transcript_path: Optional[str] = None
+    started_at: Optional[int] = None  # observed process start, in the hook record's epoch seconds
 
 
 # The wrapped script of ``LocalExecutor.run_agent``:
@@ -668,6 +674,94 @@ def local_live_sessions(launches: Iterable[Tuple[str, str, Optional[str]]], *,
     return out
 
 
+_PROJECT_RUNNER = re.compile(r"codex-state-runner-([A-Za-z0-9][A-Za-z0-9._-]*_agent)-[0-9a-f]{16}\.py")
+
+
+def _managed_project(argv: Sequence[str], home: Path, agent_user: str) -> Optional[Path]:
+    """Bind a staged local runner to the same project identity the launcher used."""
+    from .codex_state import scope_id
+
+    if len(argv) < 5 or argv[2] != "--scope":
+        return None
+    script = Path(argv[1])
+    match = _PROJECT_RUNNER.fullmatch(script.name)
+    if not match or script.parent != home / ".cache" / "sucoder" or "--" not in argv:
+        return None
+    project = home / "projects" / match[1]
+    flags = argv[4:argv.index("--")]
+    if "--remote-helper" not in flags or argv[3] != scope_id("local", agent_user, str(project)):
+        return None
+    return project
+
+
+def _proc_clock(proc: Path) -> Optional[Tuple[int, int]]:
+    try:
+        with (proc / "stat").open() as handle:
+            boot = next(int(line.split()[1]) for line in handle if line.startswith("btime "))
+        hz = os.sysconf("SC_CLK_TCK")
+        return (boot, hz) if hz > 0 else None
+    except (OSError, ValueError, IndexError, StopIteration):
+        return None
+
+
+def scan_local_project_servers(*, agent_user: str, agent_uid: Optional[int], agent_home: str,
+                               host: str, proc_root: str = "/proc") -> List[LiveSession]:
+    """Observe live managed project servers from public process metadata only.
+
+    An exec-style project launch no longer has the legacy bash wrapper. Match
+    the same-owner native Unix-socket server and its staged runner ancestor.
+    Neither a running launcher alone nor a private socket/receipt is evidence
+    used here, and process liveness implies no particular conversation state.
+    """
+    if agent_uid is None:
+        return []
+    proc, home = Path(proc_root), Path(agent_home)
+    try:
+        children = list(proc.iterdir())
+    except OSError:
+        return []
+    clock = _proc_clock(proc)
+    table = {}
+    servers = []
+    for p in children:
+        try:
+            if not p.name.isdigit() or p.stat().st_uid != agent_uid:
+                continue
+            fields = (p / "stat").read_text().rsplit(")", 1)[1].split()
+            if fields[0] in {"Z", "X", "x"}:
+                continue
+            parent, start = int(fields[1]), int(fields[19])
+            with (p / "cmdline").open("rb") as handle:
+                argv = [os.fsdecode(arg) for arg in handle.read(1 << 20).split(b"\0") if arg]
+        except (OSError, ValueError, IndexError):
+            continue
+        if not argv:
+            continue
+        table[int(p.name)] = (parent, start, _managed_project(argv, home, agent_user))
+        if (os.path.basename(argv[0]) == CODEX and argv[1:3] == ["app-server", "--remote-control"]
+                and len(argv) >= 5 and argv[-2] == "--listen" and argv[-1].startswith("unix://")):
+            servers.append((parent, start))
+    observed = {}
+    for parent, server_start in sorted(servers, key=lambda item: item[1]):
+        child_start = server_start
+        # A stale/reused parent, wrong owner or unexpectedly deep lineage is
+        # inconclusive. First entry per project is the earliest current server.
+        for _ in range(16):
+            ancestor = table.get(parent)
+            if ancestor is None or ancestor[1] > child_start:
+                break
+            parent, child_start, project = ancestor
+            if project is not None:
+                observed.setdefault(project, server_start)
+                break
+    return [
+        LiveSession(mirror=p.name, targets=(None,), label=LOCAL_TARGET, host=host, cwd=str(p),
+                    detail="local Codex project server; attention state unknown",
+                    started_at=clock[0] + start // clock[1] if clock else None)
+        for p, start in sorted(observed.items())
+    ]
+
+
 LIVE_MARKER = "\x1fsucoder-live"
 LIVE_RC_MARKER = "\x1fsucoder-live-rc "
 
@@ -740,13 +834,15 @@ def live_from_tmux(text: str, *, target: str, host: str,
 
 def mark_untracked(statuses: Sequence[Status], live: Iterable[LiveSession]) -> List[Status]:
     """*statuses* plus an ``untracked`` status for each live session that
-    has no record, or only an ``ended`` one (which it then replaces)."""
+    has no record, or one that is ended or predates a known live server."""
     by_key = {s.key: s for s in statuses}
     drop: Set[str] = set()
     added: Dict[str, Status] = {}
     for ls in live:
         keys = [attention_key(ls.mirror, t) for t in ls.targets] or [attention_key(ls.mirror, ls.label)]
-        if any(k in by_key and by_key[k].state != "ended" for k in keys):
+        if any(k in by_key and by_key[k].state != "ended"
+               and (ls.started_at is None or by_key[k].at is None or by_key[k].at >= ls.started_at)
+               for k in keys):
             continue
         drop.update(k for k in keys if k in by_key)
         if len(ls.targets) == 1:

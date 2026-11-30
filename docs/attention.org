@@ -75,7 +75,9 @@ Design choices, each for a stated reason:
   A status write must not block a turn.
 - Where the agent runs :: =$HOME= of the account running the agent.
   On Savio that is the NFS home, readable from any login node over the existing mux.
-  On vantage it is =~coder=, mode 2770 and group =coder=, which =ligon= belongs to; the agent's =umask 0007= makes the record group-readable.
+  A local operator in the agent's shared Unix group can read the =attention/= directory if that group has read and search access.
+  When that directory already grants group read and search, the hook preserves group readability of the record even under a project worker's private umask.
+  A private directory is not changed to shared.
 
 The hooks are opt-in: =attention.hooks: true= in the launcher's config.
 The same switch covers Codex (next section); a record written before the harness field existed reads as Claude's.
@@ -158,6 +160,9 @@ So the listing also asks what is running, and shows a live session with no recor
   A local launch is =sudo -u <agent> bash -c '... cd <mirror> || exit 1; umask 0007; <agent> ...'= (=CommandExecutor._wrap_agent_command=), and =/proc/<pid>/cmdline= is readable by every account, so the watcher, running as the human, can see it without reading the agent's =cwd=.
   The directory maps to a configured mirror through =mirror_root= and =mirror_dirname=; a Claude launch's =--session-id= gives the transcript path, which the coordinator reads.
   A bare =bash -c= with that shape counts only when the agent account owns it.
+  A local managed Codex project is also discoverable from a live same-account Unix-socket app-server descended from a staged state runner bound to the project's local scope.
+  The watcher uses its process start time to ignore a hook event that predates the live server, before synthesizing any idle wait.
+  It does not read the private app-server socket, receipts or transcripts, and an =untracked= server implies no conversation or readiness to receive a message.
 - A cluster :: =squeue --me= in the same round trip as the records (=records_and_live_sh=; markers delimit the two halves and carry =squeue='s exit status), mapped to mirror and target exactly as =sessions= does (=token_to_mirror=, =match_target=).
   Only =RUNNING= jobs count.
   A job that no single target claims is filed under the cluster's name.
