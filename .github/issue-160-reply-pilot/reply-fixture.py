@@ -79,7 +79,12 @@ def seed(state, rollouts, project, caller):
         thread = "11111111-1111-1111-1111-111111111111"
         run = rollouts / "state" / "codex" / scope / secrets.token_hex(16)
         archive = run / "home" / "archived_sessions"
-        archive.mkdir(mode=0o700, parents=True)
+        directory = rollouts
+        # Explicit modes at every level also constrain permissions when a
+        # disposable install parent supplies a default ACL instead of umask.
+        for part in archive.relative_to(rollouts).parts:
+            directory /= part
+            directory.mkdir(mode=0o700, exist_ok=True)
         delivered = frame(body, sender, header_stamp, key)
         answer_body = ("REPLY: do not return this bare answer" if case == "owned_untagged"
                        else f"Private preamble\nREPLY {key}: offline fixture matched\nPrivate tail")
@@ -93,7 +98,9 @@ def seed(state, rollouts, project, caller):
             {"type": "response_item", "payload": {"type": "message", "role": "assistant",
                 "content": [{"type": "output_text", "text": answer_body}]}},
         ]
-        with (archive / ("offline-" + thread + ".jsonl")).open("x") as stream:
+        output = os.open(archive / ("offline-" + thread + ".jsonl"),
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(output, "w") as stream:
             for record in records:
                 stream.write(json.dumps(dict(record, timestamp=event_stamp)) + "\n")
         foreign = os.getuid() if caller != os.getuid() else os.getuid() + 1
