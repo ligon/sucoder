@@ -1,7 +1,7 @@
-"""Owned-socket diagnostics and pairing, staged standalone on the target.
+"""Owned-socket diagnostics, pairing, and interactive private project startup.
 
-Stdlib only, Python 3.9 like codex_state_runner. This client never
-starts a daemon, resumes a thread, or performs inference (ledger 3--5).
+Stdlib only, Python 3.9 like codex_state_runner. Diagnostic requests are
+read-only; the project TUI resumes a conversation after operator selection.
 """
 import argparse
 import base64
@@ -12,8 +12,10 @@ import math
 import stat
 import socket
 import struct
+import subprocess
 import sys
 import time
+import uuid
 
 
 MAX_MESSAGE = 8 * 1024 * 1024
@@ -237,7 +239,61 @@ def wait_connected(run, seconds):
     return 1
 
 
+def project_login(binary):
+    """Run in the chosen private home with the operator's terminal attached."""
+    status = subprocess.run([binary, "login", "status"], capture_output=True, text=True)
+    message = (status.stderr + status.stdout).lower()
+    if status.returncode == 0 and "api key" not in message:
+        return 0
+    if status.returncode != 0 and "not logged in" not in message:
+        raise RemoteError("could not check Codex login status in the private project home")
+    print("Sign in to Codex for this project. Launch continues after browser approval.", file=sys.stderr)
+    return subprocess.call([binary, "login", "--device-auth"])
+
+
+def project_client_args(run, cwd):
+    """Resolve the verified owner and ask before resuming any project work."""
+    receipt = load_receipt(run)
+    if process_start(receipt["pid"]) != receipt["start"]:
+        raise RemoteError("the project server has exited; reopen the project")
+    rpc = RPC(receipt["socket"])
+    try:
+        if rpc.call("remoteControl/status/read").get("installationId") != receipt["installation_id"]:
+            raise RemoteError("the project socket has a different installation identity")
+        threads = rpc.call("thread/list", {"cwd": cwd, "archived": False, "limit": 1,
+                           "sortKey": "updated_at", "sourceKinds": ["cli", "vscode", "appServer"]})["data"]
+    finally:
+        rpc.close()
+    args = ["--remote", "unix://" + receipt["socket"]]
+    if threads:
+        tid = str(uuid.UUID(threads[0]["id"]))
+        title = threads[0].get("name") or threads[0].get("preview") or ""
+        title = "".join(ch if ch.isprintable() else " " for ch in title)[:64].strip()
+        label = f"{title} ({tid[:8]})" if title else tid[:8]
+        while True:
+            print("Continue %s [Enter], choose another [p], or start new [n]? " % label,
+                  end="", file=sys.stderr, flush=True)
+            choice = input().strip().lower()
+            if choice in ("", "c"):
+                return args + ["resume", tid]
+            if choice == "p":
+                return args + ["resume"]
+            if choice == "n":
+                break
+    return args
+
+
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] in (["project-login"], ["project-client"]):
+        try:
+            if argv[0] == "project-login":
+                return project_login(argv[1])
+            client = argv[1:] + project_client_args(os.environ["SUCODER_CODEX_STATE_RUN"], os.getcwd())
+            os.execvp(client[0], client)
+        except (RemoteError, OSError, ValueError, KeyError, EOFError, IndexError) as exc:
+            print("SuCoder project: %s" % exc, file=sys.stderr)
+            return 1
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("register", "wait", "status", "pair"))
     parser.add_argument("--run", default=os.environ.get("SUCODER_CODEX_STATE_RUN"))

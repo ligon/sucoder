@@ -4886,6 +4886,7 @@ class _SnapshotsHarness:
     def __init__(self, *, times=("24:00:00", "12-00:00:00"), roots=None):
         roots = roots or {}
         self.config = SimpleNamespace(
+            agent_user="sucoder-remote-only-test-account",
             targets={
                 f"t{i}": self._Remote("hpc.brc", self._Slurm(t), roots.get(f"t{i}", "~/mirrors"))
                 for i, t in enumerate(times)

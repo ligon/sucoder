@@ -1,0 +1,5 @@
+#+title: Handoffs
+
+Use a dated note to record the state of a task for the next session.
+Name the relevant members, revisions, checks and open questions.
+Identify where to recover unfinished work, especially when a checkout is temporary.

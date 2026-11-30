@@ -1892,6 +1892,12 @@ def main(
         except ConfigError as exc:
             typer.echo(f"Configuration error: {exc}", err=True)
             raise typer.Exit(code=2) from exc
+    elif ctx.invoked_subcommand == "project":
+        # A project can start before its first source checkout or harness
+        # exists. Defer harness selection until an actual launch.
+        loaded_config = Config(human_user=pwd.getpwuid(os.getuid()).pw_name,
+                               mirror_root=Path("/var/tmp/coder-mirrors"))
+        is_default_config = True
     else:
         # Zero-config mode: derive configuration from the environment.
         try:
@@ -1975,6 +1981,33 @@ def main(
         "time_limit": time_limit,
         "x11": x11,
     }
+
+
+@app.command("project")
+def project(
+    ctx: typer.Context,
+    name: Optional[str] = typer.Argument(None, help="Project name (default: infer from the current project)."),
+    apply_only: bool = typer.Option(False, "--apply", help="Reconcile project.yaml and return without launching."),
+    harness: Optional[str] = typer.Option(None, "--harness", "-H", help="Select the local harness."),
+    model: Optional[str] = typer.Option(None, "--model", "-m", help="Select the model for this launch."),
+    private_home: Optional[bool] = typer.Option(None, "--private-home/--no-private-home", help="Use a persistent local Codex project home (default for subscription remote control)."),
+) -> None:
+    """Open a local agent project and its member checkouts."""
+    from .project_cli import run_project
+
+    config = _get_config(ctx)
+    if _get_active_target(ctx) is not None:
+        raise typer.BadParameter("project currently runs on the local host; omit --target.")
+    if apply_only and (harness or model or private_home is not None):
+        raise typer.BadParameter("--harness, --model and --private-home require a launch; omit --apply.")
+    command = _resolve_harness_command(harness=harness, agent=None, agent_command=None)
+    try:
+        status = run_project(config, ctx.obj.get("config_path"), name, apply_only,
+                             command, model, _get_use_sudo_for_agent(ctx, config), private_home)
+    except (ValueError, OSError, ConfigError, MirrorError, CommandError) as exc:
+        typer.echo(f"Project error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    raise typer.Exit(code=status)
 
 
 def _require_managed_sync(config: Config, mirror: str) -> None:
@@ -5487,7 +5520,11 @@ def message(
     ),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Increase console logging."),
 ) -> None:
-    """Type a line into a running agent's session, from here.
+    """Send a line to a local Codex conversation or a cluster agent.
+
+    A name first selects a loaded top-level conversation in a local managed
+    Codex mirror or NAME_agent project. local:NAME requires local delivery;
+    local:THREAD-UUID selects an exact conversation. -T selects a cluster.
 
     Two agents on one mirror have no channel (issue 26): the only link on
     2026-09-21 was a human copying between terminals.  For a terminal agent
@@ -5542,6 +5579,13 @@ def message(
 
     config = _get_config(ctx)
     target_name = ((ctx.obj or {}).get("target_name") if ctx else None)
+    if mirror and not target_name and not (ctx.obj or {}).get("relay_caller"):
+        from .local_messages import send_local
+        if send_local(config, _get_use_sudo_for_agent(ctx, config), mirror, text,
+                      sender, wait, dry_run):
+            return
+    elif mirror and mirror.startswith("local:"):
+        raise typer.BadParameter("Local addresses cannot be combined with a cluster target or relay")
     if _session_relay_applies(config):
         if force:
             typer.echo("--force is not available through session_relay: the relay only "
@@ -6196,6 +6240,10 @@ def peek(
     mirror = mirror if isinstance(mirror, str) else None
     config = _get_config(ctx)
     target_name = ((ctx.obj or {}).get("target_name") if ctx else None)
+    if reply and not target_name and not (ctx.obj or {}).get("relay_caller"):
+        from .local_messages import peek_local
+        if peek_local(config, _get_use_sudo_for_agent(ctx, config), reply, mirror):
+            return
     _delegate_to_session_relay(config, "peek", [
         *(["-T", target_name] if target_name else []), "--lines", str(lines),
         *(["--reply", reply] if reply is not None else []),
@@ -6271,7 +6319,7 @@ def _peek_reply(ctx, config, msg_id: str, *, mirror: Optional[str], verbose: boo
     if not _replies.valid_message_id(msg_id):
         typer.echo(f"--reply needs a message id of 8 hex characters, not {msg_id!r}.", err=True)
         raise typer.Exit(code=2)
-    entries = _replies.lookup_sent(msg_id)
+    entries = [entry for entry in _replies.lookup_sent(msg_id) if not entry.get("local_codex")]
     caller = (ctx.obj or {}).get("relay_caller") if ctx else None
     if caller is not None:
         entries = [e for e in entries if e.get("account") == caller]

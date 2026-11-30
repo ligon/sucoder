@@ -226,3 +226,18 @@ def test_control_request_timeout_is_bounded(tmp_path, monkeypatch):
         with pytest.raises((client.RemoteError, socket.timeout)):
             client.request(str(run), "status", timeout=0.1)
         assert time.monotonic() - started < 1
+
+
+def test_failed_login_status_does_not_start_browser_flow(monkeypatch):
+    result = client.subprocess.CompletedProcess([], 1, "", "invalid config.toml")
+    monkeypatch.setattr(client.subprocess, "run", lambda *a, **kw: result)
+    monkeypatch.setattr(client.subprocess, "call", lambda *a: pytest.fail("unexpected login"))
+    with pytest.raises(client.RemoteError, match="check Codex login status"):
+        client.project_login("codex")
+
+
+def test_cancelled_device_login_propagates(monkeypatch):
+    result = client.subprocess.CompletedProcess([], 1, "", "Not logged in")
+    monkeypatch.setattr(client.subprocess, "run", lambda *a, **kw: result)
+    monkeypatch.setattr(client.subprocess, "call", lambda argv: 17 if argv == ["codex", "login", "--device-auth"] else 0)
+    assert client.project_login("codex") == 17

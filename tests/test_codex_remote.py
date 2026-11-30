@@ -106,6 +106,20 @@ def test_mirror_off_overrides_global_and_other_harnesses_are_unchanged(tmp_path,
         manager.launch_agent(ctx, sync=False, codex_remote_control="terminal")
 
 
+@pytest.mark.parametrize("option", ["-c", "--config"])
+@pytest.mark.parametrize("inline", [True, False])
+def test_terminal_leaves_member_write_access_to_the_owned_server(option, inline):
+    roots = 'sandbox_workspace_write.writable_roots=["/data/project = one"]'
+    arg = [option + "=" + roots] if inline else [option, roots]
+    other = ["--model=m", "--config", 'tui.theme="example"', "--no-alt-screen"]
+    argv = build_remote_command(["codex", *arg, *other], "terminal")
+    start = argv.index("sucoder-codex-remote") + 3
+    end = start + int(argv[start - 1])
+    assert argv[start:end] == ["codex", "app-server", "--remote-control", option,
+                               roots, "-c", 'model="m"', "--config", 'tui.theme="example"']
+    assert argv[end:] == ["codex", *other]
+
+
 def test_unknown_remote_args_fail_instead_of_dropping_settings():
     for args in (["--remote", "unix://other"], ["resume"], ["--model"], ["--profile", "custom"]):
         with pytest.raises(ValueError):

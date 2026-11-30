@@ -1,0 +1,4 @@
+#+title: Session transcripts
+
+Identify transcripts by session and cite the relevant exchange when recording a decision.
+Document this project's archive location, access and retention policy here before importing native session records.

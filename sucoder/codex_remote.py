@@ -112,7 +112,11 @@ if [ "$mode" = server ]; then
 fi
 # Explicit stdin keeps the background client attached to the terminal while
 # allowing traps to clean up both children on signals to the supervisor.
-"${client[@]}" --remote "$socket" <&0 &
+if [ "$project_client" = yes ] && [ -t 0 ]; then
+    "${SUCODER_CODEX_REMOTE_PYTHON:-python3}" "$SUCODER_CODEX_REMOTE_HELPER" project-client "${client[@]}" <&0 &
+else
+    "${client[@]}" --remote "$socket" <&0 &
+fi
 client_pid=$!
 wait "$client_pid"; status=$?
 client_pid=
@@ -123,9 +127,9 @@ exit "$status"
 
 def build_remote_command(
     command: Sequence[str], mode: str, *, instructions: Optional[str] = None,
-    legacy_service: bool = False,
+    legacy_service: bool = False, project_client: bool = False,
 ) -> List[str]:
-    """Translate normal Codex settings, retaining terminal argv verbatim.
+    """Translate normal Codex settings for the owned server and its client.
 
 ``instructions`` is one complete TOML override, or SuCoder's externalized
 prelude sentinel. Passing it as its own argument lets remote launches stage
@@ -153,6 +157,7 @@ large prompts over SSH stdin using the existing prelude machinery.
                 normalized.append(arg)
         command = normalized
     server = [command[0], "app-server", "--remote-control"]
+    client = [command[0]]
     value_keys = {
         "--model": "model", "-m": "model",
         "--sandbox": "sandbox_mode", "-s": "sandbox_mode",
@@ -162,6 +167,7 @@ large prompts over SSH stdin using the existing prelude machinery.
     passthrough = {"--config", "-c", "--enable", "--disable"}
     args = iter(command[1:])
     for arg in args:
+        client_option = [arg]
         name, equals, inline = arg.partition("=")
         if name in value_keys or name in passthrough:
             value = inline if equals else next(args, None)
@@ -171,6 +177,12 @@ large prompts over SSH stdin using the existing prelude machinery.
                 server.extend(["-c", value_keys[name] + "=" + json.dumps(value)])
             else:
                 server.extend([name, value])
+            # A remote terminal rejects writable roots even when the owned
+            # server has the identical setting. Only the server applies them.
+            if name in ("-c", "--config") and value.partition("=")[0].strip() == "sandbox_workspace_write.writable_roots":
+                continue
+            if not equals:
+                client_option.append(value)
         elif arg == "--search":
             server.extend(["-c", 'web_search="live"'])
         elif arg == "--dangerously-bypass-approvals-and-sandbox":
@@ -184,7 +196,9 @@ large prompts over SSH stdin using the existing prelude machinery.
                 "use model/sandbox/approval options, -c, --enable, --disable, "
                 "or --no-remote-control for the ordinary CLI."
             )
+        client.extend(client_option)
     if instructions:
         server.extend(["-c", instructions])
-    return ["bash", "-c", _SUPERVISOR, "sucoder-codex-remote", mode,
-            str(len(server)), *server, *command]
+    supervisor = "project_client=" + ("yes" if project_client else "no") + "\n" + _SUPERVISOR
+    return ["bash", "-c", supervisor, "sucoder-codex-remote", mode,
+            str(len(server)), *server, *client]

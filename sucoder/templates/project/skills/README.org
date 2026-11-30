@@ -1,0 +1,5 @@
+#+title: Local skills
+
+Keep reusable procedures specific to this project here.
+Record when a procedure applies and how to check its result.
+Refer to a maintained external skill when it already covers the work.

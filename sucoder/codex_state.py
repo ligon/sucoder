@@ -16,6 +16,7 @@ import posixpath
 import re
 import secrets
 import shlex
+import socket
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence
@@ -30,6 +31,11 @@ DURABLE_ROOT_NAME = ".sucoder-state"
 # nothing else; it never carries a path or shell text.
 RESTORE_SELECTOR = re.compile(r"[0-9a-f]{32}/[0-9]{6}-[0-9a-f]{8}")
 RUN_ID = re.compile(r"[0-9a-f]{32}")
+
+
+def project_state_root(account_home: Path) -> Path:
+    """Persistent host-local identity for active local project runs."""
+    return account_home / ".sucoder-project-state" / socket.gethostname()
 
 
 @dataclass(frozen=True)
@@ -194,6 +200,8 @@ def runner_command(
     unattended: bool = False,
     app_server: Optional[Sequence[str]] = None,
     temporary_local_root: bool = False,
+    private_home: bool = False,
+    project_login: Optional[Sequence[str]] = None,
     remote_helper: Optional[str] = None,
     publish_run: bool = False,
     python: str = "python3",
@@ -237,6 +245,10 @@ def runner_command(
         argv.append("--unattended")
     if temporary_local_root:
         argv.append("--temporary-local-root")
+    if private_home:
+        argv.append("--private-home")
+    if project_login:
+        argv += ["--project-login", json.dumps(list(project_login))]
     if remote_helper is not None:
         argv += ["--remote-helper", remote_helper]
     if publish_run:

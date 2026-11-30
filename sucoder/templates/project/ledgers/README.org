@@ -1,0 +1,5 @@
+#+title: Prior-art ledgers
+
+Before extending existing machinery, identify the code, tests and definitions that bear on the task.
+Record what to reuse or extend and verify the finished work against those entries.
+Cite an established ledger in a member repository when that project already maintains one.
