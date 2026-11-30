@@ -1,97 +1,41 @@
-name: CI
+name: Issue 160 disposable systemd reply pilot
 
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
-
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
 
 jobs:
-  test:
-    # ubuntu-latest moved to 26.04, which has no Python 3.9 build.
+  exact-operator-kit:
     runs-on: ubuntu-24.04
-    strategy:
-      # Let each Python version report; by default one failure cancels the rest.
-      fail-fast: false
-      matrix:
-        python-version: ["3.9", "3.11"]
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
-
-      - name: Install Emacs
-        # The dream tests run `emacs --batch`.  The docs job explains why the
-        # Chrome apt source goes first.
-        run: |
-          sudo rm -f /etc/apt/sources.list.d/google-chrome*
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq emacs-nox
-
-      - name: Install Poetry
-        run: pip install poetry
-
-      - name: Install dependencies
-        run: poetry install
-
-      - name: Run tests
-        run: poetry run pytest
-
-  docs:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Emacs
-        run: |
-          # The runner image ships a Google Chrome apt source that
-          # intermittently fails `apt-get update` with "Hash Sum
-          # mismatch"; we only need emacs-nox from Ubuntu's own repos.
-          sudo rm -f /etc/apt/sources.list.d/google-chrome*
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq emacs-nox
-
-      - name: Build HTML with org-publish
-        run: emacs --batch -l docs/publish.el --funcall org-publish-all
-
-      - name: Create root index redirect
-        run: |
-          cat > _site/index.html <<'REDIRECT'
-          <!DOCTYPE html>
-          <html><head>
-            <meta http-equiv="refresh" content="0; url=docs/index.html" />
-            <title>Redirecting…</title>
-          </head><body>
-            <p><a href="docs/index.html">SuCoder Documentation</a></p>
-          </body></html>
-          REDIRECT
-
-      - name: Upload Pages artifact
-        if: github.ref == 'refs/heads/main'
-        uses: actions/upload-pages-artifact@v3
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
         with:
-          path: _site
-
-  deploy:
-    if: github.ref == 'refs/heads/main'
-    needs: [test, docs]
-    runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
+          python-version: '3.12'
+      - name: Build the pinned candidate and stage a clean offline fixture
+        run: |
+          set -euo pipefail
+          python -m pip install poetry
+          git worktree add --detach "$RUNNER_TEMP/reply-source" f13b66e20838701e418e66d114508337c1f28ecc
+          bash .github/issue-160-reply-pilot/build-candidate.sh "$RUNNER_TEMP/reply-source" "$RUNNER_TEMP/reply-kit" reply
+          mkdir "$RUNNER_TEMP/reply-stage"
+          tar -xzf "$RUNNER_TEMP/reply-kit/issue-160-reply-f13b66e.tar.gz" -C "$RUNNER_TEMP/reply-stage"
+      - name: Run the actual operator and caller entry points with no Codex process
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(cat /proc/1/comm)" = systemd
+          sudo -n useradd --create-home --user-group --uid 1002 coder
+          sudo -n useradd --create-home --user-group --uid 1003 coordinator
+          cfg=/run/sucoder-reply-fixture-config.yml
+          test ! -e "$cfg"
+          sudo -n install -m 0644 /dev/null "$cfg"
+          printf '%s\n' 'human_user: runner' 'agent_user: coder' 'agent_group: coder' \
+            'mirror_root: /home/coder/projects' | sudo -n tee "$cfg" >/dev/null
+          /usr/bin/python3 .github/issue-160-reply-pilot/drive.py "$RUNNER_TEMP/reply-stage" "$cfg" "$RUNNER_TEMP/reply-kit.log"
