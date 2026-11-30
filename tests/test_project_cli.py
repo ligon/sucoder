@@ -13,6 +13,7 @@ from typer.testing import CliRunner
 
 from sucoder import cli, project_cli
 from sucoder.config import AgentLauncher, Config
+from tests.cli_output import plain_output
 
 
 @pytest.fixture
@@ -94,7 +95,7 @@ def test_project_refuses_invalid_launch_options_before_initialization(project_en
     projects, _, _, cfg = project_env
     result = CliRunner().invoke(cli.app, ["--config", str(cfg), "project", "Example", *flags])
     assert result.exit_code != 0
-    assert message in result.output
+    assert message in plain_output(result)
     assert not (projects / "Example_agent").exists()
 
 
