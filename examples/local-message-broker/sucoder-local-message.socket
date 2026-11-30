@@ -1,0 +1,14 @@
+[Unit]
+Description=SuCoder local Codex project messaging
+
+[Socket]
+ListenStream=/run/sucoder-local-message.sock
+SocketUser=root
+SocketGroup=coordinator
+SocketMode=0660
+Accept=yes
+MaxConnections=1
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
