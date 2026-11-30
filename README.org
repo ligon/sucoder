@@ -1442,9 +1442,22 @@ The broker uses the verified account name in the message header instead of =--fr
 To preserve the operator approval workflow, send only the text the operator approved.
 An absent or ambiguous conversation exits 1, while an unconfigured route, refusal, or unconfirmed delivery exits 3.
 Do not automatically resend after an unconfirmed delivery.
-Delegated =--wait= and =peek --reply= are not supported by this send-only route.
-The broker retains the message ID and verified caller UID under =/var/lib/sucoder-local-message= for a future reply path.
+The broker retains the message ID and verified caller UID under =/var/lib/sucoder-local-message= for a one-shot reply lookup.
 This service-owned directory is private and does not use the possibly shared =~/.sucoder= directory.
+After an acknowledged send, look up that ID from the same Coordinator runtime.
+
+#+begin_src sh
+cd "$HOME"
+sucoder --no-agent-sudo peek --reply local:01234567
+#+end_src
+
+If the receipted conversation received the message and wrote =REPLY 01234567: reviewed= as an assistant line before the next input or turn end, the command prints exactly that line.
+Only the recorded caller UID can retrieve it, and the project must still be allowlisted.
+A missing, foreign, or revoked receipt all exit 1.
+An owned receipt without a tagged answer exits 4, and an unavailable lookup exits 3.
+The broker returns at most one sanitized line and does not expose a transcript path or other transcript content.
+It does not read reply mailboxes, poll, resend, or start a Codex turn.
+Delegated =message --wait= is still unsupported.
 Direct local sends and cluster messaging continue to use their existing routes.
 
 **** Messaging from the agent account

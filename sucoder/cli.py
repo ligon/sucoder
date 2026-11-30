@@ -6226,7 +6226,7 @@ def peek(
         None, "--reply", metavar="ID",
         help="Instead of the pane, the status and reply of message ID, from the "
              "sent-message log and the recipient's transcript.  MIRROR narrows "
-             "a broadcast to one recipient.",
+        "a broadcast to one recipient. Use local:ID for the distinct-account local broker.",
     ),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Increase console logging."),
 ) -> None:
@@ -6249,6 +6249,12 @@ def peek(
     mirror = mirror if isinstance(mirror, str) else None
     config = _get_config(ctx)
     target_name = ((ctx.obj or {}).get("target_name") if ctx else None)
+    if reply and reply.startswith("local:"):
+        if mirror or target_name or (ctx.obj or {}).get("relay_caller"):
+            raise typer.BadParameter("A local broker reply cannot be combined with a mirror, cluster target or relay.")
+        from .local_message_broker import peek_delegated_reply
+        peek_delegated_reply(reply[6:])
+        return
     if reply and not target_name and not (ctx.obj or {}).get("relay_caller"):
         from .local_messages import peek_local
         if peek_local(config, _get_use_sudo_for_agent(ctx, config), reply, mirror):

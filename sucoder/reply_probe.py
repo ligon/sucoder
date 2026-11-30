@@ -104,6 +104,17 @@ def bare_reply(text):
     return text[m.end():].strip()
 
 
+def _tagged_line(text, msg_id):
+    prefix = "REPLY " + msg_id + ":"
+    for line in text.splitlines():
+        line = line.lstrip(" \t")
+        if line.startswith(prefix):
+            reply = line[len(prefix):].strip()
+            if reply:
+                return reply
+    return None
+
+
 # ----------------------------------------------------------------- adapters
 
 # Claude Code entry types that carry no delivery and no reply, though some
@@ -236,7 +247,7 @@ def entry_time(entry):
     return float(seconds)
 
 
-def read_transcript(data, harness, msg_id, header, sent_at, skew=DEFAULT_SKEW):
+def read_transcript(data, harness, msg_id, header, sent_at, skew=DEFAULT_SKEW, *, expected_frame=None):
     """Read one transcript's bytes for message *msg_id*.
 
     Only complete, newline-terminated lines are parsed: a replica grows by
@@ -250,6 +261,8 @@ def read_transcript(data, harness, msg_id, header, sent_at, skew=DEFAULT_SKEW):
     From the delivery on, assistant text is scanned for a tagged reply; a
     bare ``REPLY:`` counts too, since nothing else was delivered before it;
     the window closes at the next delivered input of any kind.
+    The delegated broker sets ``expected_frame`` to require the exact delivery,
+    end at turn completion as well, and return only one explicitly tagged line.
     """
     classify = ADAPTERS[harness]
     end = data.rfind(b"\n") + 1
@@ -264,6 +277,7 @@ def read_transcript(data, harness, msg_id, header, sent_at, skew=DEFAULT_SKEW):
     floor = sent_at - skew
     fresh = unknown = delivered = enqueued = turn_ended = False
     reply = bare = None
+    strict = expected_frame is not None
     for raw in data[start:end].split(b"\n"):
         if not raw.strip():
             continue
@@ -271,6 +285,8 @@ def read_transcript(data, harness, msg_id, header, sent_at, skew=DEFAULT_SKEW):
         try:
             entry = json.loads(raw.decode("utf-8"))
         except ValueError:
+            if strict and delivered:
+                return {"status": "unrecognized"}
             unknown = unknown or hit
             continue
         stamp = entry_time(entry)
@@ -278,31 +294,44 @@ def read_transcript(data, harness, msg_id, header, sent_at, skew=DEFAULT_SKEW):
             fresh = True
         events = classify(entry)
         if events is None:
+            if strict and delivered:
+                return {"status": "unrecognized"}
             unknown = unknown or hit
             continue
         closed = False
         for kind, text in events:
             if not delivered:
-                if kind == INPUT and anchored(text, header):
+                if strict:
+                    matched = kind == INPUT and text == expected_frame and (stamp is None or stamp >= floor)
+                    if matched and harness == "codex":
+                        # The broker delivered one text item, not a larger
+                        # input which only happened to begin with the frame.
+                        matched = len(entry["payload"]["content"]) == 1
+                else:
+                    matched = anchored(text, header)
+                if kind == INPUT and matched:
                     delivered = True
-                elif kind == ENQUEUE and anchored(text, header):
+                elif kind == ENQUEUE and matched:
                     enqueued = True
                 continue
             if kind == INPUT:
-                if anchored(text, header):
+                if not strict and anchored(text, header):
                     continue            # the same delivery again (a twin), not a new input
                 closed = True
                 break
             if kind == TEXT:
-                found = tagged_reply(text, msg_id)
+                found = _tagged_line(text, msg_id) if strict else tagged_reply(text, msg_id)
                 if found is not None:
                     reply = found
                     closed = True
                     break
-                if bare is None:
+                if not strict and bare is None:
                     bare = bare_reply(text)
             elif kind == TURN_END:
                 turn_ended = True
+                if strict:
+                    closed = True
+                    break
         if closed:
             break
     if not fresh and not delivered and start:
