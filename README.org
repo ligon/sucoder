@@ -1414,6 +1414,39 @@ means a cluster could not be reached --- an expired certificate, a
 failed OTP, a dead tunnel --- so nothing is known either way.  Scripts
 and agents should treat 3 as "retry or ask", never as "absent".
 
+**** Local project messaging from a distinct account
+
+An attention-cache entry does not authorize sending.
+For an already-loaded local Codex project, the operator can opt into the separate Linux local message broker in [[file:examples/local-message-broker/][the sample systemd units]].
+The listener runs under the system manager and the per-connection service runs as the configured local agent, not as root.
+The socket mode controls reachability, but only the configured peer UID can submit a request.
+The service owns a fixed allowlist of =NAME_agent= projects and does not accept caller-supplied paths, thread IDs, or arbitrary Codex operations.
+
+Before enabling, review both units, adapt the account, UID, group, allowlist and absolute Python path, and use an operator-owned SuCoder installation and unit files outside agent-writable directories.
+Keep the listener on =/run/sucoder-local-message.sock= and leave =PrivateTmp= off so the service sees the existing local Codex sockets.
+The broker does not use the cluster relay or require Coordinator to have sudo, the agent's home, transcripts, credentials, or app-server socket access.
+After installing the reviewed units, the operator can load them with =systemctl daemon-reload= and start =sucoder-local-message.socket=.
+Do not enable the route before verifying it from the intended Coordinator runtime.
+
+From a Coordinator login on the same host, with =agent_user: coder= and the sample allowlist, test a dry run against one loaded top-level Codex conversation:
+
+#+begin_src sh
+cd "$HOME"
+sucoder --no-agent-sudo message local:SuCoder_agent 'Review the pinned handoff' --dry-run
+#+end_src
+
+The expected output is =would send to local:SuCoder_agent=, with no message delivered.
+An actual send prints =sent ID to local:SuCoder_agent= only after Codex acknowledges the request.
+This does not mean the recipient read or answered it.
+The broker uses the verified account name in the message header instead of =--from=.
+To preserve the operator approval workflow, send only the text the operator approved.
+An absent or ambiguous conversation exits 1, while an unconfigured route, refusal, or unconfirmed delivery exits 3.
+Do not automatically resend after an unconfirmed delivery.
+Delegated =--wait= and =peek --reply= are not supported by this send-only route.
+The broker retains the message ID and verified caller UID under =/var/lib/sucoder-local-message= for a future reply path.
+This service-owned directory is private and does not use the possibly shared =~/.sucoder= directory.
+Direct local sends and cluster messaging continue to use their existing routes.
+
 **** Messaging from the agent account
 
 An agent on the laptop (the =coder= account) reaching a peer on the

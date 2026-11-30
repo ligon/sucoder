@@ -214,6 +214,10 @@ def _address(candidate):
 
 def send_local(config, sudo, recipient, text, sender, wait, dry_run):
     explicit = recipient.startswith("local:")
+    caller = pwd.getpwuid(os.geteuid()).pw_name
+    if explicit and caller != config.agent_user and not (sudo and caller == config.human_user):
+        from .local_message_broker import send_delegated
+        return send_delegated(recipient[6:], text, wait, dry_run)
     name = recipient[6:] if explicit else recipient
     name, sep, run_id = name.partition("@") if explicit else (name, "", "")
     tid = name if explicit and _THREAD.fullmatch(name) else None
