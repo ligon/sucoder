@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import socket
 import stat
 import struct
@@ -28,6 +29,7 @@ MAX_TEXT = 8192
 MAX_FRAME = 65536
 ADMISSION_TIMEOUT = 3
 REPLY_TIMEOUT = 30
+CODEX = None  # --codex: the operator's Codex binary for resume's login check
 
 
 def _project_name(name):
@@ -239,6 +241,22 @@ def _reply(caller_uid, projects, request):
         return {"state": "unavailable"}
 
 
+def _resume(caller_uid, projects, request):
+    """Bring back the receipt's own conversation; the caller names nothing else."""
+    msg_id = request.get("id")
+    if (set(request) != {"operation", "id", "dry_run"} or type(request["dry_run"]) is not bool
+            or not isinstance(msg_id, str) or not replies.valid_message_id(msg_id)):
+        return {"state": "invalid"}
+    entry, name = _owned_receipt(caller_uid, projects, msg_id)
+    if entry is None:
+        return name
+    from . import local_resume
+    return local_resume.resume(entry, name, request["dry_run"])
+
+
+_OPERATIONS = {"reply": _reply, "resume": _resume}
+
+
 def serve_connection(conn, caller_uid, projects):
     """Serve one accepted connection. Admission happens before reading text."""
     try:
@@ -249,7 +267,8 @@ def serve_connection(conn, caller_uid, projects):
         _write_frame(conn, {"state": "ready"})
         try:
             request = _read_frame(conn, ADMISSION_TIMEOUT)
-            operation = _reply if request.get("operation") == "reply" else _send
+            name = request.get("operation")
+            operation = _OPERATIONS.get(name, _send) if isinstance(name, str) else _send
             response = operation(uid, projects, request)
         except (ValueError, RecursionError):
             response = {"state": "invalid"}
@@ -269,8 +288,12 @@ def _broker_channel():
             raise PermissionError("the local message listener is not operator-owned")
         greeting = _read_frame(conn, ADMISSION_TIMEOUT)
         if greeting.get("state") != "ready":
-            raise PermissionError("caller UID is not allowed by the local message broker")
+            raise _Denied("caller UID is not allowed by the local message broker")
         yield conn
+
+
+class _Denied(PermissionError):
+    """The operator-owned broker refused this caller UID."""
 
 
 def peek_delegated_reply(msg_id):
@@ -297,6 +320,99 @@ def peek_delegated_reply(msg_id):
         raise typer.Exit(1)
     typer.echo("Local Codex reply lookup unavailable.", err=True)
     raise typer.Exit(3)
+
+
+# Resume exit codes: 0 only when the receipt's conversation is verified loaded;
+# 1 not found or busy (like peek --reply local: and replies.EXIT_AMBIGUOUS);
+# 4 something is pending, so replay the same ID (like replies.EXIT_NO_ANSWER);
+# 3 everything else: denied, unavailable, failed, and each refusal made before
+# anything was placed. Invalid CLI arguments exit 2 before any request.
+RESUME_EXIT = {"live": 0, "not_found": 1, "busy": 1, "starting": 4, "launch_unknown": 4,
+               "would_load": 4, "would_start": 4}
+RESUME_STATES = frozenset([*RESUME_EXIT, "denied", "invalid", "unavailable", "failed", "not_logged_in",
+                           "missing", "uncertain", "not_server", "no_user_manager"])
+_REASON = re.compile(r"[a-z_]{1,32}")
+_REQUESTED_AT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]{8,15}Z")
+_UNIT = re.compile(r"sucoder-resume@[A-Za-z0-9][A-Za-z0-9_.-]{0,127}_agent\.[0-9a-f]{16}\.service")
+_RESUME_TEXT = {
+    "live": "live: the conversation of {id} is loaded in local:{project}",
+    "starting": "starting local:{project} for {id}; repeat `sucoder resume local:{id}` until it is live",
+    "launch_unknown": "The resume start for {id} could not be confirmed; repeat `sucoder resume local:{id}` "
+                      "to check. Do not create a new receipt.",
+    "would_load": "would load the conversation of {id} into the running local:{project} server",
+    "would_start": "would start local:{project} and load the conversation of {id}",
+    "not_found": "Local message receipt not found.",
+    "busy": "Local Codex resume refused: local:{project} has a different conversation loaded.",
+    "not_logged_in": "Local Codex resume refused: the private Codex home of local:{project} is not signed in. "
+                     "The operator must open the project once in a terminal (sucoder project NAME) and "
+                     "complete the Codex sign-in.",
+    "missing": "Local Codex resume refused: the conversation of {id} is missing from local:{project} ({reason}).",
+    "uncertain": "Local Codex resume refused: the {reason} recorded for {id} no longer matches local:{project}.",
+    "not_server": "Local Codex resume refused: local:{project} was not last launched as a headless server "
+                  "(agent_launcher.codex_remote_control: server).",
+    "no_user_manager": "Local Codex resume unavailable: the agent account has no systemd user manager. "
+                       "The operator must enable linger for it (loginctl enable-linger AGENT).",
+    "failed": "Local Codex resume unavailable: the last resume unit for local:{project} failed. "
+              "Ask the operator to inspect and reset it ({unit}).",
+    "denied": "Local Codex resume unavailable: caller UID is not allowed by the local message broker.",
+}
+_UNAVAILABLE_TEXT = {
+    "broker_disabled": "the operator has not enabled the local message broker (see SuCoder README)",
+    "listener": "the local message listener is not operator-owned",
+    "unit_template": "the operator has not installed the sucoder-resume@ user unit (see SuCoder README)",
+    "login_check": "the project's Codex sign-in could not be checked",
+}
+
+
+def _resume_view(msg_id, response):
+    """Only these validated fields leave the client; never a conversation UUID."""
+    state = response.get("state")
+    project, reason, receipt = response.get("project"), response.get("reason"), response.get("receipt")
+    view = {"state": state if state in RESUME_STATES else "unavailable", "id": msg_id,
+            "project": project if _project_name(project) else None, "receipt": None}
+    if isinstance(receipt, dict):
+        at, unit = receipt.get("requested_at"), receipt.get("unit")
+        if isinstance(at, str) and _REQUESTED_AT.fullmatch(at) and isinstance(unit, str) and _UNIT.fullmatch(unit):
+            view["receipt"] = {"requested_at": at, "unit": unit}
+    if state not in RESUME_STATES:
+        reason = "response"
+    if isinstance(reason, str) and _REASON.fullmatch(reason):
+        view["reason"] = reason
+    return view
+
+
+def resume_delegated(msg_id, dry_run, as_json=False):
+    """Ask the broker to bring back the conversation a delegated receipt names."""
+    if not replies.valid_message_id(msg_id):
+        raise typer.BadParameter("Expected local:ID with an eight-digit hex receipt ID.")
+    try:
+        with _broker_channel() as conn:
+            _write_frame(conn, {"operation": "resume", "id": msg_id, "dry_run": dry_run})
+            response = _read_frame(conn, REPLY_TIMEOUT)
+    except _Denied:
+        response = {"state": "denied"}
+    except (FileNotFoundError, ConnectionRefusedError):
+        response = {"state": "unavailable", "reason": "broker_disabled"}
+    except PermissionError:
+        response = {"state": "unavailable", "reason": "listener"}
+    except (OSError, ValueError, RecursionError):
+        response = {"state": "unavailable", "reason": "broker"}
+    view = _resume_view(msg_id, response)
+    state = view["state"]
+    code = RESUME_EXIT.get(state, 3)
+    if as_json:
+        typer.echo(json.dumps(view, sort_keys=True))
+    else:
+        unit = (view["receipt"] or {}).get("unit", "sucoder-resume@ user unit")
+        fields = dict(id=msg_id, project=view["project"] or "?", reason=view.get("reason", "record"), unit=unit)
+        if state in _RESUME_TEXT:
+            text = _RESUME_TEXT[state].format(**fields)
+        else:
+            detail = _UNAVAILABLE_TEXT.get(view.get("reason"), view.get("reason") or "")
+            text = "Local Codex resume unavailable" + (": " + detail if detail else ".")
+        typer.echo(text, err=state == "launch_unknown" or code not in (0, 4))
+    if code:
+        raise typer.Exit(code)
 
 
 def send_delegated(project, text, wait, dry_run):
@@ -347,9 +463,11 @@ def send_delegated(project, text, wait, dry_run):
 
 
 def main():
+    global CODEX
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--caller-uid", type=int, required=True)
     parser.add_argument("--project", action="append", required=True)
+    parser.add_argument("--codex", help="absolute Codex binary for resume's login check (default: codex on PATH)")
     args = parser.parse_args()
     uid = os.getuid()
     if uid == 0 or uid != os.geteuid() or args.caller_uid <= 0 or args.caller_uid == uid:
@@ -360,6 +478,9 @@ def main():
         pwd.getpwuid(args.caller_uid)
     except KeyError:
         parser.error("caller UID is not a local account")
+    if args.codex is not None and not os.path.isabs(args.codex):
+        parser.error("--codex must be an absolute path")
+    CODEX = args.codex
     with socket.socket(fileno=os.dup(0)) as conn:
         serve_connection(conn, args.caller_uid, frozenset(args.project))
 

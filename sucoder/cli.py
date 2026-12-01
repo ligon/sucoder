@@ -6325,6 +6325,35 @@ def peek(
         raise typer.Exit(code=1)
 
 
+@app.command("resume")
+def resume(
+    ctx: typer.Context,
+    receipt: str = typer.Argument(
+        ..., metavar="local:ID",
+        help="A delegated local message receipt ID, as `message local:NAME_agent` printed it.",
+    ),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Report what resume would do and change nothing."),
+    as_json: bool = typer.Option(False, "--json", help="Print one machine-readable object."),
+) -> None:
+    """Bring back the local Codex conversation a delegated message receipt names.
+
+    For a distinct account using the operator's local message broker. The
+    broker resumes only the conversation recorded in the caller's own receipt
+    of an allowlisted project, as the agent account and in headless server
+    mode. It never starts a fresh conversation, sends a message or starts a
+    turn. Exit 0 when the conversation is loaded; 4 while it is starting, or
+    after a dry run that would act (repeat the same ID to check); 1 for an
+    unknown receipt or a project busy with another conversation; 3 when
+    resume is refused before anything was placed or is unavailable.
+    """
+    if not receipt.startswith("local:"):
+        raise typer.BadParameter("Expected local:ID, a delegated local message receipt.")
+    if (ctx.obj or {}).get("target_name") or (ctx.obj or {}).get("relay_caller"):
+        raise typer.BadParameter("A local resume cannot be combined with a cluster target or relay.")
+    from .local_message_broker import resume_delegated
+    resume_delegated(receipt[6:], dry_run, as_json)
+
+
 def _peek_reply(ctx, config, msg_id: str, *, mirror: Optional[str], verbose: bool) -> None:
     """``peek --reply``: one probe (or screen read) per logged recipient of
     *msg_id*.  Through the relay only ids the caller sent are answered; any
