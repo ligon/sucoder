@@ -54,7 +54,13 @@ LOGIN_TIMEOUT = 8
 SYSTEMCTL_TIMEOUT = 5
 OWNER_BYTES = 1024 * 1024
 READY_TIMEOUT = 180
-STOP_TIMEOUT = 140
+# A stop may take the runner's own --checkpoint-timeout (the bound on its final
+# capture once Codex exits) plus this margin, after waiting at most
+# SAFE_STOP_WAIT for the runner's SIGTERM forwarder during startup. The unit's
+# TimeoutStopSec must exceed all three.
+STOP_MARGIN = 60
+SAFE_STOP_WAIT = 30
+DEFAULT_CHECKPOINT_TIMEOUT = 30  # CodexStateConfig.checkpoint_timeout_seconds, a project launch's value
 _INSTANCE = re.compile(r"([A-Za-z0-9][A-Za-z0-9_.-]*_agent)\.([0-9a-f]{16})")
 _RUNNING = ("active", "activating", "reloading")
 _BUSY = ("active", "activating", "reloading", "deactivating")
@@ -329,27 +335,38 @@ def _public(receipt):
     return {"requested_at": receipt["requested_at"], "unit": receipt["unit"]} if receipt else None
 
 
-def _attempts(receipt):
-    attempts = (receipt or {}).get("attempts")
-    return [a for a in attempts if isinstance(a, dict) and isinstance(a.get("at"), str)] \
-        if isinstance(attempts, list) else []
+def _attempt_record(receipt):
+    """``{"count", "last"}``, or None: bounded however often a receipt retries."""
+    record = (receipt or {}).get("attempts")
+    if (isinstance(record, dict) and type(record.get("count")) is int and record["count"] > 0
+            and isinstance(record.get("last"), dict) and isinstance(record["last"].get("at"), str)):
+        return record
+    return None
 
 
 def _current_attempt(receipt):
-    """How many unit starts this receipt has asked for, and when the last one was."""
-    attempts = _attempts(receipt)
-    return {"count": len(attempts), "started_at": attempts[-1]["at"]} if attempts else None
+    """How many unit starts this receipt has asked for or joined, and when the last one was."""
+    record = _attempt_record(receipt)
+    return {"count": record["count"], "started_at": record["last"]["at"]} if record else None
 
 
 def _resume_receipt(msg_id):
+    """This receipt's resume record: None when there is none.
+
+    Anything else that is not a sound record raises, so an oversized, corrupt
+    or unreadable record is never taken for a receipt that started nothing.
+    """
     try:
         directory = _store("receipts", create=False)
     except FileNotFoundError:
         return None
-    receipt = broker._load_private(directory, msg_id + ".json")
-    if (receipt is None or receipt.get("id") != msg_id or not isinstance(receipt.get("requested_at"), str)
-            or not isinstance(receipt.get("unit"), str)):
+    receipt = broker._load_private(directory, msg_id + ".json", strict=True)
+    if receipt is None:
         return None
+    if (receipt.get("id") != msg_id or not isinstance(receipt.get("requested_at"), str)
+            or not isinstance(receipt.get("unit"), str)
+            or ("attempts" in receipt and _attempt_record(receipt) is None)):
+        raise ValueError("unsound resume record")
     return receipt
 
 
@@ -364,29 +381,40 @@ def _first_receipt(existing, msg_id, project, instance):
     return receipt
 
 
-def _record_attempt(receipt, retry):
-    """Record a unit start before asking for it: a replay never repeats it.
+def _record_attempt(receipt, retry, joined=False, invocation=None):
+    """Record a unit start before asking for it, or one this receipt joined.
 
-    The original fields stay as they were; only ``attempts`` grows.
+    A replay never repeats a recorded start. The original fields stay as they
+    were; the record keeps a count and the last attempt only.
     """
-    entry = {"at": replies.utc_iso(time.time()), "retry": bool(retry), "invocation": None}
-    receipt = dict(receipt, attempts=_attempts(receipt) + [entry])
+    record = _attempt_record(receipt)
+    last = {"at": replies.utc_iso(time.time()), "retry": bool(retry), "joined": bool(joined),
+            "invocation": invocation}
+    receipt = dict(receipt, attempts={"count": (record["count"] if record else 0) + 1, "last": last})
     broker._save_private(_store("receipts"), receipt["id"] + ".json", receipt)
     return receipt
 
 
-def _note_invocation(receipt, unit):
-    """Best effort: the started unit's InvocationID on the attempt just recorded."""
+def _invocation(unit):
+    """The unit's current InvocationID, when systemd has assigned one."""
     try:
         shown = systemctl("show", "--property=InvocationID", "--value", "--", unit)
-        invocation = shown.stdout.strip() if shown.returncode == 0 else ""
-        if re.fullmatch(r"[0-9a-f]{32}", invocation):
-            attempts = _attempts(receipt)
-            attempts[-1] = dict(attempts[-1], invocation=invocation)
-            receipt = dict(receipt, attempts=attempts)
-            broker._save_private(_store("receipts"), receipt["id"] + ".json", receipt)
     except (OSError, subprocess.SubprocessError):
-        pass
+        return None
+    invocation = shown.stdout.strip() if shown.returncode == 0 else ""
+    return invocation if re.fullmatch(r"[0-9a-f]{32}", invocation) else None
+
+
+def _note_invocation(receipt, unit):
+    """Best effort: the started unit's InvocationID on the attempt just recorded."""
+    invocation = _invocation(unit)
+    record = _attempt_record(receipt)
+    if invocation and record:
+        try:
+            receipt = dict(receipt, attempts=dict(record, last=dict(record["last"], invocation=invocation)))
+            broker._save_private(_store("receipts"), receipt["id"] + ".json", receipt)
+        except OSError:
+            pass
     return receipt
 
 
@@ -417,7 +445,8 @@ def resume(entry, project, dry_run, retry=False):
     msg_id = entry["id"]
     try:
         existing = _resume_receipt(msg_id)
-    except OSError:
+    except (OSError, ValueError, RecursionError):
+        # Never taken for "no recorded start": that could start the unit twice.
         return {"state": "unavailable", "id": msg_id, "project": project, "receipt": None, "reason": "store"}
 
     def answer(state, reason=None, receipt=None):
@@ -492,12 +521,17 @@ def resume(entry, project, dry_run, retry=False):
         if dry_run:
             return answer("starting")
         try:
-            return answer("starting", receipt=_first_receipt(existing, msg_id, project, instance))
+            receipt = _first_receipt(existing, msg_id, project, instance)
+            if _attempt_record(receipt) is None:
+                # Joining a start another receipt asked for: record it, so a
+                # plain request for this receipt never starts the unit either.
+                receipt = _record_attempt(receipt, retry, joined=True, invocation=_invocation(unit))
+            return answer("starting", receipt=receipt)
         except OSError:
             return answer("unavailable", "store")
     if active not in ("inactive", "failed"):
         return answer("unavailable", "unit_state")
-    if _attempts(existing) and not retry:
+    if _attempt_record(existing) and not retry:
         # This receipt already asked for a start that is not running now.
         return answer("failed" if active == "failed" else "stopped", "retry")
     if active == "failed" and state.get("Result") == "start-limit-hit" and not retry:
@@ -581,39 +615,94 @@ def _wait_group(pgid, seconds):
         time.sleep(0.2)
 
 
-def _finish(child, stopping, seconds=STOP_TIMEOUT):
+def _runner(run, pgid):
+    """``(pid, owner)`` of this launch's own runner from the run's owner.json, or ``(None, None)``."""
+    try:
+        owner = broker._load_private(run, "owner.json", OWNER_BYTES)
+        pid = owner.get("runner_pid") if owner else None
+        if type(pid) is int and pid > 0 and os.getpgid(pid) == pgid:
+            return pid, owner
+    except OSError:
+        pass
+    return None, None
+
+
+def _stop_budget(run, pgid):
+    """Seconds the launch may take to stop: its runner's checkpoint timeout plus a margin."""
+    timeout = DEFAULT_CHECKPOINT_TIMEOUT
+    pid, _owner = _runner(run, pgid) if run is not None else (None, None)
+    if pid:
+        try:
+            argv = Path("/proc/%d/cmdline" % pid).read_bytes().split(b"\0")
+            value = float(argv[argv.index(b"--checkpoint-timeout") + 1])
+            if 0 < value <= 3600:
+                timeout = value
+        except (OSError, ValueError, IndexError):
+            pass
+    return timeout + STOP_MARGIN
+
+
+def _forward_stop(child, run):
+    """SIGTERM to the launch once its runner can forward it to Codex.
+
+    The runner writes owner.json, starts Codex, records child_pid and only
+    then installs its SIGTERM forwarder. Killed in between, it leaves a run
+    whose owner.json no later launch reuses. A stop during startup therefore
+    waits, at most SAFE_STOP_WAIT, for that record (or for the launch to end).
+    """
+    deadline = time.monotonic() + SAFE_STOP_WAIT
+    while run is not None and child.poll() is None and time.monotonic() < deadline:
+        pid, owner = _runner(run, child.pid)
+        if pid and type(owner.get("child_pid")) is int:
+            time.sleep(1)  # the forwarder is installed just after the record
+            break
+        time.sleep(0.2)
+    _signal_group(child.pid, signal.SIGTERM)
+
+
+def _finish(child, stopping, run=None, ready=False):
     """Outlive the launch's orderly shutdown: the child, then its whole group.
 
     In subprocess launch mode the launcher's Python process can exit at once
     on SIGTERM while the runner it started still drains and seals; leaving
-    first would let systemd kill the runner mid-checkpoint.
+    first would let systemd kill the runner mid-checkpoint. A requested stop
+    succeeds only when the launch stopped in order within its budget; any
+    other end, including an unrequested SIGTERM, is the launch's own status.
     """
-    deadline = None  # set when the stop arrives; until then the launch runs freely
+    deadline = None  # set when the stop is forwarded; until then the launch runs freely
+    killed = False
     while True:
         if stopping and deadline is None:
-            deadline = time.monotonic() + seconds
+            if ready:
+                _signal_group(child.pid, signal.SIGTERM)
+            else:
+                _forward_stop(child, run)
+            deadline = time.monotonic() + _stop_budget(run, child.pid)
         try:
             code = child.wait(timeout=1)
             break
         except subprocess.TimeoutExpired:
             if deadline is not None and time.monotonic() >= deadline:
+                _log("the launch did not stop within its budget; killing it")
                 _signal_group(child.pid, signal.SIGKILL)
+                killed = True
                 code = child.wait()
                 break
-    if deadline is None:
-        deadline = time.monotonic() + seconds
-    if not _wait_group(child.pid, max(1.0, deadline - time.monotonic())):
+    remaining = deadline - time.monotonic() if deadline is not None else _stop_budget(run, child.pid)
+    if not _wait_group(child.pid, max(1.0, remaining)):
         _log("the launch's processes outlived the stop budget; killing them")
         _signal_group(child.pid, signal.SIGKILL)
+        killed = True
         _wait_group(child.pid, 5)
     if stopping:
-        return 0
+        # The runner exits 0 after an orderly stop; the launcher's own Python
+        # process, in subprocess launch mode, ends by the forwarded SIGTERM.
+        return 1 if killed or code not in (0, 128 + signal.SIGTERM, -signal.SIGTERM) else 0
     return 128 - code if code < 0 else code
 
 
-def _stop(child):
-    _signal_group(child.pid, signal.SIGTERM)
-    _finish(child, [signal.SIGTERM])
+def _stop(child, run, ready=False):
+    _finish(child, [signal.SIGTERM], run, ready)
 
 
 def run_unit(instance, config_path, ready_timeout=READY_TIMEOUT):
@@ -647,40 +736,38 @@ def run_unit(instance, config_path, ready_timeout=READY_TIMEOUT):
         _log("cannot inspect the project's servers: %s" % exc)
         return 1
     stopping = []
-    child = None
 
-    def forward(signum, _frame):
+    def record(signum, _frame):
+        # Forwarded from the main loop, once the runner can take it.
         stopping.append(signum)
-        if child is not None:
-            _signal_group(child.pid, signal.SIGTERM)
 
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(signum, forward)
+        signal.signal(signum, record)
     child = subprocess.Popen(_launch_argv(config_path, name, run.name), cwd=project, stdin=subprocess.DEVNULL,
                              start_new_session=True)
-    if stopping:
-        _signal_group(child.pid, signal.SIGTERM)
     _log("launched %s for %s (pid %d)" % (name, instance, child.pid))
     deadline = time.monotonic() + ready_timeout
+    ready = False
     while not stopping:
         if child.poll() is not None:
             _log("the project launch exited with %d before its server was ready" % child.returncode)
-            _wait_group(child.pid, STOP_TIMEOUT)
+            _wait_group(child.pid, _stop_budget(run, child.pid))
             return (128 - child.returncode if child.returncode < 0 else child.returncode) or 1
         try:
             latest = _latest_run(run.parent)
             if latest != run.name and RUN_ID.fullmatch(latest):
                 # Never use another run in place of the receipt's conversation.
                 _log("the launch selected another run; stopping it")
-                _stop(child)
+                _stop(child, run)
                 return 1
             if codex_remote_client.request(str(run), "status", timeout=2)["local_ready"]:
+                ready = True
                 break
         except (OSError, ValueError, KeyError, RemoteError):
             pass
         if time.monotonic() >= deadline:
             _log("the project server was not ready within %d seconds; stopping it" % ready_timeout)
-            _stop(child)
+            _stop(child, run)
             return 1
         time.sleep(0.5)
     if not stopping:
@@ -689,19 +776,19 @@ def run_unit(instance, config_path, ready_timeout=READY_TIMEOUT):
             state = load_server(run, thread, cwd, timeout=60)
         except Refusal as refusal:
             _log("not loading the conversation: %s; stopping the launch" % refusal)
-            _stop(child)
+            _stop(child, run, ready)
             return 1
         except (OSError, ValueError, KeyError, TypeError, RemoteError) as exc:
             if not stopping:
                 _log("loading the conversation failed (%s); stopping the launch" % exc)
-                _stop(child)
+                _stop(child, run, ready)
                 return 1
             state = "stopped"
         if state == "live":
             _log("conversation for %s loaded" % instance)
         elif state == "busy":
             _log("another conversation was loaded first; leaving the server to it")
-    code = _finish(child, stopping)
+    code = _finish(child, stopping, run, ready)
     _log("the project launch ended; exit %d" % code)
     return code
 

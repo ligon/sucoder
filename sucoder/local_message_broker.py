@@ -44,6 +44,10 @@ def _peer_uid(conn):
     return creds.unpack(conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, creds.size))[1]
 
 
+class _Closed(ValueError):
+    """The peer closed the connection before sending anything."""
+
+
 def _read_frame(conn, timeout):
     deadline = time.monotonic() + timeout
     raw = bytearray()
@@ -54,6 +58,8 @@ def _read_frame(conn, timeout):
         conn.settimeout(remaining)
         block = conn.recv(min(8192, MAX_FRAME + 1 - len(raw)))
         if not block:
+            if not raw:
+                raise _Closed("the peer closed the connection before answering")
             break
         raw.extend(block)
         if b"\n" in block:
@@ -159,10 +165,12 @@ def _send(caller_uid, projects, request):
     return {"state": "accepted", "id": msg_id}
 
 
-def _load_private(directory, filename, limit=MAX_FRAME):
+def _load_private(directory, filename, limit=MAX_FRAME, strict=False):
     """One JSON object from a private agent-owned directory, never following a link.
 
-    Raises OSError only when the directory itself is missing or shared.
+    Raises OSError only when the directory itself is missing or shared. With
+    ``strict`` a missing file is still None, but anything else that is not a
+    sound record raises instead of looking absent.
     """
     directory = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -175,16 +183,23 @@ def _load_private(directory, filename, limit=MAX_FRAME):
                 info = os.fstat(stream.fileno())
                 if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
                         or info.st_mode & 0o077 or info.st_nlink != 1 or info.st_size > limit):
+                    if strict:
+                        raise PermissionError("unsafe or oversized private record")
                     return None
                 raw = stream.read(limit + 1)
             if len(raw) <= limit:
                 entry = json.loads(raw)
                 if isinstance(entry, dict):
                     return entry
+            if strict:
+                raise ValueError("unreadable private record")
+        except FileNotFoundError:
+            pass
         except (OSError, ValueError, RecursionError):
             # An absent or untrustworthy file cannot prove ownership. Expose
             # neither its existence nor any OS/JSON diagnostics to the caller.
-            pass
+            if strict:
+                raise
         return None
     finally:
         os.close(directory)
@@ -281,17 +296,45 @@ def serve_connection(conn, caller_uid, projects):
         pass
 
 
+CONNECT_ATTEMPTS = 6
+CONNECT_BACKOFF = 0.1
+
+
+def _greeted():
+    """A connection the operator-owned broker has admitted, with nothing sent yet.
+
+    The socket unit accepts one connection at a time, so one made just after
+    another (a send, then its reply lookup) can be closed before its greeting
+    while the earlier instance exits. Such a connection, or a refused one,
+    is retried a few times with a short backoff: nothing has been written.
+    """
+    delay = CONNECT_BACKOFF
+    for attempt in range(CONNECT_ATTEMPTS):
+        conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            conn.settimeout(ADMISSION_TIMEOUT)
+            conn.connect(ENDPOINT)
+            # PID 1 owns the listening socket. Send nothing to a user-owned peer.
+            if _peer_uid(conn) != 0:
+                raise PermissionError("the local message listener is not operator-owned")
+            greeting = _read_frame(conn, ADMISSION_TIMEOUT)
+            if greeting.get("state") != "ready":
+                raise _Denied("caller UID is not allowed by the local message broker")
+            return conn
+        except (_Closed, ConnectionRefusedError, ConnectionResetError, BlockingIOError):
+            conn.close()
+            if attempt + 1 == CONNECT_ATTEMPTS:
+                raise
+        except BaseException:
+            conn.close()
+            raise
+        time.sleep(delay)
+        delay *= 2
+
+
 @contextmanager
 def _broker_channel():
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-        conn.settimeout(ADMISSION_TIMEOUT)
-        conn.connect(ENDPOINT)
-        # PID 1 owns the listening socket. Send nothing to a user-owned peer.
-        if _peer_uid(conn) != 0:
-            raise PermissionError("the local message listener is not operator-owned")
-        greeting = _read_frame(conn, ADMISSION_TIMEOUT)
-        if greeting.get("state") != "ready":
-            raise _Denied("caller UID is not allowed by the local message broker")
+    with _greeted() as conn:
         yield conn
 
 

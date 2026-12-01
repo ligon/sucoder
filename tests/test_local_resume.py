@@ -380,8 +380,9 @@ def test_replay_after_an_unconfirmed_start_never_starts_again(world):
 def test_replay_after_a_failed_or_ended_unit_never_starts_again(world):
     first = exchange(query())
     assert first["state"] == "starting" and first["attempt"]["count"] == 1
-    attempt = json.loads((world.receipts / "resume" / "receipts" / (ID + ".json")).read_text())["attempts"]
-    assert attempt[0]["invocation"] == "%032x" % 1 and attempt[0]["retry"] is False
+    record = json.loads((world.receipts / "resume" / "receipts" / (ID + ".json")).read_text())["attempts"]
+    assert record["count"] == 1 and record["last"]["invocation"] == "%032x" % 1
+    assert record["last"]["retry"] is False and record["last"]["joined"] is False
     world.unit["active"] = "active"
     assert exchange(query()) == first
     for ended, result, state in (("failed", "exit-code", "failed"), ("inactive", "success", "stopped")):
@@ -1025,8 +1026,7 @@ def test_unit_outlives_the_launchs_orderly_shutdown(tmp_path):
     child = subprocess.Popen([sys.executable, "-c", DRAINING_TREE, str(marker)], start_new_session=True)
     time.sleep(1)
     started = time.monotonic()
-    os.killpg(child.pid, signal.SIGTERM)
-    assert local_resume._finish(child, [signal.SIGTERM], seconds=20) == 0
+    assert local_resume._finish(child, [signal.SIGTERM]) == 0
     assert marker.read_text() == "sealed" and time.monotonic() - started >= 1.4
     with pytest.raises(ProcessLookupError):
         os.killpg(child.pid, 0)
@@ -1079,6 +1079,233 @@ def test_runner_command_and_runner_refuse_any_other_run(tmp_path, monkeypatch):
     assert code == 70
     scope_dir = local / "state" / "codex" / ("f" * 64)
     assert sorted(p.name for p in scope_dir.iterdir()) == ["startup.lock"]
+
+
+def test_a_receipt_joining_a_running_start_never_starts_it_again(world):
+    """Reviewer A: receipts A and B name one conversation; B joins A's start."""
+    broker._save_receipt("cafecafe", dict(world.record, id="cafecafe"))
+    a = exchange(query())
+    assert a["state"] == "starting" and world.unit["starts"] == 1
+    b = exchange(query(msg_id="cafecafe"))
+    assert b["state"] == "starting" and b["attempt"]["count"] == 1 and world.unit["starts"] == 1
+    record = json.loads((world.receipts / "resume" / "receipts" / "cafecafe.json").read_text())["attempts"]
+    assert record["last"]["joined"] is True and record["last"]["invocation"] == "%032x" % 1
+    world.unit.update(active="failed", result="exit-code")
+    for msg_id in (ID, "cafecafe"):
+        assert exchange(query(msg_id=msg_id))["state"] == "failed"
+    assert world.unit["starts"] == 1
+    assert exchange(query(msg_id="cafecafe", retry=True))["state"] == "starting" and world.unit["starts"] == 2
+
+
+@pytest.mark.parametrize("damage", ["oversized", "corrupt", "unsound", "transient"])
+def test_an_unreadable_resume_record_is_never_taken_for_no_start(world, monkeypatch, damage):
+    """Reviewer A: only a missing record means this receipt has not started the unit."""
+    exchange(query())
+    world.unit.update(active="failed", result="exit-code")
+    record = world.receipts / "resume" / "receipts" / (ID + ".json")
+    entry = json.loads(record.read_text())
+    if damage == "oversized":
+        private_json(record, dict(entry, padding="x" * broker.MAX_FRAME))
+    elif damage == "corrupt":
+        record.write_text('{"id": "8e25ab12", "attempts": {')
+    elif damage == "unsound":
+        private_json(record, dict(entry, attempts=["one", "two"]))
+    else:
+        real_open = os.open
+
+        def flaky(path, flags, *args, **kwargs):
+            if path == ID + ".json" and kwargs.get("dir_fd") is not None and os.readlink(
+                    "/proc/self/fd/%d" % kwargs["dir_fd"]).endswith("/resume/receipts"):
+                raise OSError(5, "Input/output error")
+            return real_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", flaky)
+    for retry in (False, True):
+        assert exchange(query(retry=retry)) == expected("unavailable", "store")
+    assert world.unit["starts"] == 1
+
+
+def test_retries_keep_the_resume_record_bounded(world):
+    exchange(query())
+    for _ in range(50):
+        world.unit.update(active="failed", result="exit-code")
+        assert exchange(query(retry=True))["state"] == "starting"
+    record = world.receipts / "resume" / "receipts" / (ID + ".json")
+    assert json.loads(record.read_text())["attempts"]["count"] == 51
+    assert record.stat().st_size < 1024
+
+
+def test_load_server_never_loads_beside_another_conversation(world):
+    """Reviewer A: the "busy" guard inside load_server."""
+    world.server.update(live=True, loaded=[OTHER])
+    assert local_resume.load_server(world.run, THREAD, world.project) == "busy"
+    assert "thread/resume" not in methods(world) and world.server["loaded"] == [OTHER]
+
+
+def test_unit_never_loads_into_a_live_server_busy_with_another_conversation(world, tmp_path, monkeypatch, capsys):
+    """Reviewer A: the helper's live-server branch."""
+    instance = local_resume.instance_name(PROJECT, THREAD)
+    exchange(query())
+    world.server.update(live=True, loaded=[OTHER])
+    popen = Mock(side_effect=AssertionError("launched beside a live server"))
+    monkeypatch.setattr(local_resume.subprocess, "Popen", popen)
+    assert local_resume.run_unit(instance, tmp_path / "unused.yaml") == 1
+    assert "thread/resume" not in methods(world) and world.server["loaded"] == [OTHER]
+    assert "conversation busy" in capsys.readouterr().err
+    popen.assert_not_called()
+
+
+def test_unit_leaves_a_launched_server_to_a_conversation_loaded_first(world, tmp_path, monkeypatch, capsys):
+    """Reviewer A: the helper's load after its own launch."""
+    instance = local_resume.instance_name(PROJECT, THREAD)
+    exchange(query())
+    monkeypatch.setattr(local_resume, "_launch_argv", lambda *a: ["sleep", "1"])
+    monkeypatch.setattr(local_resume, "_live_servers", lambda scope: [])
+
+    def ready(*args, **kwargs):
+        # The launched server comes up with another conversation loaded.
+        world.server.update(live=True, loaded=[OTHER])
+        return {"local_ready": True}
+
+    monkeypatch.setattr(local_resume.codex_remote_client, "request", ready)
+    assert local_resume.run_unit(instance, tmp_path / "unused.yaml") == 0
+    assert "thread/resume" not in methods(world) and world.server["loaded"] == [OTHER]
+    assert "another conversation was loaded first" in capsys.readouterr().err
+
+
+SELF_TERMINATING = "import os, signal, time\ntime.sleep(0.5)\nos._exit(143)\n"
+IGNORES_SIGTERM = ("import signal, sys, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                   "open(sys.argv[1], 'w').close()\ntime.sleep(60)\n")
+
+
+def test_an_unrequested_sigterm_exit_is_a_failure():
+    """Reviewer B: `pkill codex` makes supervisor, runner and helper exit 143; nobody asked to stop."""
+    import sys
+    child = subprocess.Popen([sys.executable, "-c", SELF_TERMINATING], start_new_session=True)
+    assert local_resume._finish(child, []) == 143
+    template = (Path(__file__).resolve().parents[1] / "examples" / "local-message-broker"
+                / "sucoder-resume@.service").read_text()
+    assert "SuccessExitStatus" not in template
+    stop = int(next(line for line in template.splitlines() if line.startswith("TimeoutStopSec=")).split("=")[1])
+    assert stop > local_resume.SAFE_STOP_WAIT + local_resume.DEFAULT_CHECKPOINT_TIMEOUT + local_resume.STOP_MARGIN
+
+
+def test_a_requested_stop_that_needs_a_kill_is_a_failure(tmp_path, monkeypatch):
+    import signal
+    import sys
+    import time
+    monkeypatch.setattr(local_resume, "DEFAULT_CHECKPOINT_TIMEOUT", 1)
+    monkeypatch.setattr(local_resume, "STOP_MARGIN", 1)
+    ignoring = tmp_path / "ignoring"
+    child = subprocess.Popen([sys.executable, "-c", IGNORES_SIGTERM, str(ignoring)], start_new_session=True)
+    while not ignoring.exists():
+        time.sleep(0.05)
+    assert local_resume._finish(child, [signal.SIGTERM]) == 1
+    assert child.returncode == -signal.SIGKILL
+
+
+def fake_runner(run, *, startup=0.0, timeout="45"):
+    """A process that records itself in owner.json as a runner would, then its child.
+
+    Before child_pid is recorded it has the default SIGTERM disposition, as the
+    real runner does; after, a forwarder that marks an orderly stop.
+    """
+    import sys
+    code = """
+import json, os, signal, sys, time
+run, startup, marker = sys.argv[1], float(sys.argv[2]), sys.argv[3]
+def write(owner):
+    tmp = os.path.join(run, "owner.json.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        json.dump(owner, handle)
+    os.replace(tmp, os.path.join(run, "owner.json"))
+owner = {"runner_pid": os.getpid(), "private_home": True}
+write(owner)
+time.sleep(startup)
+write(dict(owner, child_pid=os.getpid()))
+def stop(*_):
+    open(marker, "w").write("orderly")
+    sys.exit(0)
+signal.signal(signal.SIGTERM, stop)
+time.sleep(60)
+"""
+    marker = run / "stopped"
+    proc = subprocess.Popen([sys.executable, "-c", code, str(run), str(startup), str(marker),
+                             "--checkpoint-timeout", timeout], start_new_session=True)
+    return proc, marker
+
+
+def test_a_stop_during_startup_waits_for_the_runners_forwarder(tmp_path):
+    """Reviewer B: killed before it records child_pid, the runner leaves a run nothing reuses."""
+    import signal
+    import time
+    run = tmp_path / "run"
+    run.mkdir(mode=0o700)
+    child, marker = fake_runner(run, startup=2)
+    time.sleep(0.5)  # owner.json names the runner; child_pid is not recorded yet
+    assert local_resume._finish(child, [signal.SIGTERM], run) == 0
+    assert marker.read_text() == "orderly"
+    assert json.loads((run / "owner.json").read_text())["child_pid"] == child.pid
+
+
+def test_the_stop_budget_follows_the_runners_checkpoint_timeout(tmp_path):
+    import time
+    run = tmp_path / "run"
+    run.mkdir(mode=0o700)
+    child, _marker = fake_runner(run, timeout="1234")
+    try:
+        for _ in range(50):
+            if (run / "owner.json").exists():
+                break
+            time.sleep(0.1)
+        assert local_resume._stop_budget(run, child.pid) == 1234 + local_resume.STOP_MARGIN
+        assert local_resume._stop_budget(run, child.pid + 1) == (local_resume.DEFAULT_CHECKPOINT_TIMEOUT
+                                                                 + local_resume.STOP_MARGIN)
+    finally:
+        child.kill()
+        child.wait()
+
+
+def test_a_connection_dropped_before_its_greeting_is_retried_but_never_a_sent_request(tmp_path, monkeypatch, capsys):
+    """CI: with Accept=yes and MaxConnections=1 a lookup just after a send can be dropped unanswered."""
+    path = str(tmp_path / "message.sock")
+    monkeypatch.setattr(broker, "ENDPOINT", path)
+    monkeypatch.setattr(broker, "_peer_uid", lambda conn: 0)
+    monkeypatch.setattr(broker, "CONNECT_BACKOFF", 0.01)
+    seen = []
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(path)
+        listener.listen()
+        listener.settimeout(5)
+
+        def endpoint(script):
+            for action in script:
+                conn, _ = listener.accept()
+                with conn:
+                    seen.append(action)
+                    if action == "drop":
+                        continue
+                    broker._write_frame(conn, {"state": "ready"})
+                    seen.append(broker._read_frame(conn, 3))
+                    if action == "answer":
+                        broker._write_frame(conn, {"state": "no_reply"})
+
+        worker = Thread(target=endpoint, args=(["drop", "drop", "answer"],))
+        worker.start()
+        with pytest.raises(typer.Exit) as err:
+            broker.peek_delegated_reply(ID)
+        worker.join(5)
+        assert err.value.exit_code == 4 and seen == ["drop", "drop", "answer", {"operation": "reply", "id": ID}]
+        # Once the request is written, a lost answer is never retried.
+        seen.clear()
+        worker = Thread(target=endpoint, args=(["swallow"],))
+        worker.start()
+        with pytest.raises(typer.Exit) as err:
+            broker.resume_delegated(ID, False, as_json=True)
+        worker.join(5)
+        assert err.value.exit_code == 4 and seen == ["swallow", query()]
+        assert json.loads(capsys.readouterr().out.splitlines()[-1])["state"] == "launch_unknown"
 
 
 # ----------------------------------------------------------------- installed Codex, FakeModel
@@ -1605,8 +1832,10 @@ def test_root_resume_admission_and_receipt_ownership_with_real_uids(monkeypatch)
 
         read_frame, load_private = broker._read_frame, broker._load_private
         monkeypatch.setattr(broker, "_read_frame", lambda *a: note("request") or read_frame(*a))
-        monkeypatch.setattr(broker, "_load_private", lambda d, f, *a: note("load " + f) or load_private(d, f, *a))
-        monkeypatch.setattr(local_resume, "resume", lambda entry, name, dry_run: note("resume") or {"state": "reached"})
+        monkeypatch.setattr(broker, "_load_private",
+                            lambda d, f, *a, **k: note("load " + f) or load_private(d, f, *a, **k))
+        # Any signature: the broker passes dry_run and retry; the stub only notes that it was reached.
+        monkeypatch.setattr(local_resume, "resume", lambda *args, **kwargs: note("resume") or {"state": "reached"})
         monkeypatch.setattr(local_messages, "_candidates", lambda *a: note("discovery") or [])
         hidden = {"state": "not_found"}
         cases = [
@@ -1789,15 +2018,43 @@ def test_root_resume_through_systemd_brings_back_the_exact_conversation(tmp_path
         shown = _user_systemctl(worker, "show", "--property=ActiveState,InvocationID,NRestarts", "--", unit)
         return dict(line.split("=", 1) for line in shown.stdout.splitlines() if "=" in line)
 
+    def broker_diagnostics():
+        """The socket unit's and broker instances' journal and the broker's private state."""
+        journal = subprocess.run(["journalctl", "--no-pager", "-n", "200", "-o", "short-precise",
+                                  "-u", "sucoder-local-message.socket", "-u", "sucoder-local-message@*"],
+                                 capture_output=True, text=True)
+        state = subprocess.run(["ls", "-laR", "/var/lib/sucoder-local-message"], capture_output=True, text=True)
+        return "\n--- journal ---\n%s\n--- broker state ---\n%s%s" % (journal.stdout, state.stdout, state.stderr)
+
     def wait_for_reply(reply_id):
+        """Exit 4 (no tagged reply yet) and 3 (lookup unavailable, e.g. a rollout mid-write) are
+        transient here; any other exit, or the deadline, fails with the broker's journal and state."""
         deadline = time.monotonic() + 60
+        transient = []
         while True:
             peek = client("peek", "--reply", "local:" + reply_id)
             if peek.returncode == 0:
                 break
-            assert peek.returncode == 4 and time.monotonic() < deadline, (peek.stdout, peek.stderr)
+            if peek.returncode == 3:
+                transient.append(peek.stderr.strip())
+            if peek.returncode not in (3, 4) or time.monotonic() >= deadline:
+                pytest.fail("reply lookup for %s ended %d: %r (transient: %r)%s" % (
+                    reply_id, peek.returncode, (peek.stdout, peek.stderr), transient, broker_diagnostics()))
             time.sleep(1)
+        if transient:
+            print("RESUME-REPLY-LOOKUP %s transient_unavailable=%d%s" % (reply_id, len(transient), broker_diagnostics()))
         assert peek.stdout.strip() == "REPLY %s: resumed" % reply_id
+
+    def journal_launched(unit, expected):
+        """The helper's "launched" lines for the unit, one per activation; journald may lag a moment."""
+        deadline = time.monotonic() + 15
+        while True:
+            journal = subprocess.run(["journalctl", "--no-pager", "-o", "cat", "_SYSTEMD_USER_UNIT=" + unit],
+                                     capture_output=True, text=True)
+            count = journal.stdout.count("sucoder-resume: launched")
+            if count >= expected or time.monotonic() >= deadline:
+                return count
+            time.sleep(0.5)
 
     def live_server():
         run_id = (scope_dir / "latest-run").read_text().strip()
@@ -1902,9 +2159,9 @@ def test_root_resume_through_systemd_brings_back_the_exact_conversation(tmp_path
             invocations.add(final["InvocationID"])
             assert final["NRestarts"] == "0"
             # The helper logs one "launched" line per activation.
-            journal = subprocess.run(["journalctl", "--no-pager", "-o", "cat", "_SYSTEMD_USER_UNIT=" + unit],
-                                     capture_output=True, text=True)
-            print("RESUME-JOURNAL launched_lines=%d" % journal.stdout.count("sucoder-resume: launched"))
+            launched = journal_launched(unit, len(invocations))
+            print("RESUME-JOURNAL launched_lines=%d invocations=%d" % (launched, len(invocations)))
+            assert launched == len(invocations) == 1
             # 5. Identity, independently of the broker's answer.
             run_id, owned = live_server()
             assert run_id == run.name and process_start(owned["pid"]) == owned["start"]
@@ -1944,10 +2201,18 @@ def test_root_resume_through_systemd_brings_back_the_exact_conversation(tmp_path
             # 10. After a recorded start, a plain replay starts nothing and
             #     names --retry; a forced failure is reported, not restarted;
             #     --retry starts the unit exactly once each time.
-            marks = [activation(unit)]
+            plain, retries = [], []  # activations observed across each plain replay and each retry
+
+            def observe(kind, before):
+                after = activation(unit)
+                kind.append(after != before)
+                return after
+
+            mark = activation(unit)
             code, stopped = resume_json()
             assert (code, stopped["state"], stopped["reason"]) == (3, "stopped", "retry"), stopped
-            assert stopped["receipt"] == view["receipt"] and activation(unit) == marks[-1]
+            assert stopped["receipt"] == view["receipt"]
+            mark = observe(plain, mark)
             resume_cfg.chmod(0o600)  # the unit's relaunch cannot read it, so the unit fails
             code, retried = resume_json("--retry")
             assert code == 4 and retried["state"] == "starting" and retried["attempt"]["count"] == 2, retried
@@ -1955,10 +2220,10 @@ def test_root_resume_through_systemd_brings_back_the_exact_conversation(tmp_path
             while "ActiveState=failed" not in _user_systemctl(worker, "show", "--property=ActiveState", "--", unit).stdout:
                 assert time.monotonic() < deadline, _user_systemctl(worker, "status", "--", unit).stdout
                 time.sleep(1)
-            marks.append(activation(unit))
+            mark = observe(retries, mark)
             code, failed = resume_json()
             assert (code, failed["state"], failed["reason"]) == (3, "failed", "retry"), failed
-            assert activation(unit) == marks[-1] != marks[0]
+            mark = observe(plain, mark)
             resume_cfg.chmod(0o644)
             code, retried = resume_json("--retry")
             assert code == 4 and retried["state"] == "starting" and retried["attempt"]["count"] == 3, retried
@@ -1967,9 +2232,12 @@ def test_root_resume_through_systemd_brings_back_the_exact_conversation(tmp_path
                 assert code == 4 and time.monotonic() < deadline, retried
                 time.sleep(2)
                 code, retried = resume_json()
-            marks.append(activation(unit))
-            assert len(set(marks)) == 3 and retried["receipt"] == view["receipt"]
-            print("RESUME-RETRY plain_replays_started=0 retries_started=%d" % (len(set(marks)) - 1))
+            mark = observe(retries, mark)
+            assert retried["receipt"] == view["receipt"]
+            launched = journal_launched(unit, 1 + len(retries))
+            print("RESUME-RETRY plain_replays_started=%d retries_started=%d journal_launched=%d"
+                  % (sum(plain), sum(retries), launched))
+            assert (sum(plain), sum(retries), launched) == (0, 2, 3)
             assert _user_systemctl(worker, "stop", "--", unit).returncode == 0
     finally:
         if first is not None and first.poll() is None:

@@ -22,11 +22,14 @@ Type=exec
 # stays alive while the server runs.
 ExecStart=/opt/sucoder/venv/bin/python -I -m sucoder.local_resume run --config /etc/sucoder/resume.yaml --codex /usr/local/bin/codex %i
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
-# SIGTERM goes to the helper, which forwards it to the launch and waits for
-# the runner's final checkpoint and every process of the launch to exit.
+# SIGTERM goes to the helper, which forwards it to the launch once the runner
+# can take it (at most 30 s during startup) and waits for the runner's final
+# checkpoint and every process of the launch to exit: the runner's checkpoint
+# timeout (30 s for a project) plus 60 s. TimeoutStopSec must exceed that sum;
+# raise it with the checkpoint timeout. A requested, orderly stop exits 0;
+# anything else, including an unrequested SIGTERM, is a failure.
 KillMode=mixed
-TimeoutStopSec=150
-SuccessExitStatus=143
+TimeoutStopSec=180
 Restart=no
 UMask=0077
 # Resource limits for the resumed server; adjust to the host. They need the
