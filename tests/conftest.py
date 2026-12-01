@@ -8,6 +8,8 @@ test's verdict.
 from __future__ import annotations
 
 import os
+import stat
+from pathlib import Path
 
 import pytest
 
@@ -24,6 +26,49 @@ def pytest_configure(config):
     (2026-11-12) without any code defect.  Tests about umask set it themselves.
     """
     os.umask(0o022)
+
+
+def restore_owner_access(root: Path) -> None:
+    """Give the owner rwx on every directory under ``root`` (and ``root``).
+
+    Tests strip owner-write from directories to mimic a non-owner agent
+    (``build_manager``'s read-only ``canonical``).  Left that way, pytest's
+    ``rm_rf`` cannot empty them when it retires an old base temp: it raises
+    ``PermissionError`` partway, swallows it, and leaves the rest of the tree
+    as ``garbage-*`` to fail again on every later run (issue 163; 13 GB on
+    vantage, 2026-11-30).  Only rmdir/unlink need fixing, so files keep their
+    modes.  Symlinks are never followed: a link to a directory outside
+    ``root`` must not have its target's mode changed.
+    """
+    def grant(path: str) -> None:
+        try:
+            mode = os.lstat(path).st_mode
+            if stat.S_ISDIR(mode) and mode & stat.S_IRWXU != stat.S_IRWXU:
+                os.chmod(path, mode | stat.S_IRWXU)
+        except OSError:
+            pass
+
+    grant(str(root))
+    # Top-down, so each child is granted before os.walk lists it.
+    for directory, subdirectories, _files in os.walk(root):
+        for name in subdirectories:
+            grant(os.path.join(directory, name))
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_teardown(item):
+    """Undo any test's permission stripping under its ``tmp_path``.
+
+    A hook wrapper, not an autouse fixture: the code after ``yield`` runs once
+    every fixture is finalized, so ``monkeypatch`` has already put back any
+    ``os.stat``/``os.lstat`` a test replaced.  (Autouse fixtures are set up in
+    name order, so a fixture here could be torn down while another autouse
+    fixture's ``monkeypatch`` is still active.)
+    """
+    path = getattr(item, "funcargs", {}).get("tmp_path")
+    yield
+    if path is not None:
+        restore_owner_access(path)
 
 
 @pytest.fixture(autouse=True)
