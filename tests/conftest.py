@@ -106,3 +106,22 @@ def foreign_sucoder(tmp_path, monkeypatch):
     inherited = os.environ.get("PYTHONPATH")
     monkeypatch.setenv("PYTHONPATH", str(directory) + (os.pathsep + inherited if inherited else ""))
     return directory
+
+
+#: Set by the privileged CI job, where the root-only tests must run (issue 166).
+REQUIRE_PRIVILEGED = "SUCODER_REQUIRE_PRIVILEGED_TESTS"
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    """Report a skipped test as failed when the privileged job requires it to run.
+
+    The root-only tests skip themselves elsewhere, by ``skipif`` at setup or
+    ``pytest.skip`` in the body. In that job a skip would turn the check into
+    a silent pass, so either form fails instead.
+    """
+    outcome = yield
+    report = outcome.get_result()
+    if os.environ.get(REQUIRE_PRIVILEGED) and report.skipped and not hasattr(report, "wasxfail"):
+        report.outcome = "failed"
+        report.longrepr = "skipped where %s requires it to run: %s" % (REQUIRE_PRIVILEGED, report.longrepr)

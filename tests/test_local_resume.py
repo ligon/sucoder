@@ -978,3 +978,386 @@ sys.exit(local_resume.main(sys.argv[1:]))
                 if unit["proc"] is not None and unit["proc"].poll() is None:
                     unit["proc"].kill()
                     unit["proc"].wait(5)
+
+
+# ----------------------------------------------------------------- root only: the privileged CI job
+
+
+ROOT_ONLY = pytest.mark.skipif(os.getuid() != 0, reason="requires the privileged CI runner with distinct Unix UIDs")
+
+RESUME_DRIVER = """
+import json, socket, sys
+try:
+    with open(sys.argv[3], "rb"):
+        raise AssertionError("the caller could open the private transcript")
+except PermissionError:
+    pass
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+    conn.settimeout(5)
+    conn.connect(sys.argv[1])
+    with conn.makefile("rwb") as stream:
+        response = json.loads(stream.readline())
+        if response["state"] == "ready":
+            stream.write(json.dumps({"operation": "resume", "id": sys.argv[2], "dry_run": False}).encode() + b"\\n")
+            stream.flush()
+            response = json.loads(stream.readline())
+        print(json.dumps(response))
+"""
+
+
+@ROOT_ONLY
+def test_root_resume_admission_and_receipt_ownership_with_real_uids(monkeypatch):
+    """Charter: Admission and Receipt ownership, from real distinct UIDs."""
+    try:
+        worker, owner, other = (pwd.getpwnam(name) for name in ("daemon", "nobody", "www-data"))
+    except KeyError:
+        pytest.skip("requires the Linux daemon, nobody and www-data fixture accounts")
+    with tempfile.TemporaryDirectory(prefix="sc-resume-") as directory:
+        os.chmod(directory, 0o755)
+        root = Path(directory)
+        private = root / "private"
+        private.mkdir(mode=0o700)
+        receipts = private / "receipts"
+        receipts.mkdir(mode=0o700)
+        monkeypatch.setattr(broker, "RECEIPTS", receipts)
+        project = str(Path(worker.pw_dir) / "projects" / PROJECT)
+        run = private / scope_id("local", worker.pw_name, project) / ("c" * 32)
+        rollout = run / "home" / "sessions" / "2026" / "12" / "01" / ("rollout-x-" + THREAD + ".jsonl")
+        rollout.parent.mkdir(parents=True, mode=0o700)
+        rollout.write_text("{}\n")
+        base = {"recipient": {"mirror": "local:" + PROJECT}, "header": HEADER, "frame": FRAME, "sent_epoch": SENT,
+                "local_codex": {"thread": THREAD, "run": str(run), "cwd": project, "durable": str(private)}}
+        broker._save_receipt("0000000a", dict(base, id="0000000a", local_broker_uid=owner.pw_uid))
+        broker._save_receipt("0000000b", dict(base, id="0000000b", local_broker_uid=owner.pw_uid,
+                                              recipient={"mirror": "local:Other_agent"}))
+        broker._save_receipt("0000000c", dict(base, id="0000000c", local_broker_uid=other.pw_uid))
+        trace = private / "trace"
+        for path in (private, *private.rglob("*")):
+            os.chown(path, worker.pw_uid, worker.pw_gid)
+
+        def note(text):
+            with open(trace, "a") as handle:
+                handle.write(text + "\n")
+
+        read_frame, load_private = broker._read_frame, broker._load_private
+        monkeypatch.setattr(broker, "_read_frame", lambda *a: note("request") or read_frame(*a))
+        monkeypatch.setattr(broker, "_load_private", lambda d, f, *a: note("load " + f) or load_private(d, f, *a))
+        monkeypatch.setattr(local_resume, "resume", lambda entry, name, dry_run: note("resume") or {"state": "reached"})
+        monkeypatch.setattr(local_messages, "_candidates", lambda *a: note("discovery") or [])
+        hidden = {"state": "not_found"}
+        cases = [
+            (other, "0000000a", {"state": "denied"}, []),
+            (owner, "0000000b", hidden, ["request", "load 0000000b.json"]),
+            (owner, "0000000c", hidden, ["request", "load 0000000c.json"]),
+            (owner, "ffffffff", hidden, ["request", "load ffffffff.json"]),
+            (owner, "0000000a", {"state": "reached"}, ["request", "load 0000000a.json", "resume"]),
+        ]
+        endpoint = str(root / "broker.sock")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(endpoint)
+            os.chown(endpoint, 0, worker.pw_gid)
+            os.chmod(endpoint, 0o660)
+            listener.listen()
+            listener.settimeout(8)
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    os.setgroups([])
+                    os.setgid(worker.pw_gid)
+                    os.setuid(worker.pw_uid)
+                    for _ in cases:
+                        connection, _ = listener.accept()
+                        with connection:
+                            broker.serve_connection(connection, owner.pw_uid, PROJECTS)
+                except BaseException:
+                    os._exit(1)
+                os._exit(0)
+            try:
+                for peer, msg_id, expected, reads in cases:
+                    import sys
+                    result = subprocess.run(
+                        [str(Path(sys.executable).resolve()), "-c", RESUME_DRIVER, endpoint, msg_id, str(rollout)],
+                        user=peer.pw_uid, group=peer.pw_gid, extra_groups=[worker.pw_gid], cwd="/",
+                        check=True, capture_output=True, text=True, timeout=10)
+                    assert json.loads(result.stdout) == expected
+                    seen = trace.read_text().splitlines() if trace.exists() else []
+                    trace.unlink(missing_ok=True)
+                    # A refusal never reaches project state, so never a rollout;
+                    # the unadmitted UID is not even read from.
+                    assert seen == reads, (msg_id, seen)
+            finally:
+                _, status = os.waitpid(pid, 0)
+            assert os.waitstatus_to_exitcode(status) == 0
+
+
+def _ci_accounts():
+    names = [os.environ.get("SUCODER_CI_WORKER"), os.environ.get("SUCODER_CI_CALLER")]
+    if not all(names):
+        pytest.skip("set SUCODER_CI_WORKER (lingering) and SUCODER_CI_CALLER to dedicated accounts")
+    return [pwd.getpwnam(name) for name in names]
+
+
+def _as(account, argv, *, env=None, check=False, timeout=120, **kwargs):
+    """Run as a test account with its own home and a clean environment."""
+    base = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": account.pw_dir, "USER": account.pw_name,
+            "LOGNAME": account.pw_name, "LANG": "C.UTF-8", "NO_PROXY": "127.0.0.1"}
+    return subprocess.run([str(a) for a in argv], user=account.pw_uid, group=account.pw_gid, extra_groups=[],
+                          env={**base, **(env or {})}, cwd=account.pw_dir, capture_output=True, text=True,
+                          check=check, timeout=timeout, stdin=subprocess.DEVNULL, **kwargs)
+
+
+def _user_systemctl(account, *args):
+    runtime = "/run/user/%d" % account.pw_uid
+    return _as(account, ["systemctl", "--user", *args],
+               env={"XDG_RUNTIME_DIR": runtime, "DBUS_SESSION_BUS_ADDRESS": "unix:path=" + runtime + "/bus"})
+
+
+def _unit_text(name, replacements):
+    text = (Path(__file__).resolve().parents[1] / "examples" / "local-message-broker" / name).read_text()
+    for old, new in replacements:
+        assert old in text, (name, old)
+        text = text.replace(old, new)
+    return text
+
+
+def _echo_model():
+    import re
+    from tests.codex_app_server import FakeModel
+
+    class EchoModel(FakeModel):
+        """Answers the newest framed message with its tagged reply line."""
+
+        def _sse(self):
+            with self.lock:
+                last = self.requests[-1] if self.requests else {}
+            ids = re.findall(r"\[message ([0-9a-f]{8}) ", " ".join(self.user_texts(last)))
+            self.reply_text = ("REPLY %s: resumed" % ids[-1]) if ids else "ok"
+            return super()._sse()
+
+    return EchoModel()
+
+
+@ROOT_ONLY
+@pytest.mark.timeout(900)
+def test_root_resume_through_systemd_brings_back_the_exact_conversation(tmp_path):
+    """Charter: exact conversation, replay and messaging, with the shipped units.
+
+    A real system socket unit with the example's AF_UNIX-only service as the
+    worker, the worker's lingering user manager running the example's
+    ``sucoder-resume@`` template, the real runner and the installed Codex
+    against a provider-free model.
+    """
+    import re
+    import shutil
+    import signal
+    import sys
+    import time
+    import yaml
+    from sucoder.codex_remote_client import RPC, process_start
+    from sucoder.codex_state import project_state_root
+
+    worker, caller = _ci_accounts()
+    codex = shutil.which("codex")
+    sucoder_bin = Path(sys.executable).parent / "sucoder"
+    if not codex or not sucoder_bin.exists():
+        pytest.skip("requires the installed Codex and a sucoder installation readable by every account")
+    python = sys.executable
+    group = {account.pw_name: __import__("grp").getgrgid(account.pw_gid).gr_name for account in (worker, caller)}
+    whome = Path(worker.pw_dir)
+    etc = Path("/etc/sucoder-ci")
+    etc.mkdir(mode=0o755, exist_ok=True)
+    bindir = whome / "bin"
+    bindir.mkdir(mode=0o755, exist_ok=True)
+    wrapper = bindir / "codex"
+    wrapper.write_text(CODEX_WRAPPER.format(python=python, codex=codex))
+    wrapper.chmod(0o755)
+    for path in (whome / "mirrors", whome / "logs", whome / ".codex"):
+        path.mkdir(mode=0o700, exist_ok=True)
+        os.chown(path, worker.pw_uid, worker.pw_gid)
+    launcher = {"command": [str(wrapper)], "codex_remote_control": "server", "launch_mode": "exec",
+                "needs_yolo": False, "accepts_inline_prompt": False}
+    resume_cfg, caller_cfg = etc / "resume.yaml", etc / "caller.yaml"
+    resume_cfg.write_text(yaml.safe_dump({
+        "human_user": caller.pw_name, "agent_user": worker.pw_name, "agent_group": group[worker.pw_name],
+        "mirror_root": str(whome / "mirrors"), "log_dir": str(whome / "logs"), "agent_launcher": launcher}))
+    caller_cfg.write_text(yaml.safe_dump({
+        "human_user": caller.pw_name, "agent_user": worker.pw_name, "agent_group": group[worker.pw_name],
+        "mirror_root": "/tmp"}))
+    for path in (resume_cfg, caller_cfg):
+        path.chmod(0o644)
+    _as(worker, [python, "-I", "-c", "from pathlib import Path\nfrom sucoder.project_workspace import open_project\n"
+                 "open_project(Path.home() / 'projects', 'Example')"], check=True)
+    project = whome / "projects" / "Example_agent"
+    scope_dir = project_state_root(whome) / "state" / "codex" / scope_id("local", worker.pw_name, str(project))
+    units = {
+        Path("/etc/systemd/system/sucoder-local-message.socket"): _unit_text(
+            "sucoder-local-message.socket", [("SocketGroup=coordinator", "SocketGroup=" + group[caller.pw_name])]),
+        Path("/etc/systemd/system/sucoder-local-message@.service"): _unit_text(
+            "sucoder-local-message@.service", [
+                ("User=coder", "User=" + worker.pw_name), ("Group=coder", "Group=" + group[worker.pw_name]),
+                ("ExecStart=/opt/sucoder/venv/bin/python -I -m sucoder.local_message_broker --caller-uid 1003 "
+                 "--project SuCoder_agent --codex /usr/local/bin/codex",
+                 "ExecStart=%s -I -m sucoder.local_message_broker --caller-uid %d --project Example_agent --codex %s"
+                 % (python, caller.pw_uid, wrapper))]),
+        Path("/etc/systemd/user/sucoder-resume@.service"): _unit_text("sucoder-resume@.service", [(
+            "ExecStart=/opt/sucoder/venv/bin/python -I -m sucoder.local_resume run --config /etc/sucoder/resume.yaml "
+            "--codex /usr/local/bin/codex %i",
+            "ExecStart=%s -I -m sucoder.local_resume run --config %s --codex %s %%i" % (python, resume_cfg, wrapper))]),
+    }
+
+    def client(*args):
+        return _as(caller, [sucoder_bin, "--config", caller_cfg, "--no-agent-sudo", *args], timeout=60)
+
+    def resume_json():
+        result = client("resume", "local:" + msg_id, "--json")
+        assert thread not in result.stdout + result.stderr
+        return result.returncode, json.loads(result.stdout)
+
+    def unit_props(unit):
+        shown = _user_systemctl(worker, "show", "--property=ActiveState,InvocationID,NRestarts", "--", unit)
+        return dict(line.split("=", 1) for line in shown.stdout.splitlines() if "=" in line)
+
+    def wait_for_reply(reply_id):
+        deadline = time.monotonic() + 60
+        while True:
+            peek = client("peek", "--reply", "local:" + reply_id)
+            if peek.returncode == 0:
+                break
+            assert peek.returncode == 4 and time.monotonic() < deadline, (peek.stdout, peek.stderr)
+            time.sleep(1)
+        assert peek.stdout.strip() == "REPLY %s: resumed" % reply_id
+
+    def live_server():
+        run_id = (scope_dir / "latest-run").read_text().strip()
+        receipt = json.loads((scope_dir / run_id / "remote.json").read_text())
+        return run_id, receipt
+
+    first = None
+    try:
+        for path, text in units.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+            path.chmod(0o644)
+        subprocess.run(["systemctl", "daemon-reload"], check=True)
+        subprocess.run(["systemctl", "start", "sucoder-local-message.socket"], check=True)
+        assert _user_systemctl(worker, "daemon-reload").returncode == 0
+        with _echo_model() as model:
+            (whome / ".codex" / "config.toml").write_text(
+                'approval_policy="never"\nmodel="test"\nmodel_provider="offline"\n'
+                '[features]\nplugins=false\napps=false\nenable_request_compression=false\n'
+                f'[model_providers.offline]\nname="offline"\nbase_url="http://127.0.0.1:{model.port}"\n'
+                'wire_api="responses"\n')
+            os.chown(whome / ".codex" / "config.toml", worker.pw_uid, worker.pw_gid)
+            # 1. The operator's earlier headless launch holds one conversation,
+            #    which the caller messages through the broker.
+            log = (tmp_path / "first.log").open("w+")
+            first = subprocess.Popen([str(sucoder_bin), "--config", str(resume_cfg), "project", "Example"],
+                                     user=worker.pw_uid, group=worker.pw_gid, extra_groups=[], cwd=whome,
+                                     env={"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(whome),
+                                          "LANG": "C.UTF-8", "NO_PROXY": "127.0.0.1"},
+                                     stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+            deadline = time.monotonic() + 90
+            while True:
+                try:
+                    run_id, owned = live_server()
+                    if process_start(owned["pid"]) == owned["start"]:
+                        break
+                except (OSError, ValueError, KeyError):
+                    pass
+                if first.poll() is not None or time.monotonic() > deadline:
+                    log.seek(0)
+                    pytest.fail("the first launch did not register: " + log.read())
+                time.sleep(0.2)
+            run = scope_dir / run_id
+            rpc = RPC(owned["socket"], timeout=60)
+            try:
+                thread = rpc.call("thread/start", {"cwd": str(project)})["thread"]["id"]
+                rpc.call("turn/start", {"threadId": thread, "input": [
+                    {"type": "text", "text": "first turn", "text_elements": []}]})
+                while rpc.receive().get("method") != "turn/completed":
+                    pass
+            finally:
+                rpc.close()
+            sent = client("message", "local:Example_agent", "before the restart")
+            assert sent.returncode == 0, sent.stderr
+            msg_id = re.search(r"sent ([0-9a-f]{8}) to local:Example_agent", sent.stdout).group(1)
+            wait_for_reply(msg_id)
+            first.send_signal(signal.SIGTERM)
+            assert first.wait(timeout=90) == 0
+            assert process_start(owned["pid"]) != owned["start"]
+            # 2. The conversation has ended. Not signed in: refused, nothing placed.
+            code, view = resume_json()
+            assert (code, view["state"], view["receipt"]) == (3, "not_logged_in", None), view
+            approved = run / "home" / "approved"
+            approved.touch()
+            os.chown(approved, worker.pw_uid, worker.pw_gid)
+            rollout = list((run / "home" / "sessions").rglob("*-" + thread + ".jsonl"))
+            assert len(rollout) == 1
+            records, requests = rollout[0].read_bytes().count(b"\n"), model.count()
+            # 3. Dry run, then the real request: starting, with a resume receipt.
+            dry = client("resume", "local:" + msg_id, "--dry-run", "--json")
+            assert dry.returncode == 4 and json.loads(dry.stdout)["state"] == "would_start"
+            code, view = resume_json()
+            assert code == 4 and view["state"] == "starting" and view["receipt"], view
+            unit = view["receipt"]["unit"]
+            assert unit == "sucoder-resume@" + local_resume.instance_name("Example_agent", thread) + ".service"
+            deadline = time.monotonic() + 20
+            while True:
+                started = unit_props(unit)
+                if started.get("ActiveState") in ("activating", "active") and started.get("InvocationID"):
+                    break
+                assert time.monotonic() < deadline, started
+                time.sleep(0.5)
+            # 4. Replay after the broker socket unit is stopped and started.
+            subprocess.run(["systemctl", "stop", "sucoder-local-message.socket"], check=True)
+            subprocess.run(["systemctl", "start", "sucoder-local-message.socket"], check=True)
+            code, replay = resume_json()
+            assert code in (0, 4) and replay["receipt"] == view["receipt"], replay
+            deadline = time.monotonic() + 180
+            while code != 0:
+                assert code == 4 and replay["state"] == "starting" and replay["receipt"] == view["receipt"], replay
+                assert time.monotonic() < deadline, _user_systemctl(worker, "status", "--", unit).stdout
+                time.sleep(2)
+                code, replay = resume_json()
+            assert replay == dict(view, state="live")
+            assert unit_props(unit)["InvocationID"] == started["InvocationID"]
+            assert unit_props(unit)["NRestarts"] == "0"
+            # 5. Identity, independently of the broker's answer.
+            run_id, owned = live_server()
+            assert run_id == run.name and process_start(owned["pid"]) == owned["start"]
+            with open("/proc/%d/status" % owned["pid"]) as handle:
+                uids = [line.split()[1:] for line in handle if line.startswith("Uid:")][0]
+            assert set(uids) == {str(worker.pw_uid)}
+            with open("/proc/%d/cgroup" % owned["pid"]) as handle:
+                cgroup = handle.read()
+            assert "user@%d.service" % worker.pw_uid in cgroup and unit in cgroup, cgroup
+            rpc = RPC(owned["socket"], timeout=20)
+            try:
+                assert list(local_messages._threads(rpc)) == [thread]
+                assert rpc.call("thread/read", {"threadId": thread, "includeTurns": False}
+                                )["thread"]["cwd"] == str(project)
+            finally:
+                rpc.close()
+            # 6. Resume caused no turn and no model request.
+            assert model.count() == requests and rollout[0].read_bytes().count(b"\n") == records
+            # 7. Messaging reaches the resumed session; a tagged reply reads back.
+            sent = client("message", "local:Example_agent", "after the restart")
+            assert sent.returncode == 0, sent.stderr
+            reply_id = re.search(r"sent ([0-9a-f]{8}) to", sent.stdout).group(1)
+            wait_for_reply(reply_id)
+            # 8. The operator's attach path finds the resumed server.
+            attach = _as(worker, [sucoder_bin, "--config", resume_cfg, "project", "Example"], timeout=60)
+            assert attach.returncode == 0 and "Project server already running" in attach.stdout, attach
+            # 9. Stopping the unit stops the server through the runner.
+            assert _user_systemctl(worker, "stop", "--", unit).returncode == 0
+            assert process_start(owned["pid"]) != owned["start"]
+            assert json.loads((run / "status.json").read_text())["last_generation"]["class"] == "sealed"
+    finally:
+        if first is not None and first.poll() is None:
+            os.killpg(first.pid, signal.SIGKILL)
+        _user_systemctl(worker, "stop", "sucoder-resume@*")
+        subprocess.run(["systemctl", "stop", "sucoder-local-message.socket"])
+        for path in units:
+            path.unlink(missing_ok=True)
+        subprocess.run(["systemctl", "daemon-reload"])
+        _user_systemctl(worker, "daemon-reload")
