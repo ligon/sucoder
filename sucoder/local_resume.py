@@ -63,6 +63,8 @@ SAFE_STOP_WAIT = 30
 DEFAULT_CHECKPOINT_TIMEOUT = 30  # CodexStateConfig.checkpoint_timeout_seconds, a project launch's value
 _INSTANCE = re.compile(r"([A-Za-z0-9][A-Za-z0-9_.-]*_agent)\.([0-9a-f]{16})")
 _RUNNING = ("active", "activating", "reloading")
+# Refusals the broker logs for the operator, with their reason; the caller's answer is unchanged.
+_REFUSALS = ("not_logged_in", "pending_work", "uncertain", "missing", "busy", "no_user_manager", "failed", "stopped")
 _BUSY = ("active", "activating", "reloading", "deactivating")
 
 
@@ -454,6 +456,8 @@ def resume(entry, project, dry_run, retry=False):
         if state in ("unavailable", "launch_unknown"):
             broker._unavailable("resume" if state == "unavailable" else "resume launch_unknown",
                                 reason or "unknown", error, project)
+        elif state in _REFUSALS:
+            broker._log_outcome("resume", "refused", "%s:%s" % (state, reason or "-"), error, project)
         current = receipt or existing
         response = {"state": state, "id": msg_id, "project": project, "receipt": _public(current)}
         if reason:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 import datetime
+import importlib
 import json
 import os
 from pathlib import Path
@@ -222,13 +223,18 @@ _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
 def _unavailable(route, reason, error=None, project=None):
-    """Log why a route answered unavailable, for the operator's journal.
+    """Log why a route answered unavailable, for the operator's journal."""
+    _log_outcome(route, "unavailable", reason, error, project)
+
+
+def _log_outcome(route, outcome, reason, error=None, project=None):
+    """Log a route's unavailable or refused answer, for the operator's journal.
 
     The caller's answer stays as opaque as before. The line names the route,
-    a fixed-vocabulary reason, the project and the exception's class and
-    message, never a frame, reply text or conversation UUID.
+    the outcome, a fixed-vocabulary reason, the project and the exception's
+    class and message, never a frame, reply text or conversation UUID.
     """
-    line = "sucoder-local-message: %s unavailable (%s)" % (route, reason)
+    line = "sucoder-local-message: %s %s (%s)" % (route, outcome, reason)
     if project:
         line += " for local:" + project
     if error is not None:
@@ -579,6 +585,10 @@ def main():
     if args.codex is not None and not os.path.isabs(args.codex):
         parser.error("--codex must be an absolute path")
     CODEX = args.codex
+    # Under `python -m` this module runs as __main__, while the resume route
+    # imports sucoder.local_message_broker as a second copy: set it there too,
+    # or the login check would silently use whatever codex is on PATH.
+    importlib.import_module("sucoder.local_message_broker").CODEX = args.codex
     with socket.socket(fileno=os.dup(0)) as conn:
         serve_connection(conn, args.caller_uid, frozenset(args.project))
 

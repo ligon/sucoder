@@ -749,6 +749,50 @@ def test_broker_codex_option_must_be_absolute(monkeypatch, capsys):
     assert err.value.code == 2 and "--codex must be an absolute path" in capsys.readouterr().err
 
 
+def test_broker_run_as_a_module_hands_codex_to_the_resume_route(tmp_path, monkeypatch):
+    """Round 4, CI step 3: under `python -m` the broker is __main__ and the resume route imports a
+    second copy of the module, so --codex was set on the wrong one and login used PATH's codex."""
+    import runpy
+    try:
+        caller = pwd.getpwnam("nobody").pw_uid
+    except KeyError:
+        pytest.skip("needs a second local account")
+    if caller == os.getuid() or os.getuid() == 0:
+        pytest.skip("needs a non-root agent distinct from the caller")
+    script = tmp_path / "codex"
+    script.write_text('#!/bin/sh\n[ -e "$CODEX_HOME/approved" ] && { echo "Logged in using ChatGPT"; exit 0; }\n'
+                      'echo "Not logged in" >&2; exit 1\n')
+    script.chmod(0o755)
+    monkeypatch.setattr(broker, "CODEX", None)
+    copy = runpy.run_module("sucoder.local_message_broker", run_name="sucoder_broker_as_main")
+    served = []
+
+    class Connection:
+        def __init__(self, fileno):
+            self.fileno = fileno
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            os.close(self.fileno)
+
+    copy["socket"] = SimpleNamespace(socket=Connection)
+    copy["serve_connection"] = lambda conn, uid, projects: served.append((uid, sorted(projects)))
+    monkeypatch.setattr("sys.argv", ["broker", "--caller-uid", str(caller), "--project", PROJECT,
+                                     "--codex", str(script)])
+    copy["main"]()
+    assert served == [(caller, [PROJECT])]
+    assert broker.CODEX == str(script)
+    run = tmp_path / "run"
+    (run / "home").mkdir(parents=True)
+    with pytest.raises(local_resume.Refusal) as refused:
+        local_resume.check_login(run)
+    assert refused.value.state == "not_logged_in"
+    (run / "home" / "approved").touch()
+    local_resume.check_login(run)  # the configured binary, not PATH's codex
+
+
 # ----------------------------------------------------------------- client
 
 
@@ -1334,6 +1378,19 @@ def test_unavailable_answers_log_a_reason_and_tell_the_caller_nothing_more(world
         err = capsys.readouterr().err
         assert logged in err, err
         assert THREAD not in err and "please review" not in err and HEADER not in err
+    # Refusals are logged too, with their state and reason; the answers are unchanged.
+    for setup, state, reason in ((lambda: world.login.update(value=False), "not_logged_in", "login"),
+                                 (lambda: world.unit.update(others=[("sucoder-resume@Foo_agent.0123456789abcdef.service",
+                                                                     "active")]), "busy", None)):
+        world.rollout.write_text("{}\n")
+        setup()
+        assert exchange(query()) == expected(state, reason)
+        err = capsys.readouterr().err
+        assert "resume refused (%s:%s) for local:Foo_agent" % (state, reason or "-") in err, err
+        assert THREAD not in err
+        world.login.update(value=True)
+        world.unit.update(others=[])
+
     def broken(*args):
         raise codex_remote_client.RemoteError("socket for " + THREAD + " closed")
     monkeypatch.setattr(local_messages, "_candidates", broken)
@@ -1973,6 +2030,14 @@ def test_real_reply_readback_with_the_privileged_fixtures_layout(tmp_path, monke
             print(probe)
             assert answer == {"state": "replied", "reply": "resumed"}, (answer, probe)
             assert "link" not in probe and tid not in probe
+            # The CI run probe works on this layout too.
+            (found[0].parent / "home" / "approved").touch()
+            monkeypatch.setattr("sys.argv", ["probe", str(found[0].parent.parent), str(binary)])
+            exec(RUN_PROBE, {})
+            run_probe = capsys.readouterr().out
+            print(run_probe)
+            assert "latest run: " + found[0].parent.name in run_probe and "approved: True" in run_probe
+            assert "login with configured --codex (%s): True" % binary in run_probe
         finally:
             proc.terminate()
             proc.wait(60)
@@ -2168,6 +2233,45 @@ if entry:
 """
 
 
+# Run as the worker on a failed step: the scope's latest run as the broker's
+# resume checks would see it, and the login check with each candidate binary.
+RUN_PROBE = r"""
+import json, os, shutil, subprocess, sys
+from pathlib import Path
+from sucoder import codex_remote_client, codex_state_runner as runner
+scope_dir, wrapper = Path(sys.argv[1]), sys.argv[2]
+try:
+    run = scope_dir / (scope_dir / "latest-run").read_text().strip()
+except OSError as error:
+    print("no latest run:", type(error).__name__, error)
+    sys.exit(0)
+print("latest run:", run.name)
+for name in ("home", "home/sessions", "db"):
+    path = run / name
+    print("  %-14s %s" % (name, oct(path.stat().st_mode & 0o7777) if path.exists() else "missing"))
+print("  approved:", (run / "home" / "approved").exists())
+try:
+    owner = json.loads((run / "owner.json").read_text())
+    print("  owner: private_home=%s runner_pid=%s child_pid=%s alive=%s,%s" % (
+        owner.get("private_home"), owner.get("runner_pid"), owner.get("child_pid"),
+        runner.pid_alive(owner.get("runner_pid")), runner.pid_alive(owner.get("child_pid"))))
+except (OSError, ValueError) as error:
+    print("  owner.json:", type(error).__name__, error)
+try:
+    print("  reusable_run:", runner.reusable_run(str(scope_dir))[0] == run.name)
+except runner.Refused as error:
+    print("  reusable_run refused:", error)
+print("  pending:", runner.pending_work(str(run / "db")))
+env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": os.environ.get("HOME", "/"), "CODEX_HOME": str(run / "home")}
+for label, binary in (("configured --codex", wrapper), ("PATH codex", shutil.which("codex"))):
+    try:
+        print("  login with %s (%s): %s" % (label, binary, codex_remote_client.login_status(
+            binary, env=env, timeout=30, stdin=subprocess.DEVNULL)))
+    except Exception as error:
+        print("  login with %s (%s): %s: %s" % (label, binary, type(error).__name__, error))
+"""
+
+
 def _echo_model():
     import re
     from tests.codex_app_server import FakeModel
@@ -2256,8 +2360,12 @@ def test_root_resume_through_systemd_brings_back_the_exact_conversation(tmp_path
             "ExecStart=%s -I -m sucoder.local_resume run --config %s --codex %s %%i" % (python, resume_cfg, wrapper))]),
     }
 
+    history = []  # every client call, for the one diagnostic dump a failed step gets
+
     def client(*args):
-        return _as(caller, [sucoder_bin, "--config", caller_cfg, "--no-agent-sudo", *args], timeout=60)
+        result = _as(caller, [sucoder_bin, "--config", caller_cfg, "--no-agent-sudo", *args], timeout=60)
+        history.append((args, result.returncode, result.stdout, result.stderr))
+        return result
 
     def resume_json(*extra):
         result = client("resume", *extra, "local:" + msg_id, "--json")
@@ -2322,6 +2430,19 @@ def test_root_resume_through_systemd_brings_back_the_exact_conversation(tmp_path
         receipt = json.loads((scope_dir / run_id / "remote.json").read_text())
         return run_id, receipt
 
+    def failure_dump():
+        """Everything a failed step needs: calls and answers, broker reasons, reader and run probes."""
+        calls = "\n".join("  %s -> %d\n    out: %s\n    err: %s" % (" ".join(map(str, args)), code,
+                                                                     out.strip()[:2000], err.strip()[:2000])
+                          for args, code, out, err in history[-25:])
+        receipt_id = locals_for_dump.get("msg_id")
+        run_probe = _as(worker, [python, "-I", "-c", RUN_PROBE, scope_dir, wrapper], timeout=90)
+        units_now = _user_systemctl(worker, "list-units", "--all", "--no-pager", "sucoder-resume@*").stdout
+        return ("\n=== client calls (last 25) ===\n%s%s\n--- run probe as the worker ---\n%s%s"
+                "\n--- resume units ---\n%s" % (calls, broker_diagnostics(receipt_id), run_probe.stdout,
+                                                 run_probe.stderr, units_now))
+
+    locals_for_dump = {}
     first = None
     try:
         for path, text in units.items():
@@ -2371,6 +2492,7 @@ def test_root_resume_through_systemd_brings_back_the_exact_conversation(tmp_path
             sent = client("message", "local:Example_agent", "before the restart")
             assert sent.returncode == 0, sent.stderr
             msg_id = re.search(r"sent ([0-9a-f]{8}) to local:Example_agent", sent.stdout).group(1)
+            locals_for_dump["msg_id"] = msg_id
             wait_for_reply(msg_id)
             first.send_signal(signal.SIGTERM)
             assert first.wait(timeout=90) == 0
@@ -2500,6 +2622,10 @@ def test_root_resume_through_systemd_brings_back_the_exact_conversation(tmp_path
                   % (sum(plain), sum(retries), launched))
             assert (sum(plain), sum(retries), launched) == (0, 2, 3)
             assert _user_systemctl(worker, "stop", "--", unit).returncode == 0
+    except (AssertionError, pytest.fail.Exception, OSError, ValueError, KeyError, subprocess.SubprocessError):
+        # One dump per failed step, whatever failed.
+        print(failure_dump())
+        raise
     finally:
         if first is not None and first.poll() is None:
             os.killpg(first.pid, signal.SIGKILL)
