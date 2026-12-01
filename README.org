@@ -1456,6 +1456,9 @@ Only the recorded caller UID can retrieve it, and the project must still be allo
 A missing, foreign, or revoked receipt all exit 1.
 An owned receipt without a tagged answer exits 4, and an unavailable lookup exits 3.
 The broker returns at most one sanitized line and does not expose a transcript path or other transcript content.
+The read budget is shared by the recorded rollout copies.
+For a large rollout the broker checks the thread metadata and a bounded recent window.
+If that window does not cover the original delivery, lookup is unavailable rather than reporting no answer.
 It does not read reply mailboxes, poll, resend, or start a Codex turn.
 Delegated =message --wait= is still unsupported.
 Direct local sends and cluster messaging continue to use their existing routes.
