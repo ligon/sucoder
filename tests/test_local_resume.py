@@ -563,6 +563,68 @@ def test_client_keeps_only_validated_public_fields(monkeypatch, capsys):
             broker.resume_delegated(ID, False, as_json=True)
     assert err.value.exit_code == 4
     assert json.loads(capsys.readouterr().out) == {"state": "starting", "id": ID, "project": None, "receipt": None}
+    with scripted_broker(monkeypatch, {"state": ["live"], "project": PROJECT}):
+        with pytest.raises(typer.Exit) as err:
+            broker.resume_delegated(ID, False, as_json=True)
+    assert err.value.exit_code == 3
+    assert json.loads(capsys.readouterr().out) == {"state": "unavailable", "id": ID, "project": PROJECT,
+                                                   "receipt": None, "reason": "response"}
+
+
+@pytest.mark.parametrize("failure", [OSError("connection reset"), TimeoutError("timed out"),
+                                     ValueError("truncated frame")])
+def test_lost_reply_after_sending_is_launch_unknown_never_unavailable(failure, monkeypatch, capsys):
+    """Coordinator contract: a request that may have reached the broker is pending (4), not 3."""
+    writes = []
+
+    @contextmanager
+    def channel():
+        yield object()
+
+    def lost(*args):
+        raise failure
+
+    monkeypatch.setattr(broker, "_broker_channel", channel)
+    monkeypatch.setattr(broker, "_write_frame", lambda conn, value: writes.append(value))
+    monkeypatch.setattr(broker, "_read_frame", lost)
+    with pytest.raises(typer.Exit) as err:
+        broker.resume_delegated(ID, False, as_json=True)
+    assert err.value.exit_code == 4
+    assert json.loads(capsys.readouterr().out) == {"state": "launch_unknown", "id": ID, "project": None,
+                                                   "receipt": None, "reason": "reply_lost"}
+    with pytest.raises(typer.Exit) as err:
+        broker.resume_delegated(ID, False)
+    output = capsys.readouterr()
+    assert err.value.exit_code == 4 and "repeat `sucoder resume local:" + ID + "`" in output.err
+    assert "Do not create a new receipt" in output.err
+    # The write itself failing may still have reached the broker.
+    monkeypatch.setattr(broker, "_write_frame", lost)
+    with pytest.raises(typer.Exit) as err:
+        broker.resume_delegated(ID, False, as_json=True)
+    assert err.value.exit_code == 4 and json.loads(capsys.readouterr().out)["state"] == "launch_unknown"
+    # A dry run places nothing, so a lost reply stays unavailable.
+    with pytest.raises(typer.Exit) as err:
+        broker.resume_delegated(ID, True, as_json=True)
+    assert err.value.exit_code == 3 and json.loads(capsys.readouterr().out)["state"] == "unavailable"
+    assert len(writes) == 2
+
+
+def test_failures_before_the_request_could_arrive_stay_unavailable(tmp_path, monkeypatch, capsys):
+    for failure, reason in ((FileNotFoundError(), "broker_disabled"), (ConnectionRefusedError(), "broker_disabled"),
+                            (PermissionError("the local message listener is not operator-owned"), "listener"),
+                            (socket.timeout("connect timed out"), "broker")):
+        @contextmanager
+        def channel(failure=failure):
+            raise failure
+            yield  # pragma: no cover
+
+        monkeypatch.setattr(broker, "_broker_channel", channel)
+        monkeypatch.setattr(broker, "_write_frame", Mock(side_effect=AssertionError("sent")))
+        with pytest.raises(typer.Exit) as err:
+            broker.resume_delegated(ID, False, as_json=True)
+        assert err.value.exit_code == 3
+        assert json.loads(capsys.readouterr().out) == {"state": "unavailable", "id": ID, "project": None,
+                                                       "receipt": None, "reason": reason}
 
 
 @pytest.mark.parametrize("argv", [["resume", "local:../" + ID], ["resume", ID], ["resume", "local:" + THREAD],
@@ -661,6 +723,19 @@ def _start_app_server(binary, model, home, cwd, sock):
     return proc
 
 
+def record_observations(test, *, loaded_thread_matches, unit_starts, model_requests, new_rollout_lines,
+                        expected_starts):
+    """Print what resume did, measured outside the broker, then assert it.
+
+    The line appears in pytest's captured output (``-rA`` in the privileged
+    job). It never prints the conversation UUID.
+    """
+    print("RESUME-OBSERVATIONS %s: loaded_thread_matches_receipt=%s owned_unit_starts=%d "
+          "model_requests_from_resume=%d new_rollout_lines=%d"
+          % (test, loaded_thread_matches, unit_starts, model_requests, new_rollout_lines))
+    assert (loaded_thread_matches, unit_starts, model_requests, new_rollout_lines) == (True, expected_starts, 0, 0)
+
+
 def _rollout_records(paths):
     return {path: path.read_bytes().count(b"\n") for path in paths}
 
@@ -733,12 +808,14 @@ def test_real_idle_server_loads_the_conversation_without_a_turn(tmp_path, monkey
             assert response["state"] == "live" and response["project"] == PROJECT
             assert tid not in json.dumps(response)
             time.sleep(1)
-            # Independently of the broker: a new connection lists the thread.
-            assert loaded() == [tid]
             assert exchange(query()) == response
-            assert model.count() == before_requests
-            assert _rollout_records(home.rollouts(tid)) == before_records
-            systemctl.assert_not_called()
+            # Independently of the broker: a new connection lists the thread.
+            after_records = _rollout_records(home.rollouts(tid))
+            record_observations(
+                "idle-server", loaded_thread_matches=loaded() == [tid], unit_starts=systemctl.call_count,
+                model_requests=model.count() - before_requests, expected_starts=0,
+                new_rollout_lines=sum(after_records.values()) - sum(before_records.values()))
+            assert after_records.keys() == before_records.keys()
             # The operator's existing attach path finds the same server.
             monkeypatch.setattr("sys.stdin", io.StringIO())
             scope_dir = w.run.parent
@@ -934,6 +1011,9 @@ sys.exit(local_resume.main(sys.argv[1:]))
                 assert exchange_example(query(dry_run=True))["state"] == "would_start" and unit["starts"] == 0
                 first = exchange_example(query())
                 assert first["state"] == "starting" and unit["starts"] == 1, first
+                # The exact replay. The broker keeps no state between
+                # connections, so each exchange is also a restarted broker.
+                assert exchange_example(query())["receipt"] == first["receipt"]
                 deadline = time.monotonic() + 120
                 while True:
                     response = exchange_example(query())
@@ -953,12 +1033,15 @@ sys.exit(local_resume.main(sys.argv[1:]))
                 assert process_start(owned["pid"]) == owned["start"]
                 rpc = RPC(owned["socket"])
                 try:
-                    assert list(local_messages._threads(rpc)) == [p.thread]
+                    loaded = list(local_messages._threads(rpc))
                     assert rpc.call("thread/read", {"threadId": p.thread, "includeTurns": False}
                                     )["thread"]["cwd"] == str(p.project)
                 finally:
                     rpc.close()
-                assert model.count() == requests and rollout[0].read_bytes().count(b"\n") == records
+                record_observations(
+                    "unit-helper", loaded_thread_matches=loaded == [p.thread], unit_starts=unit["starts"],
+                    model_requests=model.count() - requests, expected_starts=1,
+                    new_rollout_lines=rollout[0].read_bytes().count(b"\n") - records)
                 owner = json.loads((p.run / "owner.json").read_text())
                 assert owner["reused_run"] is True and owner["terminal"] == "none"
                 assert local_resume.launch_mode(owner["command"]) == "server"
@@ -1308,11 +1391,17 @@ def test_root_resume_through_systemd_brings_back_the_exact_conversation(tmp_path
                     break
                 assert time.monotonic() < deadline, started
                 time.sleep(0.5)
-            # 4. Replay after the broker socket unit is stopped and started.
+            invocations = {started["InvocationID"]}
+            # 4. The exact replay, then a replay after the broker socket unit
+            #    is stopped and started.
+            code, replay = resume_json()
+            assert code in (0, 4) and replay["receipt"] == view["receipt"], replay
+            invocations.add(unit_props(unit)["InvocationID"])
             subprocess.run(["systemctl", "stop", "sucoder-local-message.socket"], check=True)
             subprocess.run(["systemctl", "start", "sucoder-local-message.socket"], check=True)
             code, replay = resume_json()
             assert code in (0, 4) and replay["receipt"] == view["receipt"], replay
+            invocations.add(unit_props(unit)["InvocationID"])
             deadline = time.monotonic() + 180
             while code != 0:
                 assert code == 4 and replay["state"] == "starting" and replay["receipt"] == view["receipt"], replay
@@ -1320,8 +1409,13 @@ def test_root_resume_through_systemd_brings_back_the_exact_conversation(tmp_path
                 time.sleep(2)
                 code, replay = resume_json()
             assert replay == dict(view, state="live")
-            assert unit_props(unit)["InvocationID"] == started["InvocationID"]
-            assert unit_props(unit)["NRestarts"] == "0"
+            final = unit_props(unit)
+            invocations.add(final["InvocationID"])
+            assert final["NRestarts"] == "0"
+            # The helper logs one "launched" line per activation.
+            journal = subprocess.run(["journalctl", "--no-pager", "-o", "cat", "_SYSTEMD_USER_UNIT=" + unit],
+                                     capture_output=True, text=True)
+            print("RESUME-JOURNAL launched_lines=%d" % journal.stdout.count("sucoder-resume: launched"))
             # 5. Identity, independently of the broker's answer.
             run_id, owned = live_server()
             assert run_id == run.name and process_start(owned["pid"]) == owned["start"]
@@ -1333,13 +1427,16 @@ def test_root_resume_through_systemd_brings_back_the_exact_conversation(tmp_path
             assert "user@%d.service" % worker.pw_uid in cgroup and unit in cgroup, cgroup
             rpc = RPC(owned["socket"], timeout=20)
             try:
-                assert list(local_messages._threads(rpc)) == [thread]
+                loaded = list(local_messages._threads(rpc))
                 assert rpc.call("thread/read", {"threadId": thread, "includeTurns": False}
                                 )["thread"]["cwd"] == str(project)
             finally:
                 rpc.close()
-            # 6. Resume caused no turn and no model request.
-            assert model.count() == requests and rollout[0].read_bytes().count(b"\n") == records
+            # 6. One activation, and resume caused no turn and no model request.
+            record_observations(
+                "privileged-systemd", loaded_thread_matches=loaded == [thread], unit_starts=len(invocations),
+                model_requests=model.count() - requests, expected_starts=1,
+                new_rollout_lines=rollout[0].read_bytes().count(b"\n") - records)
             # 7. Messaging reaches the resumed session; a tagged reply reads back.
             sent = client("message", "local:Example_agent", "after the restart")
             assert sent.returncode == 0, sent.stderr

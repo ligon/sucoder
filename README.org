@@ -1490,7 +1490,8 @@ The outcome depends on the project's owned server:
 | 3 | =denied=, =unavailable=, =failed=, =not_logged_in=, =missing=, =uncertain=, =not_server=, =no_user_manager= | Refused before anything was placed, or unavailable |
 | 4 | =starting=, =launch_unknown=, and a dry run's =would_load= or =would_start= | Pending: repeat the same ID to check |
 
-=launch_unknown= means the unit start could not be confirmed and may have happened; repeat the same request rather than creating a new receipt.
+=launch_unknown= means the unit start could not be confirmed and may have happened, either because =systemctl= failed ambiguously or because the broker's reply was lost after a real request was sent; repeat the same request rather than creating a new receipt.
+Exit 3 for =unavailable= applies only when the request could not have reached the broker: no socket, a refused connection, a listener that is not root-owned, or a denied caller.
 =failed= means the last resume unit for that conversation failed; the operator inspects it with =journalctl --user -u UNIT= as the agent and clears it with =systemctl --user reset-failed UNIT= before the next resume.
 With =--json= the client prints one object with =state=, =id=, =project=, =receipt= and, for refusals, =reason=.
 =receipt= holds =requested_at= and =unit= from the first real request for that ID and is returned unchanged on every repeat.

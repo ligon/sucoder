@@ -367,14 +367,15 @@ _UNAVAILABLE_TEXT = {
 def _resume_view(msg_id, response):
     """Only these validated fields leave the client; never a conversation UUID."""
     state = response.get("state")
+    known = isinstance(state, str) and state in RESUME_STATES
     project, reason, receipt = response.get("project"), response.get("reason"), response.get("receipt")
-    view = {"state": state if state in RESUME_STATES else "unavailable", "id": msg_id,
+    view = {"state": state if known else "unavailable", "id": msg_id,
             "project": project if _project_name(project) else None, "receipt": None}
     if isinstance(receipt, dict):
         at, unit = receipt.get("requested_at"), receipt.get("unit")
         if isinstance(at, str) and _REQUESTED_AT.fullmatch(at) and isinstance(unit, str) and _UNIT.fullmatch(unit):
             view["receipt"] = {"requested_at": at, "unit": unit}
-    if state not in RESUME_STATES:
+    if not known:
         reason = "response"
     if isinstance(reason, str) and _REASON.fullmatch(reason):
         view["reason"] = reason
@@ -385,18 +386,25 @@ def resume_delegated(msg_id, dry_run, as_json=False):
     """Ask the broker to bring back the conversation a delegated receipt names."""
     if not replies.valid_message_id(msg_id):
         raise typer.BadParameter("Expected local:ID with an eight-digit hex receipt ID.")
+    sent_request = False
     try:
         with _broker_channel() as conn:
+            sent_request = True
             _write_frame(conn, {"operation": "resume", "id": msg_id, "dry_run": dry_run})
             response = _read_frame(conn, REPLY_TIMEOUT)
     except _Denied:
         response = {"state": "denied"}
-    except (FileNotFoundError, ConnectionRefusedError):
-        response = {"state": "unavailable", "reason": "broker_disabled"}
-    except PermissionError:
-        response = {"state": "unavailable", "reason": "listener"}
-    except (OSError, ValueError, RecursionError):
-        response = {"state": "unavailable", "reason": "broker"}
+    except (OSError, ValueError, RecursionError) as exc:
+        if sent_request and not dry_run:
+            # The request may have reached the broker and started the unit.
+            # Only a replay of the same ID can tell; never a new receipt.
+            response = {"state": "launch_unknown", "reason": "reply_lost"}
+        elif isinstance(exc, (FileNotFoundError, ConnectionRefusedError)):
+            response = {"state": "unavailable", "reason": "broker_disabled"}
+        elif isinstance(exc, PermissionError):
+            response = {"state": "unavailable", "reason": "listener"}
+        else:
+            response = {"state": "unavailable", "reason": "broker"}
     view = _resume_view(msg_id, response)
     state = view["state"]
     code = RESUME_EXIT.get(state, 3)
