@@ -1484,8 +1484,10 @@ The outcome depends on the project's owned server:
   Repeat the same request, with the same ID, until it answers =live=.
   A repeat while the unit is starting or running never starts a second one.
 - Once a receipt has a recorded start, a plain request never starts the unit again, because it cannot tell a replay from a new request and an inactive unit does not prove that the start never happened.
+  A real request that finds the unit already starting or running, started for another receipt of the same conversation, records that it joined that start, so the same rule applies to it.
   If that unit has failed it answers =failed=, and if it has ended it answers =stopped=, both with reason =retry=.
   Only =--retry= starts it again, clearing a failed unit first; a retry while the unit starts or runs still starts nothing.
+  A resume record the broker cannot read soundly (oversized, corrupt or unreadable) is =unavailable= (=store=), never taken for a receipt that started nothing.
 
 | Exit | States | Meaning |
 |------+--------+---------|
@@ -1501,7 +1503,8 @@ Exit 3 for =unavailable= applies only when nothing was placed: no socket, a refu
 =failed= with reason =start_limit= means systemd's start limit stopped a crash loop of the unit (three starts in ten minutes) for a receipt that has not started it; =--retry= clears it, and the operator can inspect it with =journalctl --user -u UNIT= as the agent.
 With =--json= the client prints one object with =state=, =id=, =project=, =receipt=, =attempt= when the receipt has started the unit, and, for refusals, =reason=.
 =receipt= holds =requested_at= and =unit= from the first real request for that ID and is returned unchanged on every repeat.
-=attempt= is the current start: =count= is how many starts this receipt has asked for, and =started_at= when the last one was, so a caller can tell a replay from a new start.
+=attempt= is the current start: =count= is how many starts this receipt has asked for or joined, and =started_at= when the last one was, so a caller can tell a replay from a new start.
+The record keeps only that count and the last attempt, however often a receipt retries.
 A dry run reports what a real request would do, with exit 4 when it would load or start, and creates or changes nothing; a dry run with =--retry= reports =would_start= where a retry would start the unit.
 
 Before starting a unit the broker checks, cheapest first and the login last:
@@ -1522,6 +1525,10 @@ The broker runs the login check itself: =codex login status= opens no socket, so
 It reads the home's sign-in and writes only Codex's own scratch under the home's =tmp/=, which is why it runs last.
 The unit start itself cannot happen in the broker service, which is limited to 25 seconds, confined to AF_UNIX and killed with its control group.
 
+The socket unit accepts one connection at a time, so a connection made just after another (a send, then at once its reply lookup or a resume) can be closed before the broker greets it.
+The client retries such a connection, or a refused one, a few times within about three seconds; nothing has been sent at that point.
+It never retries once the request is written.
+
 Operator setup, beyond the broker above:
 
 - Linger for the agent account, so its user manager runs without a login and outlives the operator's sessions: =loginctl enable-linger coder=.
@@ -1531,7 +1538,8 @@ Operator setup, beyond the broker above:
   It names the agent and its Codex launcher, as the agent's ordinary configuration does.
   Its remote-control and launch modes do not matter: resume relaunches every run headless, in server mode with no client, unattended, and with the runner as the helper's own child.
 - The user unit template [[file:examples/local-message-broker/sucoder-resume@.service][sucoder-resume@.service]], installed root-owned as =/etc/systemd/user/sucoder-resume@.service=, followed by =systemctl --user daemon-reload= as the agent.
-  Adapt its Python path, configuration path, =--codex= path and resource limits; keep =KillMode=mixed=, the start limit and =SuccessExitStatus=143=, and leave =PrivateTmp= off, because the owned server socket lives in =/tmp=.
+  Adapt its Python path, configuration path, =--codex= path and resource limits; keep =KillMode=mixed= and the start limit, and leave =PrivateTmp= off, because the owned server socket lives in =/tmp=.
+  Keep =TimeoutStopSec= above 90 seconds plus the runner's checkpoint timeout (30 seconds for a project launch): the time a stop may take, below.
   Never enable it: only a broker resume request starts an instance.
 - The broker's =--codex= option in [[file:examples/local-message-broker/sucoder-local-message@.service][the broker service]], naming the Codex binary for the login check; without it the broker uses =codex= on the service's =PATH=.
 
@@ -1539,7 +1547,11 @@ Any launcher-owned private-home run is resumable, whether it last ran with a ter
 The unit's instance is =NAME_agent.DIGEST=, where =DIGEST= is the first 16 hex digits of the SHA-256 of the conversation UUID, so each conversation has exactly one unit and the UUID never appears in unit names.
 The unit runs =python -I -m sucoder.local_resume run=, which repeats the broker's checks and relaunches the project through =project_cli.resume_relaunch=: the ordinary project launch with the operator's configuration, forced to server mode with no client, =exec= launch mode, =--unattended= (pending work refuses, as for a renewal) and =--require-run=, so the runner reuses exactly the recorded run or starts nothing.
 It then waits for the owned server, checks for pending work again, loads the conversation over its socket and stays alive while the server runs.
-Stopping the unit sends SIGTERM to that helper, which forwards it to the launch and waits for the runner's final checkpoint and every process of the launch to exit; a requested stop ends the unit successfully.
+Stopping the unit sends SIGTERM to that helper, which forwards it to the launch and waits for the runner's final checkpoint and every process of the launch to exit.
+The wait is bounded by the runner's own =--checkpoint-timeout= plus 60 seconds.
+During startup the helper first waits, at most 30 seconds, until the runner has recorded its Codex child in =owner.json=: the runner installs its SIGTERM forwarder only then, and killed earlier it would leave an =owner.json= that no later launch reuses.
+A requested stop that ends in order exits 0.
+A stop that needs SIGKILL, and any end nobody asked for, including an unrequested SIGTERM such as =pkill codex=, fail the unit, so the broker reports =failed= rather than =stopped=.
 The broker keeps resume receipts and the unit's target under =/var/lib/sucoder-local-message/resume/=, apart from the message receipts, and allocates no message ID that still has a resume receipt.
 
 Operator trust assumption: the caller may be in the agent's group.
