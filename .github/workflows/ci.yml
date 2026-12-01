@@ -88,10 +88,24 @@ jobs:
           test "$(cat /proc/1/comm)" = systemd
           sudo useradd --create-home --user-group --shell /bin/bash sc-worker
           sudo useradd --create-home --user-group --shell /bin/bash sc-caller
-          sudo loginctl enable-linger sc-worker
           uid=$(id -u sc-worker)
-          for _ in $(seq 60); do test -S "/run/user/$uid/bus" && break; sleep 1; done
-          test -S "/run/user/$uid/bus"
+          echo "enabling linger for sc-worker (uid $uid)"
+          sudo timeout 60 loginctl enable-linger sc-worker
+          # /run/user/$uid is the worker's own 0700 directory, so look as root.
+          # systemctl --user reaches the manager on systemd/private; the user
+          # bus would also need dbus-user-session.
+          manager="/run/user/$uid/systemd/private"
+          for _ in $(seq 90); do sudo test -S "$manager" && break; sleep 1; done
+          if ! sudo test -S "$manager"; then
+            echo "::error::no user manager for sc-worker at $manager"
+            loginctl show-user sc-worker || true
+            systemctl status "user@$uid.service" --no-pager || true
+            sudo journalctl -u "user@$uid.service" --no-pager -n 50 || true
+            sudo ls -la "/run/user/$uid" "/run/user/$uid/systemd" || true
+            exit 1
+          fi
+          sudo ls -la "/run/user/$uid"
+          sudo -u sc-worker env XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user is-system-running || true
           id daemon && id nobody && id www-data
 
       - name: Run the root-only broker tests (a skip fails)
