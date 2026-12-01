@@ -90,13 +90,17 @@ def _receipt_id():
     raise OSError("Could not allocate a message ID")
 
 
-def _save_receipt(msg_id, entry):
-    atomic_json(RECEIPTS / (msg_id + ".json"), entry)
-    fd = os.open(RECEIPTS, os.O_DIRECTORY | os.O_RDONLY)
+def _save_private(directory, filename, entry):
+    atomic_json(directory / filename, entry)
+    fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY)
     try:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def _save_receipt(msg_id, entry):
+    _save_private(RECEIPTS, msg_id + ".json", entry)
 
 
 def _send(caller_uid, projects, request):
@@ -151,22 +155,25 @@ def _send(caller_uid, projects, request):
     return {"state": "accepted", "id": msg_id}
 
 
-def _load_reply_receipt(msg_id):
-    """The ID was validated by the caller. Read a private record, not a name supplied as a path."""
-    directory = os.open(RECEIPTS, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+def _load_private(directory, filename, limit=MAX_FRAME):
+    """One JSON object from a private agent-owned directory, never following a link.
+
+    Raises OSError only when the directory itself is missing or shared.
+    """
+    directory = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         root = os.fstat(directory)
         if root.st_uid != os.getuid() or root.st_mode & 0o077:
             raise PermissionError("Broker receipts require private service state")
         try:
-            fd = os.open(msg_id + ".json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
             with os.fdopen(fd, "rb") as stream:
                 info = os.fstat(stream.fileno())
                 if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                        or info.st_mode & 0o077 or info.st_nlink != 1 or info.st_size > MAX_FRAME):
+                        or info.st_mode & 0o077 or info.st_nlink != 1 or info.st_size > limit):
                     return None
-                raw = stream.read(MAX_FRAME + 1)
-            if len(raw) <= MAX_FRAME:
+                raw = stream.read(limit + 1)
+            if len(raw) <= limit:
                 entry = json.loads(raw)
                 if isinstance(entry, dict):
                     return entry
@@ -179,31 +186,53 @@ def _load_reply_receipt(msg_id):
         os.close(directory)
 
 
+def _load_reply_receipt(msg_id):
+    """The ID was validated by the caller. Read a private record, not a name supplied as a path."""
+    return _load_private(RECEIPTS, msg_id + ".json")
+
+
+def _project_scope(name):
+    """The managed Codex scope and path of an allowlisted NAME_agent project."""
+    agent = pwd.getpwuid(os.getuid())
+    project = str(Path(agent.pw_dir) / "projects" / name)
+    return scope_id("local", agent.pw_name, project), project
+
+
+def _owned_receipt(caller_uid, projects, msg_id):
+    """``(entry, project)`` for the caller's own receipt of an allowlisted project.
+
+    Otherwise ``(None, response)``. A foreign, unknown, unsafe or revoked ID
+    gets the same hidden response, and nothing outside the receipt is read.
+    """
+    try:
+        entry = _load_reply_receipt(msg_id)
+    except OSError:
+        return None, {"state": "unavailable"}
+    hidden = {"state": "not_found"}
+    if (entry is None or entry.get("id") != msg_id or type(entry.get("local_broker_uid")) is not int
+            or entry["local_broker_uid"] != caller_uid):
+        return None, hidden
+    recipient = entry.get("recipient")
+    name = recipient.get("mirror") if isinstance(recipient, dict) else None
+    if not isinstance(name, str) or not name.startswith("local:") or name[6:] not in projects:
+        return None, hidden
+    return entry, name[6:]
+
+
 def _reply(caller_uid, projects, request):
     msg_id = request.get("id")
     if set(request) != {"operation", "id"} or not isinstance(msg_id, str) or not replies.valid_message_id(msg_id):
         return {"state": "invalid"}
-    try:
-        entry = _load_reply_receipt(msg_id)
-    except OSError:
-        return {"state": "unavailable"}
-    hidden = {"state": "not_found"}
-    if (entry is None or entry.get("id") != msg_id or type(entry.get("local_broker_uid")) is not int
-            or entry["local_broker_uid"] != caller_uid):
-        return hidden
-    recipient = entry.get("recipient")
-    name = recipient.get("mirror") if isinstance(recipient, dict) else None
-    if not isinstance(name, str) or not name.startswith("local:") or name[6:] not in projects:
-        return hidden
+    entry, name = _owned_receipt(caller_uid, projects, msg_id)
+    if entry is None:
+        return name
     header, line, stamp = entry.get("header"), entry.get("frame"), entry.get("sent_epoch")
     if (not isinstance(header, str) or not header.startswith("[message " + msg_id + " ")
             or not isinstance(line, str) or not line.startswith(header + " ")
             or type(stamp) not in (float, int) or not 0 < stamp < float("inf")):
         return {"state": "unavailable"}
     try:
-        agent = pwd.getpwuid(os.getuid())
-        project = str(Path(agent.pw_dir) / "projects" / name[6:])
-        if Path(entry["local_codex"]["run"]).parent.name != scope_id("local", agent.pw_name, project):
+        if Path(entry["local_codex"]["run"]).parent.name != _project_scope(name)[0]:
             return {"state": "unavailable"}
         return local_messages.broker_answer(entry)
     except (OSError, KeyError, TypeError, ValueError, OverflowError, RecursionError, reply_probe.Unreadable):

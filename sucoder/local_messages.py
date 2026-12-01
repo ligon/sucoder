@@ -31,12 +31,12 @@ BROKER_ROLLOUT_FILES = 8
 
 
 @contextmanager
-def _server(run):
+def _server(run, timeout=5):
     receipt = load_receipt(str(run))
     if process_start(receipt["pid"]) != receipt["start"]:
         yield None
         return
-    rpc = RPC(receipt["socket"], timeout=5)
+    rpc = RPC(receipt["socket"], timeout=timeout)
     try:
         status = rpc.call("remoteControl/status/read")
         if status.get("installationId") != receipt["installation_id"]:
