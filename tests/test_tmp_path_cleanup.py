@@ -18,10 +18,16 @@ def _mode(path):
 
 
 def test_rm_rf_cannot_remove_a_read_only_canonical_without_the_restore(tmp_path):
-    """The failure the fixture exists for, as pytest's own cleanup meets it."""
+    """The failure the fixture exists for, as pytest's own cleanup meets it.
+
+    ``canonical`` holds only a directory. When ``rm_rf`` cannot unlink a
+    file, pytest's error handler makes every parent writable and retries,
+    so a file in ``canonical`` rescues the whole tree whenever the scan
+    reaches it before ``.git``. That order depends on the filesystem; with
+    no file in ``canonical`` the failure does not.
+    """
     canonical = tmp_path / "doomed" / "canonical"
-    (canonical / ".git").mkdir(parents=True)
-    (canonical / "README.md").write_text("hi\n")
+    (canonical / ".git" / "objects").mkdir(parents=True)
     canonical.chmod(0o555)
 
     with pytest.raises(PermissionError):
