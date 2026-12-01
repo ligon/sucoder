@@ -1460,6 +1460,77 @@ It does not read reply mailboxes, poll, resend, or start a Codex turn.
 Delegated =message --wait= is still unsupported.
 Direct local sends and cluster messaging continue to use their existing routes.
 
+**** Resuming a local project conversation from a distinct account
+
+When the Codex conversation of an allowlisted project has ended, the same caller can bring it back through the same broker, with no operator relay.
+The caller names only a receipt ID it already owns; the broker resumes the conversation recorded in that receipt, as the agent account, as a headless owned Codex server that the operator can attach to and the broker can message.
+Resume never starts a fresh conversation, sends a message or starts a turn, and it never reveals the conversation's UUID, transcript or paths.
+Admission is unchanged: the broker's single caller UID and its =--project= allowlist, with the same hidden answer as =peek --reply local:= for a foreign or unknown ID.
+
+#+begin_src sh
+cd "$HOME"
+sucoder --no-agent-sudo resume local:01234567 --dry-run
+sucoder --no-agent-sudo resume local:01234567 --json
+#+end_src
+
+The outcome depends on the project's owned server:
+
+- The conversation is already loaded: =live=, and nothing is started.
+- The server runs with no conversation loaded, the normal state in server mode: the broker loads the receipt's conversation into it and answers =live=, without starting a unit.
+- The server has a different conversation loaded: =busy=.
+- No server runs: the broker checks the preconditions below, writes a resume receipt and starts the agent's =sucoder-resume@= user unit, then answers =starting=.
+  Repeat the same request, with the same ID, until it answers =live=.
+  A repeat while the unit is starting or running never starts a second one and returns the same resume receipt.
+
+| Exit | States | Meaning |
+|------+--------+---------|
+| 0 | =live= | The receipt's conversation is loaded on a live owned server |
+| 1 | =not_found=, =busy= | Unknown or foreign receipt, or the project has a different conversation loaded |
+| 2 | | Invalid arguments or a malformed ID; nothing was sent |
+| 3 | =denied=, =unavailable=, =failed=, =not_logged_in=, =missing=, =uncertain=, =not_server=, =no_user_manager= | Refused before anything was placed, or unavailable |
+| 4 | =starting=, =launch_unknown=, and a dry run's =would_load= or =would_start= | Pending: repeat the same ID to check |
+
+=launch_unknown= means the unit start could not be confirmed and may have happened; repeat the same request rather than creating a new receipt.
+=failed= means the last resume unit for that conversation failed; the operator inspects it with =journalctl --user -u UNIT= as the agent and clears it with =systemctl --user reset-failed UNIT= before the next resume.
+With =--json= the client prints one object with =state=, =id=, =project=, =receipt= and, for refusals, =reason=.
+=receipt= holds =requested_at= and =unit= from the first real request for that ID and is returned unchanged on every repeat.
+A dry run reports what a real request would do and creates or changes nothing.
+
+Before starting a unit the broker refuses, in this order:
+
+1. =uncertain= (=run=): the receipt's run is no longer the project's latest run.
+   =uncertain= (=scope=) is reported earlier when the receipt's run is not in the project's own managed scope.
+2. =missing=: the conversation's rollout is not under that run's =home/sessions=, or the project directory is gone.
+3. =not_server=: the run's =owner.json= does not record a private-home launch in server mode.
+   An nvm-wrapped launch hides the mode inside one elided script, so it is refused as well.
+4. =not_logged_in=: =codex login status= in the run's private home does not report a sign-in other than an API key, the launcher's existing rule.
+5. =no_user_manager=: the agent account has no lingering systemd user manager.
+
+The broker runs the login check itself: =codex login status= only reads the home's files and opens no socket, so it works inside the AF_UNIX-only broker service.
+The unit start itself cannot happen in the broker service, which is limited to 25 seconds, confined to AF_UNIX and killed with its control group.
+
+Operator setup, beyond the broker above:
+
+- Linger for the agent account, so its user manager runs without a login and outlives the operator's sessions: =loginctl enable-linger coder=.
+- An interactive sign-in once per project home: open the project in a terminal (=sucoder project NAME=) and complete the Codex device sign-in.
+  A headless launch skips the sign-in, so a resume of a home that is not signed in is refused with =not_logged_in=.
+- Server mode: launch the project with =agent_launcher.codex_remote_control: server= at least once before relying on resume, and attach with =sucoder project NAME= as usual.
+  A project last launched in terminal mode is refused with =not_server=.
+- A fixed, operator-owned launch configuration for resume that names the agent and sets =codex_remote_control: server=, for example =/etc/sucoder/resume.yaml=, readable but not writable by the agent.
+- The user unit template [[file:examples/local-message-broker/sucoder-resume@.service][sucoder-resume@.service]], installed root-owned as =/etc/systemd/user/sucoder-resume@.service=, followed by =systemctl --user daemon-reload= as the agent.
+  Adapt its Python path, configuration path, =--codex= path and resource limits; keep =KillMode=mixed= and leave =PrivateTmp= off, because the owned server socket lives in =/tmp=.
+  Never enable it: only a broker resume request starts an instance.
+- The broker's =--codex= option in [[file:examples/local-message-broker/sucoder-local-message@.service][the broker service]], naming the Codex binary for the login check; without it the broker uses =codex= on the service's =PATH=.
+
+The unit's instance is =NAME_agent.DIGEST=, where =DIGEST= is the first 16 hex digits of the SHA-256 of the conversation UUID, so each conversation has exactly one unit and the UUID never appears in unit names.
+The unit runs =python -I -m sucoder.local_resume run=, which launches =sucoder project NAME --private-home= with the fixed configuration, waits for the owned server, loads the conversation over its socket and stays alive while the server runs.
+Stopping the unit sends SIGTERM to that helper, which forwards it to the launch and waits for the runner's final checkpoint.
+The broker keeps resume receipts and the unit's target under =/var/lib/sucoder-local-message/resume/=, apart from the message receipts.
+
+Limitations: resume covers only conversations the caller has already messaged through the broker; a receipt the operator has removed answers =not_found=.
+A conversation continued directly in a terminal with =codex resume= is not detected; resuming it as well would give it two writers.
+Claude and Antigravity sessions are not covered.
+
 **** Messaging from the agent account
 
 An agent on the laptop (the =coder= account) reaching a peer on the
