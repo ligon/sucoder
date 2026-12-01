@@ -329,6 +329,18 @@ def _public(receipt):
     return {"requested_at": receipt["requested_at"], "unit": receipt["unit"]} if receipt else None
 
 
+def _attempts(receipt):
+    attempts = (receipt or {}).get("attempts")
+    return [a for a in attempts if isinstance(a, dict) and isinstance(a.get("at"), str)] \
+        if isinstance(attempts, list) else []
+
+
+def _current_attempt(receipt):
+    """How many unit starts this receipt has asked for, and when the last one was."""
+    attempts = _attempts(receipt)
+    return {"count": len(attempts), "started_at": attempts[-1]["at"]} if attempts else None
+
+
 def _resume_receipt(msg_id):
     try:
         directory = _store("receipts", create=False)
@@ -352,54 +364,70 @@ def _first_receipt(existing, msg_id, project, instance):
     return receipt
 
 
-def _unit_target(instance):
-    try:
-        return broker._load_private(_store("units", create=False), instance + ".json")
-    except FileNotFoundError:
-        return None
+def _record_attempt(receipt, retry):
+    """Record a unit start before asking for it: a replay never repeats it.
+
+    The original fields stay as they were; only ``attempts`` grows.
+    """
+    entry = {"at": replies.utc_iso(time.time()), "retry": bool(retry), "invocation": None}
+    receipt = dict(receipt, attempts=_attempts(receipt) + [entry])
+    broker._save_private(_store("receipts"), receipt["id"] + ".json", receipt)
+    return receipt
 
 
-def _started_at(instance):
+def _note_invocation(receipt, unit):
+    """Best effort: the started unit's InvocationID on the attempt just recorded."""
     try:
-        target = _unit_target(instance)
-    except OSError:
-        return None
-    started = (target or {}).get("started_at")
-    return started if isinstance(started, str) else None
+        shown = systemctl("show", "--property=InvocationID", "--value", "--", unit)
+        invocation = shown.stdout.strip() if shown.returncode == 0 else ""
+        if re.fullmatch(r"[0-9a-f]{32}", invocation):
+            attempts = _attempts(receipt)
+            attempts[-1] = dict(attempts[-1], invocation=invocation)
+            receipt = dict(receipt, attempts=attempts)
+            broker._save_private(_store("receipts"), receipt["id"] + ".json", receipt)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return receipt
 
 
 def _save_target(instance, project, thread, run, cwd, msg_id):
-    """What the unit loads, keyed by its instance, and when the broker started it."""
+    """What the unit loads, keyed by its instance; private to the agent account."""
     broker._save_private(_store("units"), instance + ".json", {
         "instance": instance, "project": project, "thread": thread, "run": str(run), "cwd": cwd,
-        "id": msg_id, "started_at": replies.utc_iso(time.time()),
+        "id": msg_id, "written_at": replies.utc_iso(time.time()),
     })
 
 
 # ----------------------------------------------------------------- broker half
 
 
-def resume(entry, project, dry_run):
+def resume(entry, project, dry_run, retry=False):
     """The broker response for the caller's own receipt of an allowlisted project.
 
     Responses carry the receipt ID, the project, the first resume receipt's
-    public fields, when the broker last started this conversation's unit, and
-    a reason for refusals. Never the conversation UUID. Once a resume receipt
-    is written or ``thread/resume`` sent, a failure is ``launch_unknown``.
+    public fields, the receipt's current unit start attempt, and a reason for
+    refusals. Never the conversation UUID. Once a resume receipt is written or
+    ``thread/resume`` sent, a failure is ``launch_unknown``.
+
+    A unit start is recorded before it is requested. After that, only a
+    request with ``retry`` starts the unit again: a replay of a lost or
+    uncertain answer looks like any other request, and an inactive unit does
+    not prove that a start never happened.
     """
     msg_id = entry["id"]
     try:
         existing = _resume_receipt(msg_id)
     except OSError:
         return {"state": "unavailable", "id": msg_id, "project": project, "receipt": None, "reason": "store"}
-    started = {}
 
     def answer(state, reason=None, receipt=None):
-        response = {"state": state, "id": msg_id, "project": project, "receipt": _public(receipt or existing)}
+        current = receipt or existing
+        response = {"state": state, "id": msg_id, "project": project, "receipt": _public(current)}
         if reason:
             response["reason"] = reason
-        if started.get("at"):
-            response["started_at"] = started["at"]
+        attempt = _current_attempt(current)
+        if attempt:
+            response["attempt"] = attempt
         return response
 
     try:
@@ -418,12 +446,14 @@ def resume(entry, project, dry_run):
 
     try:
         if local_messages._candidates({scope: path}, thread, None):
-            started["at"] = _started_at(instance)
             return answer("live")
         servers = _live_servers(scope)
     except (OSError, ValueError, KeyError, TypeError, RemoteError):
         return answer("unavailable", "discovery")
     if servers:
+        if any(thread in loaded for _, loaded in servers):
+            # Loaded between the two looks, by the unit's helper for example.
+            return answer("live")
         if len(servers) != 1 or servers[0][1]:
             return answer("busy")
         if os.path.realpath(servers[0][0]) != os.path.realpath(run):
@@ -458,8 +488,7 @@ def resume(entry, project, dry_run):
         return answer("unavailable", "unit_template")
     active = state["ActiveState"]
     if active in _RUNNING:
-        # A replay: the unit owns the launch; never start a second one.
-        started["at"] = _started_at(instance)
+        # The unit owns the launch; a replay or a retry never starts a second.
         if dry_run:
             return answer("starting")
         try:
@@ -468,8 +497,11 @@ def resume(entry, project, dry_run):
             return answer("unavailable", "store")
     if active not in ("inactive", "failed"):
         return answer("unavailable", "unit_state")
-    if active == "failed" and state.get("Result") == "start-limit-hit":
-        # systemd's start limit stopped a crash loop; the operator resets it.
+    if _attempts(existing) and not retry:
+        # This receipt already asked for a start that is not running now.
+        return answer("failed" if active == "failed" else "stopped", "retry")
+    if active == "failed" and state.get("Result") == "start-limit-hit" and not retry:
+        # systemd's start limit stopped a crash loop.
         return answer("failed", "start_limit")
     try:
         check_run(run, thread, path, scope, live=False)
@@ -481,16 +513,19 @@ def resume(entry, project, dry_run):
     if dry_run:
         return answer("would_start")
     try:
-        receipt = _first_receipt(existing, msg_id, project, instance)
+        receipt = _record_attempt(_first_receipt(existing, msg_id, project, instance), retry)
     except OSError:
         return answer("unavailable", "store")
     try:
         _save_target(instance, project, thread, run, cwd, msg_id)
-        started["at"] = _started_at(instance)
-        # A failed unit starts again; systemd's start limit bounds a loop.
+        if retry and active == "failed":
+            # An explicit retry clears the failure, and with it the start limit.
+            systemctl("reset-failed", "--", unit)
         launched = systemctl("start", "--no-block", "--", unit).returncode == 0
     except (OSError, subprocess.SubprocessError):
         launched = False
+    if launched:
+        receipt = _note_invocation(receipt, unit)
     return answer("starting" if launched else "launch_unknown", receipt=receipt)
 
 

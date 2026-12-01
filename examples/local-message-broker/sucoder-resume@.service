@@ -6,9 +6,10 @@
 # (loginctl enable-linger coder) so its user manager outlives logins.
 [Unit]
 Description=SuCoder resume of a local Codex project conversation (%i)
-# A new resume request starts a failed instance again. At most three starts
-# in ten minutes; after that the broker reports start_limit until the operator
-# runs `systemctl --user reset-failed` for the instance.
+# After a start it recorded, the broker starts an instance again only for
+# `sucoder resume --retry`, clearing a failed instance first. At most three
+# starts in ten minutes otherwise; a start-limited instance is reported as
+# failed (start_limit) until a retry or `systemctl --user reset-failed`.
 StartLimitIntervalSec=600
 StartLimitBurst=3
 

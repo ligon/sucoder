@@ -6334,6 +6334,11 @@ def resume(
     ),
     dry_run: bool = typer.Option(False, "--dry-run", help="Report what resume would do and change nothing."),
     as_json: bool = typer.Option(False, "--json", help="Print one machine-readable object."),
+    retry: bool = typer.Option(
+        False, "--retry",
+        help="Start the resume unit again after this receipt's earlier start failed or ended. "
+             "A plain repeat never starts it twice.",
+    ),
 ) -> None:
     """Bring back the local Codex conversation a delegated message receipt names.
 
@@ -6344,14 +6349,16 @@ def resume(
     turn. Exit 0 when the conversation is loaded; 4 while it is starting, or
     after a dry run that would act (repeat the same ID to check); 1 for an
     unknown receipt or a project busy with another conversation; 3 when
-    resume is refused before anything was placed or is unavailable.
+    resume is refused before anything was placed, is unavailable, or when
+    this receipt's earlier unit start failed or ended (only --retry starts
+    it again).
     """
     if not receipt.startswith("local:"):
         raise typer.BadParameter("Expected local:ID, a delegated local message receipt.")
     if (ctx.obj or {}).get("target_name") or (ctx.obj or {}).get("relay_caller"):
         raise typer.BadParameter("A local resume cannot be combined with a cluster target or relay.")
     from .local_message_broker import resume_delegated
-    resume_delegated(receipt[6:], dry_run, as_json)
+    resume_delegated(receipt[6:], dry_run, as_json, retry)
 
 
 def _peek_reply(ctx, config, msg_id: str, *, mirror: Optional[str], verbose: bool) -> None:

@@ -246,14 +246,15 @@ def _reply(caller_uid, projects, request):
 def _resume(caller_uid, projects, request):
     """Bring back the receipt's own conversation; the caller names nothing else."""
     msg_id = request.get("id")
-    if (set(request) != {"operation", "id", "dry_run"} or type(request["dry_run"]) is not bool
+    if (set(request) - {"retry"} != {"operation", "id", "dry_run"} or type(request["dry_run"]) is not bool
+            or type(request.get("retry", False)) is not bool
             or not isinstance(msg_id, str) or not replies.valid_message_id(msg_id)):
         return {"state": "invalid"}
     entry, name = _owned_receipt(caller_uid, projects, msg_id)
     if entry is None:
         return name
     from . import local_resume
-    return local_resume.resume(entry, name, request["dry_run"])
+    return local_resume.resume(entry, name, request["dry_run"], request.get("retry", False))
 
 
 _OPERATIONS = {"reply": _reply, "resume": _resume}
@@ -327,12 +328,14 @@ def peek_delegated_reply(msg_id):
 # Resume exit codes: 0 only when the receipt's conversation is verified loaded;
 # 1 not found or busy (like peek --reply local: and replies.EXIT_AMBIGUOUS);
 # 4 something is pending, so replay the same ID (like replies.EXIT_NO_ANSWER),
-# including a successful dry run; 3 everything else: denied, unavailable, a
-# start-limited unit, and each refusal made before anything was placed.
-# Invalid CLI arguments exit 2 before any request.
+# including a successful dry run and any answer that cannot prove nothing was
+# placed; 3 everything else: denied, unavailable, a recorded start that is not
+# running (failed, stopped: only --retry starts it again), and each refusal
+# made before anything was placed. Invalid CLI arguments exit 2 before any
+# request.
 RESUME_EXIT = {"live": 0, "not_found": 1, "busy": 1, "starting": 4, "launch_unknown": 4,
                "would_load": 4, "would_start": 4}
-RESUME_STATES = frozenset([*RESUME_EXIT, "denied", "invalid", "unavailable", "failed", "not_logged_in",
+RESUME_STATES = frozenset([*RESUME_EXIT, "denied", "invalid", "unavailable", "failed", "stopped", "not_logged_in",
                            "missing", "uncertain", "pending_work", "no_user_manager"])
 _REASON = re.compile(r"[a-z_]{1,32}")
 _REQUESTED_AT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]{8,15}Z")
@@ -341,7 +344,7 @@ _RESUME_TEXT = {
     "live": "live: the conversation of {id} is loaded in local:{project}",
     "starting": "starting local:{project} for {id}; repeat `sucoder resume local:{id}` until it is live",
     "launch_unknown": "The resume start for {id} could not be confirmed; repeat `sucoder resume local:{id}` "
-                      "to check. Do not create a new receipt.",
+                      "to check, without --retry. Do not create a new receipt.",
     "would_load": "would load the conversation of {id} into the running local:{project} server",
     "would_start": "would start local:{project} and load the conversation of {id}",
     "not_found": "Local message receipt not found.",
@@ -356,8 +359,10 @@ _RESUME_TEXT = {
                     "run. The operator must pause the goal or clear the queue in Codex first.",
     "no_user_manager": "Local Codex resume unavailable: the agent account has no systemd user manager. "
                        "The operator must enable linger for it (loginctl enable-linger AGENT).",
-    "failed": "Local Codex resume unavailable: the resume unit for local:{project} failed repeatedly and hit "
-              "systemd's start limit. Ask the operator to inspect and reset it ({unit}).",
+    "failed": "Local Codex resume failed: the resume unit for local:{project} failed ({reason}). Ask the "
+              "operator to inspect it ({unit}); `sucoder resume --retry local:{id}` starts it again.",
+    "stopped": "Local Codex resume stopped: the resume unit started for {id} has ended and the conversation is "
+               "not live. `sucoder resume --retry local:{id}` starts it again.",
     "denied": "Local Codex resume unavailable: caller UID is not allowed by the local message broker.",
 }
 _UNAVAILABLE_TEXT = {
@@ -368,20 +373,27 @@ _UNAVAILABLE_TEXT = {
 }
 
 
-def _resume_view(msg_id, response):
-    """Only these validated fields leave the client; never a conversation UUID."""
+def _resume_view(msg_id, response, placed=False):
+    """Only these validated fields leave the client; never a conversation UUID.
+
+    ``placed``: a real request was sent, so an answer the client does not
+    recognize cannot prove that nothing was placed.
+    """
     state = response.get("state")
     known = isinstance(state, str) and state in RESUME_STATES
     project, reason, receipt = response.get("project"), response.get("reason"), response.get("receipt")
-    view = {"state": state if known else "unavailable", "id": msg_id,
+    view = {"state": state if known else "launch_unknown" if placed else "unavailable", "id": msg_id,
             "project": project if _project_name(project) else None, "receipt": None}
     if isinstance(receipt, dict):
         at, unit = receipt.get("requested_at"), receipt.get("unit")
         if isinstance(at, str) and _REQUESTED_AT.fullmatch(at) and isinstance(unit, str) and _UNIT.fullmatch(unit):
             view["receipt"] = {"requested_at": at, "unit": unit}
-    started = response.get("started_at")
-    if isinstance(started, str) and _REQUESTED_AT.fullmatch(started):
-        view["started_at"] = started
+    attempt = response.get("attempt")
+    if isinstance(attempt, dict):
+        count, started = attempt.get("count"), attempt.get("started_at")
+        if (type(count) is int and 0 < count < 10000 and isinstance(started, str)
+                and _REQUESTED_AT.fullmatch(started)):
+            view["attempt"] = {"count": count, "started_at": started}
     if not known:
         reason = "response"
     if isinstance(reason, str) and _REASON.fullmatch(reason):
@@ -389,7 +401,7 @@ def _resume_view(msg_id, response):
     return view
 
 
-def resume_delegated(msg_id, dry_run, as_json=False):
+def resume_delegated(msg_id, dry_run, as_json=False, retry=False):
     """Ask the broker to bring back the conversation a delegated receipt names."""
     if not replies.valid_message_id(msg_id):
         raise typer.BadParameter("Expected local:ID with an eight-digit hex receipt ID.")
@@ -397,7 +409,7 @@ def resume_delegated(msg_id, dry_run, as_json=False):
     try:
         with _broker_channel() as conn:
             sent_request = True
-            _write_frame(conn, {"operation": "resume", "id": msg_id, "dry_run": dry_run})
+            _write_frame(conn, {"operation": "resume", "id": msg_id, "dry_run": dry_run, "retry": retry})
             response = _read_frame(conn, REPLY_TIMEOUT)
     except _Denied:
         response = {"state": "denied"}
@@ -412,7 +424,7 @@ def resume_delegated(msg_id, dry_run, as_json=False):
             response = {"state": "unavailable", "reason": "listener"}
         else:
             response = {"state": "unavailable", "reason": "broker"}
-    view = _resume_view(msg_id, response)
+    view = _resume_view(msg_id, response, placed=sent_request and not dry_run)
     state = view["state"]
     code = RESUME_EXIT.get(state, 3)
     if as_json:

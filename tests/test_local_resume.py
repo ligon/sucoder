@@ -56,8 +56,8 @@ def exchange(request, *, projects=PROJECTS, admitted_uid=None):
             assert not worker.is_alive()
 
 
-def query(dry_run=False, msg_id=ID):
-    return {"operation": "resume", "id": msg_id, "dry_run": dry_run}
+def query(dry_run=False, msg_id=ID, retry=False):
+    return {"operation": "resume", "id": msg_id, "dry_run": dry_run, "retry": retry}
 
 
 def private_json(path, value):
@@ -151,9 +151,17 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(local_resume, "LINGER", linger)
     w.unit = {"load": "loaded", "active": "inactive", "result": "success", "starts": 0, "start_code": 0,
               "show_code": 0, "others": [], "list_code": 0}
+    w.unit_name = "sucoder-resume@" + local_resume.instance_name(PROJECT, THREAD) + ".service"
 
     def systemctl(*args):
         w.calls.append(("systemctl", *args))
+        if args[:2] == ("show", "--property=InvocationID"):
+            invocation = "%032x" % w.unit["starts"] if w.unit["active"] in ("activating", "active") else ""
+            return subprocess.CompletedProcess(args, 0, invocation + "\n", "")
+        if args[0] == "reset-failed":
+            assert args[1:] == ("--", w.unit_name)
+            w.unit.update(active="inactive", result="success")
+            return subprocess.CompletedProcess(args, 0, "", "")
         if args[0] == "show":
             assert args[1] == "--property=LoadState,ActiveState,Result"
             return subprocess.CompletedProcess(args, w.unit["show_code"], "LoadState=%s\nActiveState=%s\nResult=%s\n" % (
@@ -280,6 +288,21 @@ def test_idle_live_server_gets_the_receipts_conversation_without_unit(world):
     assert exchange(query()) == response
 
 
+def test_a_load_between_the_two_looks_is_live_not_busy(world, monkeypatch):
+    """The unit's helper can load the conversation between discovery and listing."""
+    world.server["live"] = True
+    original = local_messages._candidates
+
+    def candidates(*args):
+        found = original(*args)
+        world.server["loaded"] = [THREAD]
+        return found
+
+    monkeypatch.setattr(local_messages, "_candidates", candidates)
+    assert exchange(query()) == {"state": "live", "id": ID, "project": PROJECT, "receipt": None}
+    assert "thread/resume" not in methods(world)
+
+
 def test_different_live_conversation_is_refused_without_unit(world):
     world.server.update(live=True, loaded=[OTHER])
     for dry_run in (True, False):
@@ -341,38 +364,61 @@ def test_a_second_receipt_for_the_same_conversation_shares_the_unit(world, monke
     assert second["receipt"]["unit"] == exchange(query())["receipt"]["unit"]
 
 
-def test_unconfirmed_start_is_reported_for_replay(world):
+def test_replay_after_an_unconfirmed_start_never_starts_again(world):
+    """Charter replay: an inactive unit does not prove the start never happened."""
     world.unit["start_code"] = 1
     first = exchange(query())
-    assert first["state"] == "launch_unknown" and first["receipt"] and first["started_at"]
+    assert first["state"] == "launch_unknown" and first["receipt"]
+    assert first["attempt"]["count"] == 1 and world.unit["starts"] == 1
+    for dry_run in (False, True, False):
+        assert exchange(query(dry_run)) == dict(first, state="stopped", reason="retry")
     world.unit["start_code"] = subprocess.TimeoutExpired(["systemctl"], 5)
-    second = exchange(query())
-    assert second["state"] == "launch_unknown" and second["receipt"] == first["receipt"]
-    world.unit["start_code"] = 0
-    third = exchange(query())
-    assert third["state"] == "starting" and third["receipt"] == first["receipt"]
-    # Each attempt is a new start; a replay while it runs is not.
-    assert first["started_at"] < second["started_at"] < third["started_at"]
-    assert exchange(query()) == third and world.unit["starts"] == 3
+    assert exchange(query()) == dict(first, state="stopped", reason="retry")
+    assert world.unit["starts"] == 1
 
 
-def test_a_new_start_after_an_exit_reports_its_own_start(world):
-    """The first resume receipt never changes; started_at tells a new start from a replay."""
+def test_replay_after_a_failed_or_ended_unit_never_starts_again(world):
     first = exchange(query())
-    assert first["state"] == "starting" and first["started_at"]
+    assert first["state"] == "starting" and first["attempt"]["count"] == 1
+    attempt = json.loads((world.receipts / "resume" / "receipts" / (ID + ".json")).read_text())["attempts"]
+    assert attempt[0]["invocation"] == "%032x" % 1 and attempt[0]["retry"] is False
     world.unit["active"] = "active"
     assert exchange(query()) == first
-    for ended, result in (("inactive", "success"), ("failed", "exit-code")):
-        # A clean exit, then a failed one: either way a new request starts it again.
+    for ended, result, state in (("failed", "exit-code", "failed"), ("inactive", "success", "stopped")):
         world.unit.update(active=ended, result=result)
-        again = exchange(query())
-        assert again["state"] == "starting" and again["receipt"] == first["receipt"]
-        assert again["started_at"] > first["started_at"]
-        world.unit["active"] = "activating"
-        assert exchange(query()) == again
-        first = again
-    assert world.unit["starts"] == 3
-    assert not [call for call in world.calls if "reset-failed" in call]
+        assert exchange(query()) == dict(first, state=state, reason="retry")
+    assert world.unit["starts"] == 1 and not [call for call in world.calls if "reset-failed" in call]
+
+
+def test_retry_starts_exactly_once_and_never_beside_a_running_unit(world):
+    first = exchange(query())
+    world.unit.update(active="failed", result="exit-code")
+    assert exchange(query(dry_run=True, retry=True)) == dict(first, state="would_start")
+    assert world.unit["starts"] == 1
+    again = exchange(query(retry=True))
+    assert again["state"] == "starting" and again["receipt"] == first["receipt"]
+    assert again["attempt"]["count"] == 2 and again["attempt"]["started_at"] > first["attempt"]["started_at"]
+    assert world.unit["starts"] == 2
+    resets = [call for call in world.calls if call[:2] == ("systemctl", "reset-failed")]
+    assert resets == [("systemctl", "reset-failed", "--", world.unit_name)]
+    # While it runs, a retry starts nothing; a plain replay neither.
+    for retry in (True, False):
+        assert exchange(query(retry=retry)) == again
+    world.unit.update(active="inactive")
+    assert exchange(query(retry=True))["attempt"]["count"] == 3
+    assert world.unit["starts"] == 3 and len([c for c in world.calls if "reset-failed" in c]) == 1
+
+
+def test_a_start_limited_unit_needs_a_retry(world):
+    world.unit.update(active="failed", result="start-limit-hit")
+    assert exchange(query()) == expected("failed", "start_limit") and world.unit["starts"] == 0
+    assert exchange(query(retry=True))["state"] == "starting" and world.unit["starts"] == 1
+
+
+def test_the_original_request_form_without_retry_is_accepted(world):
+    request = {"operation": "resume", "id": ID, "dry_run": True}
+    assert exchange(request)["state"] == "would_start"
+    assert exchange(dict(request, retry="yes")) == {"state": "invalid"}
 
 
 def test_a_stale_resume_receipt_from_another_binding_is_uncertain(world):
@@ -382,7 +428,8 @@ def test_a_stale_resume_receipt_from_another_binding_is_uncertain(world):
     for field, value in (("project", "Other_agent"), ("instance", "Foo_agent.fedcba9876543210")):
         private_json(receipt, dict(entry, **{field: value}))
         world.unit["active"] = "inactive"
-        assert exchange(query()) == expected("uncertain", "receipt")
+        for retry in (False, True):
+            assert exchange(query(retry=retry)) == expected("uncertain", "receipt")
     assert world.unit["starts"] == 1
 
 
@@ -733,10 +780,10 @@ RECEIPT = {"requested_at": "2026-12-01T18:00:00.123456Z", "unit": "sucoder-resum
     ("uncertain", 3, "reusable run"),
     ("pending_work", 3, "pause the goal or clear the queue"),
     ("no_user_manager", 3, "loginctl enable-linger"),
-    ("failed", 3, "start limit"),
+    ("failed", 3, "--retry"),
+    ("stopped", 3, "--retry"),
     ("unavailable", 3, "unavailable"),
     ("invalid", 3, "unavailable"),
-    ("surprise", 3, "unavailable"),
 ])
 def test_client_exit_codes_and_json(state, code, text, cli_runner, monkeypatch):
     response = {"state": state, "id": ID, "project": PROJECT, "receipt": RECEIPT, "thread": THREAD,
@@ -748,8 +795,7 @@ def test_client_exit_codes_and_json(state, code, text, cli_runner, monkeypatch):
         as_json = cli_runner("resume", "local:" + ID, "--json", "--dry-run")
     assert as_json.exit_code == code
     view = json.loads(as_json.stdout)
-    assert view == {"state": state if state != "surprise" else "unavailable", "id": ID, "project": PROJECT,
-                    "receipt": RECEIPT, "reason": "rollout" if state != "surprise" else "response"}
+    assert view == {"state": state, "id": ID, "project": PROJECT, "receipt": RECEIPT, "reason": "rollout"}
     assert requests == [query(), query(dry_run=True)]
 
 
@@ -761,12 +807,34 @@ def test_client_keeps_only_validated_public_fields(monkeypatch, capsys):
             broker.resume_delegated(ID, False, as_json=True)
     assert err.value.exit_code == 4
     assert json.loads(capsys.readouterr().out) == {"state": "starting", "id": ID, "project": None, "receipt": None}
-    with scripted_broker(monkeypatch, {"state": ["live"], "project": PROJECT}):
-        with pytest.raises(typer.Exit) as err:
+    attempt = {"count": 2, "started_at": RECEIPT["requested_at"]}
+    with scripted_broker(monkeypatch, {"state": "starting", "attempt": attempt}):
+        with pytest.raises(typer.Exit):
             broker.resume_delegated(ID, False, as_json=True)
-    assert err.value.exit_code == 3
-    assert json.loads(capsys.readouterr().out) == {"state": "unavailable", "id": ID, "project": PROJECT,
-                                                   "receipt": None, "reason": "response"}
+    assert json.loads(capsys.readouterr().out)["attempt"] == attempt
+    with scripted_broker(monkeypatch, {"state": "starting", "attempt": dict(attempt, count=True)}):
+        with pytest.raises(typer.Exit):
+            broker.resume_delegated(ID, False, as_json=True)
+    assert "attempt" not in json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize("state", ["surprise", ["live"], None, 7])
+def test_an_unrecognized_answer_to_a_real_request_is_launch_unknown(state, monkeypatch, capsys):
+    """Coordinator contract: it cannot prove nothing was placed (4); a dry run's stays unavailable (3)."""
+    for dry_run, code, shown in ((False, 4, "launch_unknown"), (True, 3, "unavailable")):
+        with scripted_broker(monkeypatch, {"state": state, "project": PROJECT}):
+            with pytest.raises(typer.Exit) as err:
+                broker.resume_delegated(ID, dry_run, as_json=True)
+        assert err.value.exit_code == code
+        assert json.loads(capsys.readouterr().out) == {"state": shown, "id": ID, "project": PROJECT,
+                                                       "receipt": None, "reason": "response"}
+
+
+def test_cli_retry_flag_reaches_the_broker(cli_runner, monkeypatch):
+    with scripted_broker(monkeypatch, {"state": "starting", "project": PROJECT}) as requests:
+        assert cli_runner("resume", "--retry", "local:" + ID).exit_code == 4
+        assert cli_runner("resume", "--retry", "--dry-run", "local:" + ID).exit_code == 4
+    assert requests == [query(retry=True), query(dry_run=True, retry=True)]
 
 
 @pytest.mark.parametrize("failure", [OSError("connection reset"), TimeoutError("timed out"),
@@ -1452,12 +1520,28 @@ sys.exit(local_resume.main(sys.argv[1:]))
                 assert unit["proc"].wait(timeout=150) == 0
                 assert process_start(owned["pid"]) != owned["start"]
                 assert json.loads((p.run / "status.json").read_text())["last_generation"]["class"] == "sealed"
+                # The unit ended: a plain replay starts nothing; only --retry would.
+                assert exchange_example(query()) == dict(response, state="stopped", reason="retry")
+                assert unit["starts"] == 1
             finally:
                 bus.close()
                 log.close()
+                # Never leave the launch behind: stop through the helper, then
+                # kill whatever of the runner's group is left.
                 if unit["proc"] is not None and unit["proc"].poll() is None:
-                    unit["proc"].kill()
-                    unit["proc"].wait(5)
+                    unit["proc"].send_signal(signal.SIGTERM)
+                    try:
+                        unit["proc"].wait(150)
+                    except subprocess.TimeoutExpired:
+                        unit["proc"].kill()
+                        unit["proc"].wait(5)
+                try:
+                    runner_pid = json.loads((p.run / "owner.json").read_text())["runner_pid"]
+                    # Only this test's runner, never a reused PID.
+                    if str(tmp_path).encode() in Path("/proc/%d/cmdline" % runner_pid).read_bytes():
+                        os.killpg(os.getpgid(runner_pid), signal.SIGKILL)
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
 
 
 # ----------------------------------------------------------------- root only: the privileged CI job
@@ -1691,10 +1775,15 @@ def test_root_resume_through_systemd_brings_back_the_exact_conversation(tmp_path
     def client(*args):
         return _as(caller, [sucoder_bin, "--config", caller_cfg, "--no-agent-sudo", *args], timeout=60)
 
-    def resume_json():
-        result = client("resume", "local:" + msg_id, "--json")
+    def resume_json(*extra):
+        result = client("resume", *extra, "local:" + msg_id, "--json")
         assert thread not in result.stdout + result.stderr
         return result.returncode, json.loads(result.stdout)
+
+    def activation(unit):
+        """Changes with every start of the unit and survives its stop."""
+        shown = _user_systemctl(worker, "show", "--property=ExecMainStartTimestampMonotonic", "--value", "--", unit)
+        return shown.stdout.strip()
 
     def unit_props(unit):
         shown = _user_systemctl(worker, "show", "--property=ActiveState,InvocationID,NRestarts", "--", unit)
@@ -1852,6 +1941,36 @@ def test_root_resume_through_systemd_brings_back_the_exact_conversation(tmp_path
             assert json.loads((run / "status.json").read_text())["last_generation"]["class"] == "sealed"
             ended = _user_systemctl(worker, "show", "--property=ActiveState,Result", "--", unit).stdout
             assert "ActiveState=inactive" in ended and "Result=success" in ended, ended
+            # 10. After a recorded start, a plain replay starts nothing and
+            #     names --retry; a forced failure is reported, not restarted;
+            #     --retry starts the unit exactly once each time.
+            marks = [activation(unit)]
+            code, stopped = resume_json()
+            assert (code, stopped["state"], stopped["reason"]) == (3, "stopped", "retry"), stopped
+            assert stopped["receipt"] == view["receipt"] and activation(unit) == marks[-1]
+            resume_cfg.chmod(0o600)  # the unit's relaunch cannot read it, so the unit fails
+            code, retried = resume_json("--retry")
+            assert code == 4 and retried["state"] == "starting" and retried["attempt"]["count"] == 2, retried
+            deadline = time.monotonic() + 90
+            while "ActiveState=failed" not in _user_systemctl(worker, "show", "--property=ActiveState", "--", unit).stdout:
+                assert time.monotonic() < deadline, _user_systemctl(worker, "status", "--", unit).stdout
+                time.sleep(1)
+            marks.append(activation(unit))
+            code, failed = resume_json()
+            assert (code, failed["state"], failed["reason"]) == (3, "failed", "retry"), failed
+            assert activation(unit) == marks[-1] != marks[0]
+            resume_cfg.chmod(0o644)
+            code, retried = resume_json("--retry")
+            assert code == 4 and retried["state"] == "starting" and retried["attempt"]["count"] == 3, retried
+            deadline = time.monotonic() + 180
+            while code != 0:
+                assert code == 4 and time.monotonic() < deadline, retried
+                time.sleep(2)
+                code, retried = resume_json()
+            marks.append(activation(unit))
+            assert len(set(marks)) == 3 and retried["receipt"] == view["receipt"]
+            print("RESUME-RETRY plain_replays_started=0 retries_started=%d" % (len(set(marks)) - 1))
+            assert _user_systemctl(worker, "stop", "--", unit).returncode == 0
     finally:
         if first is not None and first.poll() is None:
             os.killpg(first.pid, signal.SIGKILL)
