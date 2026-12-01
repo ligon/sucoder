@@ -23,9 +23,7 @@ import pytest
 import typer
 
 from sucoder import cli, codex_remote_client, local_message_broker as broker, local_messages, local_resume
-from sucoder.codex_remote import build_remote_command
 from sucoder.codex_state import scope_id
-from sucoder.codex_state_runner import elide
 from tests.test_reply_probe import HEADER, ID, SENT
 from tests.test_session_relay import run as cli_runner  # noqa: F401  (pytest fixture)
 
@@ -51,10 +49,10 @@ def exchange(request, *, projects=PROJECTS, admitted_uid=None):
             if greeting != {"state": "ready"}:
                 return greeting
             broker._write_frame(client, request)
-            return broker._read_frame(client, 10)
+            return broker._read_frame(client, broker.REPLY_TIMEOUT)
         finally:
             client.close()
-            worker.join(15)
+            worker.join(broker.REPLY_TIMEOUT + 5)
             assert not worker.is_alive()
 
 
@@ -97,18 +95,37 @@ def project_world(tmp_path, monkeypatch, *, receipt_id=ID, thread=THREAD):
                            receipts=receipts, record=record)
 
 
+def dead_pid():
+    proc = subprocess.Popen(["true"])
+    proc.wait()
+    return proc.pid
+
+
+def owned_run(run, scope, durable_base, *, command=SERVER_COMMAND):
+    """The records a launcher-owned private-home run leaves behind, with dead owners."""
+    home = run / "home"
+    (home / "sessions").mkdir(parents=True, exist_ok=True)
+    (run / "db").mkdir(exist_ok=True)
+    run.chmod(0o700)
+    durable_run = os.path.join(durable_base, "codex", scope, "runs", run.name)
+    private_json(run / "run.json", {"format": 1, "scope": scope, "run": run.name, "parent": None,
+                                    "codex_home": str(home), "codex_home_real": os.path.realpath(home)})
+    owner = {"private_home": True, "command": command, "durable_root": durable_base, "durable": durable_run,
+             "runner_pid": dead_pid(), "child_pid": dead_pid(), "scope": scope, "run": run.name}
+    private_json(run / "owner.json", owner)
+    (run.parent / "latest-run").write_text(run.name + "\n")
+    return owner
+
+
 @pytest.fixture
 def world(tmp_path, monkeypatch):
-    """A stopped server-mode run with the thread's rollout, signed in, with linger."""
+    """A stopped launcher-owned private-home run with the thread's rollout, signed in, with linger."""
     w = project_world(tmp_path, monkeypatch)
+    w.owner = owned_run(w.run, w.scope, str(tmp_path / "durable"))
     sessions = w.run / "home" / "sessions" / "2026" / "12" / "01"
     sessions.mkdir(parents=True)
-    w.run.chmod(0o700)
     w.rollout = sessions / ("rollout-2026-12-01T00-00-00-" + THREAD + ".jsonl")
     w.rollout.write_text('{"type":"session_meta"}\n')
-    w.owner = {"private_home": True, "command": SERVER_COMMAND, "durable_root": str(tmp_path / "durable")}
-    private_json(w.run / "owner.json", w.owner)
-    (w.run.parent / "latest-run").write_text(w.run.name + "\n")
     w.calls = []
     w.login = {"value": True}
 
@@ -122,22 +139,29 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(broker, "CODEX", "/fixture/codex")
     short = tempfile.TemporaryDirectory(prefix="rs-")
     runtime = Path(short.name) / "run"
-    (runtime / str(os.getuid())).mkdir(parents=True)
+    (runtime / str(os.getuid()) / "systemd").mkdir(parents=True)
+    # systemctl --user reaches the manager on systemd/private; no user bus.
     w.bus = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    w.bus.bind(str(runtime / str(os.getuid()) / "bus"))
+    w.bus.bind(str(runtime / str(os.getuid()) / "systemd" / "private"))
     linger = Path(short.name) / "linger"
     linger.mkdir()
     (linger / w.user).touch()
     w.linger = linger
     monkeypatch.setattr(local_resume, "USER_RUNTIME", runtime)
     monkeypatch.setattr(local_resume, "LINGER", linger)
-    w.unit = {"load": "loaded", "active": "inactive", "starts": 0, "start_code": 0, "show_code": 0}
+    w.unit = {"load": "loaded", "active": "inactive", "result": "success", "starts": 0, "start_code": 0,
+              "show_code": 0, "others": [], "list_code": 0}
 
     def systemctl(*args):
         w.calls.append(("systemctl", *args))
         if args[0] == "show":
-            return subprocess.CompletedProcess(args, w.unit["show_code"], "LoadState=%s\nActiveState=%s\n" % (
-                w.unit["load"], w.unit["active"]), "")
+            assert args[1] == "--property=LoadState,ActiveState,Result"
+            return subprocess.CompletedProcess(args, w.unit["show_code"], "LoadState=%s\nActiveState=%s\nResult=%s\n" % (
+                w.unit["load"], w.unit["active"], w.unit["result"]), "")
+        if args[0] == "list-units":
+            assert args[-2:] == ("--", "sucoder-resume@*") and "--state=active,activating,reloading,deactivating" in args
+            lines = "".join("%s loaded %s running x\n" % (name, state) for name, state in w.unit["others"])
+            return subprocess.CompletedProcess(args, w.unit["list_code"], lines, "")
         assert args[:3] == ("start", "--no-block", "--")
         w.unit["starts"] += 1
         if isinstance(w.unit["start_code"], Exception):
@@ -251,7 +275,8 @@ def test_idle_live_server_gets_the_receipts_conversation_without_unit(world):
     after = methods(world)[methods(world).index("thread/resume") + 1:]
     assert "thread/loaded/list" in after
     assert world.server["loaded"] == [THREAD]
-    assert "systemctl" not in methods(world) and "login" not in methods(world)
+    # The same preconditions as a start, login last, and never a unit start.
+    assert not starts(world) and methods(world).index("login") < methods(world).index("thread/resume")
     assert exchange(query()) == response
 
 
@@ -319,11 +344,90 @@ def test_a_second_receipt_for_the_same_conversation_shares_the_unit(world, monke
 def test_unconfirmed_start_is_reported_for_replay(world):
     world.unit["start_code"] = 1
     first = exchange(query())
-    assert first["state"] == "launch_unknown" and first["receipt"]
+    assert first["state"] == "launch_unknown" and first["receipt"] and first["started_at"]
     world.unit["start_code"] = subprocess.TimeoutExpired(["systemctl"], 5)
-    assert exchange(query()) == first
+    second = exchange(query())
+    assert second["state"] == "launch_unknown" and second["receipt"] == first["receipt"]
     world.unit["start_code"] = 0
-    assert exchange(query()) == dict(first, state="starting")
+    third = exchange(query())
+    assert third["state"] == "starting" and third["receipt"] == first["receipt"]
+    # Each attempt is a new start; a replay while it runs is not.
+    assert first["started_at"] < second["started_at"] < third["started_at"]
+    assert exchange(query()) == third and world.unit["starts"] == 3
+
+
+def test_a_new_start_after_an_exit_reports_its_own_start(world):
+    """The first resume receipt never changes; started_at tells a new start from a replay."""
+    first = exchange(query())
+    assert first["state"] == "starting" and first["started_at"]
+    world.unit["active"] = "active"
+    assert exchange(query()) == first
+    for ended, result in (("inactive", "success"), ("failed", "exit-code")):
+        # A clean exit, then a failed one: either way a new request starts it again.
+        world.unit.update(active=ended, result=result)
+        again = exchange(query())
+        assert again["state"] == "starting" and again["receipt"] == first["receipt"]
+        assert again["started_at"] > first["started_at"]
+        world.unit["active"] = "activating"
+        assert exchange(query()) == again
+        first = again
+    assert world.unit["starts"] == 3
+    assert not [call for call in world.calls if "reset-failed" in call]
+
+
+def test_a_stale_resume_receipt_from_another_binding_is_uncertain(world):
+    exchange(query())
+    receipt = world.receipts / "resume" / "receipts" / (ID + ".json")
+    entry = json.loads(receipt.read_text())
+    for field, value in (("project", "Other_agent"), ("instance", "Foo_agent.fedcba9876543210")):
+        private_json(receipt, dict(entry, **{field: value}))
+        world.unit["active"] = "inactive"
+        assert exchange(query()) == expected("uncertain", "receipt")
+    assert world.unit["starts"] == 1
+
+
+def test_message_ids_skip_those_with_a_resume_receipt(world, monkeypatch):
+    exchange(query())
+    os.unlink(world.receipts / (ID + ".json"))
+    ids = iter([ID, "cafecafe"])
+    monkeypatch.setattr(broker, "new_message_id", lambda: next(ids))
+    assert broker._receipt_id() == "cafecafe"
+
+
+def test_a_load_that_may_have_happened_is_launch_unknown(world, monkeypatch):
+    """After the resume receipt or thread/resume, a failure is pending (4), never unavailable."""
+    world.server["live"] = True
+    original = local_messages.RPC
+
+    class Applied(original):
+        def call(self, method, params=None):
+            result = super().call(method, params)
+            if method == "thread/resume":
+                raise codex_remote_client.RemoteError("owned-socket request timed out")
+            return result
+
+    monkeypatch.setattr(local_messages, "RPC", Applied)
+    first = exchange(query())
+    assert first["state"] == "launch_unknown" and first["reason"] == "load" and first["receipt"]
+    monkeypatch.setattr(local_messages, "RPC", original)
+    # The server applied it: a replay reports the loaded conversation.
+    assert exchange(query()) == {"state": "live", "id": ID, "project": PROJECT, "receipt": first["receipt"]}
+    assert not starts(world)
+
+
+def test_thread_resume_gets_a_deadline_of_its_own(world, monkeypatch):
+    world.server["live"] = True
+    timeouts = []
+    original = local_messages._server
+
+    def server(run, timeout=5):
+        timeouts.append(timeout)
+        return original(run, timeout)
+
+    monkeypatch.setattr(local_messages, "_server", server)
+    assert exchange(query())["state"] == "live"
+    # Discovery and listings stay short; the load has its own connection.
+    assert local_resume.LOAD_TIMEOUT in timeouts and timeouts.count(local_resume.LOAD_TIMEOUT) == 1
 
 
 def test_dry_run_reports_and_changes_nothing(world):
@@ -335,6 +439,10 @@ def test_dry_run_reports_and_changes_nothing(world):
     assert not [call for call in world.calls if call[:2] == ("systemctl", "start")]
 
 
+def starts(w):
+    return [call for call in w.calls if call[:2] == ("systemctl", "start")]
+
+
 def test_not_logged_in_names_login_and_starts_nothing(world):
     world.login["value"] = False
     response = exchange(query())
@@ -342,7 +450,7 @@ def test_not_logged_in_names_login_and_starts_nothing(world):
                         "reason": "login"}
     world.login["value"] = codex_remote_client.RemoteError("unknown")
     assert exchange(query())["reason"] == "login_check"
-    assert "systemctl" not in methods(world) and not resume_records(world)
+    assert not starts(world) and not resume_records(world)
 
 
 def test_no_user_manager_names_linger(world):
@@ -351,88 +459,186 @@ def test_no_user_manager_names_linger(world):
                                  "reason": "linger"}
     (world.linger / world.user).touch()
     world.bus.close()
-    os.unlink(local_resume.USER_RUNTIME / str(os.getuid()) / "bus")
+    runtime = local_resume.USER_RUNTIME / str(os.getuid())
+    os.unlink(runtime / "systemd" / "private")
     assert exchange(query())["state"] == "no_user_manager"
     assert "systemctl" not in methods(world) and not resume_records(world)
+    # The user bus alone also reaches the manager (dbus-user-session).
+    with socket.socket(socket.AF_UNIX) as bus:
+        bus.bind(str(runtime / "bus"))
+        assert exchange(query())["state"] == "starting"
 
 
-@pytest.mark.parametrize("case, state, reason", [
+def pending_store(run, kind):
+    import sqlite3
+    if kind == "goal":
+        with sqlite3.connect(run / "db" / "goals_1.sqlite") as db:
+            db.execute("create table thread_goals (thread_id text, status text)")
+            db.execute("insert into thread_goals values (?, 'active')", (THREAD,))
+    else:
+        with sqlite3.connect(run / "db" / "queue_1.sqlite") as db:
+            db.execute("create table queued_items (id text, thread_id text, payload_json text, queue_order integer)")
+            db.execute("insert into queued_items values ('q', ?, '{}', 0)", (OTHER,))
+
+
+def break_run(w, case):
+    """One reason the receipt's run is not the launcher's own reusable run, or unsafe to load."""
+    owner = dict(w.owner)
+    if case == "rollout":
+        w.rollout.unlink()
+    elif case == "archived":
+        archive = w.run / "home" / "archived_sessions"
+        archive.mkdir()
+        w.rollout.rename(archive / w.rollout.name)
+    elif case == "project":
+        os.unlink(Path(w.project) / "project.yaml")
+    elif case == "scope":
+        moved = dict(w.record["local_codex"], run=str(w.state / "state/codex" / ("f" * 64) / ("a" * 32)))
+        broker._save_receipt(ID, dict(w.record, local_codex=moved))
+    elif case == "stale-run":
+        (w.run.parent / "latest-run").write_text("b" * 32 + "\n")
+    elif case == "no-latest-run":
+        (w.run.parent / "latest-run").unlink()
+    elif case == "no-db":
+        os.rmdir(w.run / "db")
+    elif case == "live-owner":
+        private_json(w.run / "owner.json", dict(owner, runner_pid=os.getpid()))
+    elif case == "shared-home":
+        private_json(w.run / "owner.json", dict(owner, private_home=False))
+    elif case == "corrupt-owner":
+        (w.run / "owner.json").write_text("{")
+    elif case == "no-run-json":
+        os.unlink(w.run / "run.json")
+    elif case == "other-home":
+        meta = json.loads((w.run / "run.json").read_text())
+        private_json(w.run / "run.json", dict(meta, codex_home_real="/elsewhere/home"))
+    elif case == "other-durable":
+        private_json(w.run / "owner.json", dict(owner, durable="/elsewhere/durable"))
+    elif case == "pending-goal":
+        pending_store(w.run, "goal")
+    elif case == "pending-queue":
+        pending_store(w.run, "queue")
+    elif case == "login":
+        w.login["value"] = False
+    elif case == "other-conversation":
+        w.unit["others"] = [("sucoder-resume@" + PROJECT + ".fedcba9876543210.service", "activating")]
+    else:
+        raise AssertionError(case)
+
+
+RUN_REFUSALS = [
     ("rollout", "missing", "rollout"),
     ("archived", "missing", "rollout"),
     ("project", "missing", "project"),
     ("scope", "uncertain", "scope"),
     ("stale-run", "uncertain", "run"),
     ("no-latest-run", "uncertain", "run"),
-    ("terminal", "not_server", "launch_mode"),
-    ("nvm-wrapped", "not_server", "launch_mode"),
-    ("shared-home", "not_server", "launch_mode"),
-    ("unreadable-owner", "not_server", "launch_mode"),
+    ("shared-home", "uncertain", "owner"),
+    ("no-run-json", "uncertain", "owner"),
+    ("other-home", "uncertain", "owner"),
+    ("other-durable", "uncertain", "owner"),
+    ("pending-goal", "pending_work", "active_goal"),
+    ("pending-queue", "pending_work", "queued"),
+    ("login", "not_logged_in", "login"),
+    ("other-conversation", "busy", None),
+]
+
+
+def expected(state, reason):
+    response = {"state": state, "id": ID, "project": PROJECT, "receipt": None}
+    if reason:
+        response["reason"] = reason
+    return response
+
+
+@pytest.mark.parametrize("case, state, reason", RUN_REFUSALS + [
+    ("no-db", "uncertain", "run"),
+    ("live-owner", "uncertain", "owner"),
+    ("corrupt-owner", "uncertain", "owner"),
+])
+def test_refusals_before_a_start_place_nothing(world, case, state, reason):
+    break_run(world, case)
+    for dry_run in (True, False):
+        assert exchange(query(dry_run)) == expected(state, reason)
+    assert not starts(world) and not resume_records(world)
+    assert "thread/resume" not in methods(world)
+
+
+@pytest.mark.parametrize("case, state, reason", RUN_REFUSALS)
+def test_loading_into_an_idle_server_applies_the_same_checks_first(world, case, state, reason):
+    """Charter: the idle-load path refuses exactly as the start path, and its dry run predicts it."""
+    world.server["live"] = True
+    break_run(world, case)
+    for dry_run in (True, False):
+        assert exchange(query(dry_run)) == expected(state, reason)
+    assert "thread/resume" not in methods(world) and not starts(world) and not resume_records(world)
+
+
+@pytest.mark.parametrize("case, state, reason", [
     ("unit-state", "unavailable", "unit_state"),
     ("unit-deactivating", "unavailable", "unit_state"),
     ("unit-template", "unavailable", "unit_template"),
-    ("unit-failed", "failed", None),
+    ("start-limit", "failed", "start_limit"),
+    ("unit-list", "unavailable", "unit_state"),
 ])
-def test_refusals_place_nothing(world, monkeypatch, case, state, reason):
-    if case == "rollout":
-        world.rollout.unlink()
-    elif case == "archived":
-        archive = world.run / "home" / "archived_sessions"
-        archive.mkdir()
-        world.rollout.rename(archive / world.rollout.name)
-    elif case == "project":
-        os.unlink(Path(world.project) / "project.yaml")
-    elif case == "scope":
-        moved = dict(world.record["local_codex"], run=str(world.state / "state/codex" / ("f" * 64) / ("a" * 32)))
-        broker._save_receipt(ID, dict(world.record, local_codex=moved))
-    elif case == "stale-run":
-        (world.run.parent / "latest-run").write_text("b" * 32 + "\n")
-    elif case == "no-latest-run":
-        (world.run.parent / "latest-run").unlink()
-    elif case == "terminal":
-        command = list(SERVER_COMMAND)
-        command[4] = "terminal"
-        private_json(world.run / "owner.json", dict(world.owner, command=command))
-    elif case == "nvm-wrapped":
-        private_json(world.run / "owner.json", dict(world.owner, command=["bash", "-lc", "<5000 bytes elided>"]))
-    elif case == "shared-home":
-        private_json(world.run / "owner.json", dict(world.owner, private_home=False))
-    elif case == "unreadable-owner":
-        (world.run / "owner.json").chmod(0o644)
-    elif case == "unit-state":
+def test_unit_state_refusals_place_nothing(world, case, state, reason):
+    if case == "unit-state":
         world.unit["show_code"] = 1
     elif case == "unit-deactivating":
         world.unit["active"] = "deactivating"
     elif case == "unit-template":
         world.unit["load"] = "not-found"
-    elif case == "unit-failed":
-        world.unit["active"] = "failed"
+    elif case == "start-limit":
+        world.unit.update(active="failed", result="start-limit-hit")
+    elif case == "unit-list":
+        world.unit["list_code"] = 1
     for dry_run in (True, False):
-        response = exchange(query(dry_run))
-        expected = {"state": state, "id": ID, "project": PROJECT, "receipt": None}
-        if reason:
-            expected["reason"] = reason
-        assert response == expected
-    assert world.unit["starts"] == 0 and not resume_records(world)
-    assert "thread/resume" not in methods(world)
+        assert exchange(query(dry_run)) == expected(state, reason)
+    assert not starts(world) and not resume_records(world)
 
 
-def test_refusal_order_matches_the_preconditions(world):
-    """Stale run, then rollout, then launch mode, then login, then linger."""
+@pytest.mark.parametrize("command", [
+    ["bash", "-c", "<4087 bytes elided>", "sucoder-codex-remote", "terminal", "3", "codex", "app-server"],
+    ["bash", "-lc", "<5000 bytes elided>"],
+])
+def test_a_terminal_or_nvm_wrapped_launcher_run_is_resumable(world, command):
+    """Operator decision: any launcher-owned private-home run, relaunched headless."""
+    private_json(world.run / "owner.json", dict(world.owner, command=command))
+    assert exchange(query(dry_run=True))["state"] == "would_start"
+    assert exchange(query())["state"] == "starting" and world.unit["starts"] == 1
+
+
+def test_another_projects_unit_is_not_busy(world):
+    world.unit["others"] = [("sucoder-resume@Other_agent.fedcba9876543210.service", "active"),
+                            ("sucoder-resume@Foo_agent.x_agent.fedcba9876543210.service", "active")]
+    assert exchange(query())["state"] == "starting"
+
+
+def test_refusal_order_puts_cheap_checks_first_and_login_last(world):
+    """User manager, unit, run ownership, rollout, project, pending work, busy, then login."""
     (world.linger / world.user).unlink()
-    world.login["value"] = False
-    private_json(world.run / "owner.json", dict(world.owner, private_home=False))
-    world.rollout.unlink()
+    world.unit["load"] = "not-found"
     (world.run.parent / "latest-run").write_text("b" * 32 + "\n")
-    expected = ["uncertain", "missing", "not_server", "not_logged_in", "no_user_manager", "starting"]
-    repairs = [lambda: (world.run.parent / "latest-run").write_text(world.run.name),
-               lambda: world.rollout.write_text("{}\n"),
-               lambda: private_json(world.run / "owner.json", world.owner),
-               lambda: world.login.update(value=True),
-               lambda: (world.linger / world.user).touch()]
-    for state, repair in zip(expected, repairs + [None]):
+    world.rollout.unlink()
+    os.unlink(Path(world.project) / "project.yaml")
+    pending_store(world.run, "goal")
+    world.unit["others"] = [("sucoder-resume@" + PROJECT + ".fedcba9876543210.service", "active")]
+    world.login["value"] = False
+    steps = [("no_user_manager", lambda: (world.linger / world.user).touch()),
+             ("unavailable", lambda: world.unit.update(load="loaded")),
+             ("uncertain", lambda: (world.run.parent / "latest-run").write_text(world.run.name)),
+             ("missing", lambda: world.rollout.write_text("{}\n")),
+             ("missing", lambda: Path(world.project, "project.yaml").write_text("version: 1\n")),
+             ("pending_work", lambda: os.unlink(world.run / "db" / "goals_1.sqlite")),
+             ("busy", lambda: world.unit.update(others=[])),
+             ("not_logged_in", lambda: world.login.update(value=True)),
+             ("starting", None)]
+    for state, repair in steps:
         assert exchange(query())["state"] == state
+        assert not starts(world) or state == "starting"
         if repair:
             repair()
+    assert [call[0] for call in world.calls if call[0] == "login"] == ["login", "login"]
 
 
 def test_unreadable_store_or_corrupt_binding_is_unavailable(world):
@@ -443,14 +649,6 @@ def test_unreadable_store_or_corrupt_binding_is_unavailable(world):
     (world.receipts / "resume").chmod(0o755)
     assert exchange(query())["reason"] == "store"
     assert world.unit["starts"] == 0
-
-
-def test_launch_mode_reads_the_recorded_supervisor_mode():
-    for mode in ("server", "terminal"):
-        command = build_remote_command(["codex"], mode)
-        assert local_resume.launch_mode(elide(command)) == mode
-    assert local_resume.launch_mode(["bash", "-lc", "<9000 bytes elided>"]) is None
-    assert local_resume.launch_mode(None) is None
 
 
 def test_instance_names_hide_the_conversation_and_reject_unsafe_input():
@@ -532,10 +730,10 @@ RECEIPT = {"requested_at": "2026-12-01T18:00:00.123456Z", "unit": "sucoder-resum
     ("busy", 1, "different conversation"),
     ("not_logged_in", 3, "complete the Codex sign-in"),
     ("missing", 3, "missing"),
-    ("uncertain", 3, "no longer matches"),
-    ("not_server", 3, "codex_remote_control: server"),
+    ("uncertain", 3, "reusable run"),
+    ("pending_work", 3, "pause the goal or clear the queue"),
     ("no_user_manager", 3, "loginctl enable-linger"),
-    ("failed", 3, "inspect and reset"),
+    ("failed", 3, "start limit"),
     ("unavailable", 3, "unavailable"),
     ("invalid", 3, "unavailable"),
     ("surprise", 3, "unavailable"),
@@ -676,17 +874,15 @@ def test_client_never_sends_to_an_untrusted_or_refusing_listener(peer, greeting,
 # ----------------------------------------------------------------- the unit half
 
 
-def test_unit_launch_uses_the_ordinary_headless_project_path(tmp_path):
-    argv = local_resume._launch_argv(tmp_path / "resume.yaml", "Foo_agent")
-    assert argv[1] == "-I" and argv[2] == "-c" and "from sucoder.cli import app; app()" in argv[3]
-    assert argv[-5:] == ["--config", str(tmp_path / "resume.yaml"), "project", "Foo", "--private-home"]
+def test_unit_launch_uses_the_headless_project_relaunch(tmp_path):
+    argv = local_resume._launch_argv(tmp_path / "resume.yaml", "Foo_agent", "a" * 32)
+    assert argv[1] == "-I" and argv[2] == "-c" and "resume_relaunch(sys.argv[1:])" in argv[3]
+    assert argv[-3:] == [str(tmp_path / "resume.yaml"), "Foo_agent", "a" * 32]
 
 
-def test_unit_refuses_a_missing_or_mismatched_target(world, tmp_path, monkeypatch, capsys):
+def test_unit_refuses_a_missing_mismatched_or_unsafe_target_before_launching(world, tmp_path, monkeypatch, capsys):
     config = tmp_path / "resume.yaml"
-    config.write_text("human_user: %s\nagent_user: %s\nmirror_root: %s\n"
-                      "agent_launcher: {command: [codex], codex_remote_control: server}\n" % (
-                          world.user, world.user, tmp_path))
+    config.write_text("human_user: %s\nagent_user: %s\nmirror_root: %s\n" % (world.user, world.user, tmp_path))
     instance = local_resume.instance_name(PROJECT, THREAD)
     popen = Mock(side_effect=AssertionError("launched without a valid target"))
     monkeypatch.setattr(local_resume.subprocess, "Popen", popen)
@@ -697,22 +893,134 @@ def test_unit_refuses_a_missing_or_mismatched_target(world, tmp_path, monkeypatc
     private_json(target, dict(entry, thread=OTHER))
     assert local_resume.main(["run", "--config", str(config), instance]) == 2
     private_json(target, entry)
-    terminal = config.read_text().replace("server}", "terminal}")
-    config.write_text(terminal)
-    assert local_resume.main(["run", "--config", str(config), instance]) == 2
+    # The helper repeats the broker's run checks: never a launch that would
+    # start a fresh run or run pending work.
+    for case in ("no-db", "pending-goal"):
+        if case == "no-db":
+            os.rmdir(world.run / "db")
+        else:
+            (world.run / "db").mkdir()
+            pending_store(world.run, "goal")
+        assert local_resume.main(["run", "--config", str(config), instance]) == 2
     for bad in ("Foo_agent." + THREAD, "../x_agent.0123456789abcdef", "Foo_agent:0123456789abcdef", "Foo_agent"):
         assert local_resume.main(["run", "--config", str(config), bad]) == 2
     popen.assert_not_called()
-    assert "codex_remote_control: server" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "uncertain (run)" in err and "pending_work (active_goal)" in err
+
+
+def test_unit_never_loads_pending_work_that_appears_after_the_launch(world, tmp_path, monkeypatch, capsys):
+    """Charter no-turn: the helper checks pending work again just before thread/resume."""
+    instance = local_resume.instance_name(PROJECT, THREAD)
+    exchange(query())
+    monkeypatch.setattr(local_resume, "_launch_argv", lambda *a: ["sleep", "60"])
+    monkeypatch.setattr(local_resume, "_live_servers", lambda scope: [])
+
+    def ready(*args, **kwargs):
+        pending_store(world.run, "queue")
+        return {"local_ready": True}
+
+    monkeypatch.setattr(local_resume.codex_remote_client, "request", ready)
+    monkeypatch.setattr(local_resume, "load_server", Mock(side_effect=AssertionError("loaded pending work")))
+    assert local_resume.run_unit(instance, tmp_path / "unused.yaml") == 1
+    assert "pending_work (queued)" in capsys.readouterr().err
+
+
+DRAINING_TREE = """
+import subprocess, sys, time
+drain = (
+    "import signal, sys, time\\n"
+    "def stop(*_):\\n"
+    "    time.sleep(1.5)\\n"
+    "    open(sys.argv[1], 'w').write('sealed')\\n"
+    "    sys.exit(0)\\n"
+    "signal.signal(signal.SIGTERM, stop)\\n"
+    "time.sleep(60)\\n"
+)
+subprocess.Popen([sys.executable, "-c", drain, sys.argv[1]])
+time.sleep(60)
+"""
+
+
+def test_unit_outlives_the_launchs_orderly_shutdown(tmp_path):
+    """Charter stop: the launcher process may exit at once while its runner still drains.
+
+    The direct child dies on SIGTERM, as the launcher's Python process does in
+    subprocess launch mode, while a process of its group keeps draining. The
+    helper returns only after the whole group is gone, and a requested stop is
+    a success.
+    """
+    import signal
+    import sys
+    import time
+    marker = tmp_path / "sealed"
+    child = subprocess.Popen([sys.executable, "-c", DRAINING_TREE, str(marker)], start_new_session=True)
+    time.sleep(1)
+    started = time.monotonic()
+    os.killpg(child.pid, signal.SIGTERM)
+    assert local_resume._finish(child, [signal.SIGTERM], seconds=20) == 0
+    assert marker.read_text() == "sealed" and time.monotonic() - started >= 1.4
+    with pytest.raises(ProcessLookupError):
+        os.killpg(child.pid, 0)
+
+
+def test_headless_relaunch_reuses_only_the_recorded_run_and_creates_no_project(tmp_path, monkeypatch, capsys):
+    from sucoder import project_cli
+    user = pwd.getpwuid(os.getuid()).pw_name
+    config = tmp_path / "resume.yaml"
+    config.write_text("human_user: %s\nagent_user: %s\nmirror_root: %s\n"
+                      "agent_launcher: {command: [codex], codex_remote_control: terminal, launch_mode: subprocess}\n"
+                      % (user, user, tmp_path))
+    monkeypatch.setattr(project_cli, "_project_root", lambda _user: tmp_path / "projects")
+    monkeypatch.setattr(project_cli, "run_startup_checks", lambda *a, **k: None)
+    assert project_cli.resume_relaunch([str(config), "Example_agent", "a" * 32]) == 1
+    assert "No project to resume" in capsys.readouterr().err and not (tmp_path / "projects").exists()
+    assert project_cli.resume_relaunch([str(config), "Example", "a" * 32]) == 2
+    project_cli.open_project(tmp_path / "projects", "Example")
+    seen = {}
+
+    def launch(self, ctx, **kwargs):
+        seen.update(kwargs, launcher=ctx.settings.agent_launcher)
+        return 0
+
+    monkeypatch.setattr(project_cli, "_attach_project", lambda *a, **k: None)
+    monkeypatch.setattr(project_cli.MirrorManager, "launch_agent", launch)
+    assert project_cli.resume_relaunch([str(config), "Example_agent", "a" * 32]) == 0
+    assert seen["codex_state_require_run"] == "a" * 32 and seen["codex_state_unattended"] is True
+    assert seen["project_private_home"] is True
+    assert seen["launcher"].codex_remote_control == "server" and seen["launcher"].launch_mode == "exec"
+
+
+def test_runner_command_and_runner_refuse_any_other_run(tmp_path, monkeypatch):
+    """--require-run: the runner reuses exactly that run or starts nothing."""
+    from sucoder import codex_state, codex_state_runner as runner
+    argv = codex_state.runner_command("runner.py", "f" * 64, ["codex"], durable_root="/d", checkpoint_minutes=10,
+                                      checkpoint_timeout_seconds=30, private_home=True, unattended=True,
+                                      require_run="a" * 32)
+    assert argv[argv.index("--require-run") + 1] == "a" * 32 and "--unattended" in argv
+    with pytest.raises(ValueError):
+        codex_state.runner_command("runner.py", "f" * 64, ["codex"], durable_root="/d", checkpoint_minutes=10,
+                                   checkpoint_timeout_seconds=30, fresh=True, require_run="a" * 32)
+    local = tmp_path / "local"
+    local.mkdir(mode=0o700)
+    monkeypatch.setenv("SUCODER_LOCAL_ROOT", str(local))
+    durable = tmp_path / "durable"
+    durable.mkdir(mode=0o700)
+    code = runner.main(["--scope", "f" * 64, "--durable-root", str(durable), "--private-home",
+                        "--require-run", "a" * 32, "--", "true"])
+    assert code == 70
+    scope_dir = local / "state" / "codex" / ("f" * 64)
+    assert sorted(p.name for p in scope_dir.iterdir()) == ["startup.lock"]
 
 
 # ----------------------------------------------------------------- installed Codex, FakeModel
 
 
-def _start_app_server(binary, model, home, cwd, sock):
+def _start_app_server(binary, model, home, cwd, sock, stores):
     from tests.codex_app_server import model_options
 
-    proc = subprocess.Popen([binary, *model_options(model.port), "app-server", "--listen", "unix://" + str(sock)],
+    proc = subprocess.Popen([binary, *model_options(model.port, stores), "app-server", "--listen",
+                             "unix://" + str(sock)],
                             env=home.env(), cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(300):
         if sock.is_socket() or proc.poll() is not None:
@@ -724,7 +1032,7 @@ def _start_app_server(binary, model, home, cwd, sock):
 
 
 def record_observations(test, *, loaded_thread_matches, unit_starts, model_requests, new_rollout_lines,
-                        expected_starts):
+                        expected_starts, expect_loaded=True):
     """Print what resume did, measured outside the broker, then assert it.
 
     The line appears in pytest's captured output (``-rA`` in the privileged
@@ -733,67 +1041,58 @@ def record_observations(test, *, loaded_thread_matches, unit_starts, model_reque
     print("RESUME-OBSERVATIONS %s: loaded_thread_matches_receipt=%s owned_unit_starts=%d "
           "model_requests_from_resume=%d new_rollout_lines=%d"
           % (test, loaded_thread_matches, unit_starts, model_requests, new_rollout_lines))
-    assert (loaded_thread_matches, unit_starts, model_requests, new_rollout_lines) == (True, expected_starts, 0, 0)
+    assert (loaded_thread_matches, unit_starts, model_requests, new_rollout_lines) == (
+        expect_loaded, expected_starts, 0, 0)
 
 
 def _rollout_records(paths):
     return {path: path.read_bytes().count(b"\n") for path in paths}
 
 
-def test_real_idle_server_loads_the_conversation_without_a_turn(tmp_path, monkeypatch):
-    """Provider-free: an idle owned server takes the receipt's conversation and no turn starts."""
-    import time
-    from tests.codex_app_server import FakeModel, Home, codex_path
+def real_world(tmp_path, monkeypatch, model, pending=None):
+    """A launcher-owned private-home run whose real Codex stores hold one finished conversation.
 
-    binary = codex_path()
-    if not binary:
-        pytest.skip("requires installed Codex")
-    from sucoder import project_cli
-    from sucoder.config import AgentLauncher
+    ``pending`` leaves an active goal or a queued item in the run's stores.
+    """
+    from tests.codex_app_server import AppServer, Home
 
-    w = project_world(tmp_path, monkeypatch, thread=THREAD)
-    home = Home(w.run, codex_home=w.run / "home", trusted=[Path(w.project)])
-    w.run.chmod(0o700)
-    systemctl = Mock(side_effect=AssertionError("an idle live server must not start a unit"))
-    monkeypatch.setattr(local_resume, "systemctl", systemctl)
-    monkeypatch.setattr(codex_remote_client, "login_status", Mock(side_effect=AssertionError("login checked")))
-    with FakeModel("first answer") as model, tempfile.TemporaryDirectory(prefix="rx-") as sockets:
-        first = _start_app_server(binary, model, home, w.project, Path(sockets) / "a.sock")
-        try:
-            rpc = local_messages.RPC(str(Path(sockets) / "a.sock"), timeout=30)
-            try:
-                tid = rpc.call("thread/start", {"cwd": w.project})["thread"]["id"]
-                before = model.count()
-                rpc.call("turn/start", {"threadId": tid, "input": [{"type": "text", "text": "hello",
-                                                                       "text_elements": []}]})
-                model.wait_for_requests(before, 1, timeout=20)
-                for _ in range(200):
-                    status = rpc.call("thread/read", {"threadId": tid, "includeTurns": False})["thread"]["status"]
-                    if status["type"] == "idle":
-                        break
-                    time.sleep(0.05)
-            finally:
-                rpc.close()
-        finally:
-            first.terminate()
-            first.wait(10)
-        broker._save_receipt(ID, dict(w.record, local_codex=dict(w.record["local_codex"], thread=tid)))
-        private_json(w.run / "owner.json", {"private_home": True, "command": SERVER_COMMAND,
-                                            "durable_root": str(tmp_path / "durable")})
-        (w.run.parent / "latest-run").write_text(w.run.name + "\n")
-        sock = Path(sockets) / "b.sock"
-        second = _start_app_server(binary, model, home, w.project, sock)
+    w = project_world(tmp_path, monkeypatch)
+    w.owner = owned_run(w.run, w.scope, str(tmp_path / "durable"))
+    w.home = Home(w.run, codex_home=w.run / "home", trusted=[Path(w.project)])
+    w.stores = w.run / "db"
+    with AppServer(w.home, model, Path(w.project), sqlite_home=w.stores, label="first") as server:
+        w.thread = server.thread_start(Path(w.project))
+        assert server.turn(w.thread, "first turn").ok
+        if pending == "goal":
+            assert server.goal_set(w.thread, "keep working")["goal"]["status"] == "active"
+        server.stop()
+        if pending == "queue":
+            queued = server.queue_message(w.thread, "queued while stopped")
+            assert queued.returncode == 0, queued.stderr
+    broker._save_receipt(ID, dict(w.record, local_codex=dict(w.record["local_codex"], thread=w.thread)))
+    w.login = Mock(return_value=True)
+    monkeypatch.setattr(codex_remote_client, "login_status", w.login)
+    w.systemctl = Mock(side_effect=AssertionError("resume must not start a unit here"))
+    monkeypatch.setattr(local_resume, "systemctl", w.systemctl)
+    # No user manager here: an idle-server load needs none.
+    monkeypatch.setattr(local_resume, "USER_RUNTIME", tmp_path / "no-user-runtime")
+    return w
+
+
+@contextmanager
+def idle_server(binary, model, w):
+    """The project's owned server of the same run, with nothing loaded."""
+    with tempfile.TemporaryDirectory(prefix="rx-") as sockets:
+        sock = Path(sockets) / "server.sock"
+        proc = _start_app_server(binary, model, w.home, w.project, sock, w.stores)
         try:
             probe = local_messages.RPC(str(sock))
             installation = probe.call("remoteControl/status/read")["installationId"]
             probe.close()
             private_json(w.run / "remote.json", {
-                "node": socket.gethostname(), "run": str(w.run), "pid": second.pid,
-                "start": local_messages.process_start(second.pid), "socket": str(sock),
+                "node": socket.gethostname(), "run": str(w.run), "pid": proc.pid,
+                "start": local_messages.process_start(proc.pid), "socket": str(sock),
                 "installation_id": installation})
-            rollouts = home.rollouts(tid)
-            assert len(rollouts) == 1
-            before_records, before_requests = _rollout_records(rollouts), model.count()
 
             def loaded():
                 client = local_messages.RPC(str(sock))
@@ -802,27 +1101,98 @@ def test_real_idle_server_loads_the_conversation_without_a_turn(tmp_path, monkey
                 finally:
                     client.close()
 
+            yield loaded
+        finally:
+            proc.terminate()
+            proc.wait(10)
+
+
+def test_real_idle_server_loads_the_conversation_without_a_turn(tmp_path, monkeypatch):
+    """Provider-free: an idle owned server takes the receipt's conversation and no turn starts."""
+    import time
+    from tests.codex_app_server import FakeModel, codex_path
+
+    binary = codex_path()
+    if not binary:
+        pytest.skip("requires installed Codex")
+    from sucoder import project_cli
+    from sucoder.config import AgentLauncher
+
+    with FakeModel("first answer") as model:
+        w = real_world(tmp_path, monkeypatch, model)
+        with idle_server(binary, model, w) as loaded:
+            rollouts = w.home.rollouts(w.thread)
+            assert len(rollouts) == 1
+            before_records, before_requests = _rollout_records(rollouts), model.count()
             assert loaded() == []
             assert exchange(query(dry_run=True))["state"] == "would_load" and loaded() == []
             response = exchange(query())
             assert response["state"] == "live" and response["project"] == PROJECT
-            assert tid not in json.dumps(response)
+            assert w.thread not in json.dumps(response)
             time.sleep(1)
             assert exchange(query()) == response
             # Independently of the broker: a new connection lists the thread.
-            after_records = _rollout_records(home.rollouts(tid))
+            after_records = _rollout_records(w.home.rollouts(w.thread))
             record_observations(
-                "idle-server", loaded_thread_matches=loaded() == [tid], unit_starts=systemctl.call_count,
+                "idle-server", loaded_thread_matches=loaded() == [w.thread], unit_starts=w.systemctl.call_count,
                 model_requests=model.count() - before_requests, expected_starts=0,
                 new_rollout_lines=sum(after_records.values()) - sum(before_records.values()))
-            assert after_records.keys() == before_records.keys()
+            assert after_records.keys() == before_records.keys() and w.login.call_count == 2
             # The operator's existing attach path finds the same server.
             monkeypatch.setattr("sys.stdin", io.StringIO())
-            scope_dir = w.run.parent
-            assert project_cli._attach_project(None, AgentLauncher(), binary, scope_dir, w.project, {}) == 0
-        finally:
-            second.terminate()
-            second.wait(10)
+            assert project_cli._attach_project(None, AgentLauncher(), binary, w.run.parent, w.project, {}) == 0
+
+
+@pytest.mark.parametrize("pending, reason", [("goal", "active_goal"), ("queue", "queued")])
+def test_real_pending_work_is_refused_before_any_load(pending, reason, tmp_path, monkeypatch):
+    """Provider-free no-turn: loading would run the goal or the queued item, so resume refuses.
+
+    Both the idle-server load and the start path refuse before placement, and
+    the model sees no request while the idle server runs.
+    """
+    import time
+    from tests.codex_app_server import FakeModel, codex_path
+
+    binary = codex_path()
+    if not binary:
+        pytest.skip("requires installed Codex")
+    with FakeModel("pending answer") as model:
+        w = real_world(tmp_path, monkeypatch, model, pending)
+        refused = {"state": "pending_work", "id": ID, "project": PROJECT, "receipt": None, "reason": reason}
+        records = _rollout_records(w.home.rollouts(w.thread))
+        with idle_server(binary, model, w) as loaded:
+            before = model.count()
+            for dry_run in (True, False):
+                assert exchange(query(dry_run)) == refused
+            time.sleep(2)
+            record_observations(
+                "pending-" + pending, loaded_thread_matches=w.thread in loaded(), unit_starts=0,
+                model_requests=model.count() - before, expected_starts=0, expect_loaded=False,
+                new_rollout_lines=sum(_rollout_records(w.home.rollouts(w.thread)).values()) - sum(records.values()))
+        # No live server: the start path refuses before any unit.
+        (w.run / "remote.json").unlink()
+        with tempfile.TemporaryDirectory(prefix="rs-") as short:
+            runtime = Path(short) / "run" / str(os.getuid()) / "systemd"
+            runtime.mkdir(parents=True)
+            (Path(short) / "linger").mkdir()
+            (Path(short) / "linger" / w.user).touch()
+            monkeypatch.setattr(local_resume, "USER_RUNTIME", Path(short) / "run")
+            monkeypatch.setattr(local_resume, "LINGER", Path(short) / "linger")
+            shown = []
+
+            def systemctl(*args):
+                shown.append(args[0])
+                if args[0] == "show":
+                    return subprocess.CompletedProcess(args, 0, "LoadState=loaded\nActiveState=inactive\nResult=success\n", "")
+                raise AssertionError("pending work must refuse before " + args[0])
+
+            monkeypatch.setattr(local_resume, "systemctl", systemctl)
+            with socket.socket(socket.AF_UNIX) as manager:
+                manager.bind(str(runtime / "private"))
+                for dry_run in (True, False):
+                    assert exchange(query(dry_run)) == refused
+            assert shown == ["show", "show"] and w.login.call_count == 0
+        assert not (w.receipts / "resume").exists()
 
 
 # Relocate the passwd home lookups as test_project_cli does, so no project or
@@ -835,6 +1205,18 @@ project_cli.MirrorManager._agent_home_directory = lambda self: Path.home()
 project_cli._CODEX_SYSTEM_CONFIG = Path.home() / "no-system-config.toml"
 cli.run_startup_checks = lambda *args, **kwargs: None
 cli.app()
+"""
+
+# The unit's relaunch, with the same relocation.
+RELAUNCH_BOOTSTRAP = """
+import sys
+from pathlib import Path
+from sucoder import project_cli
+project_cli._project_root = lambda user: Path.home() / "projects"
+project_cli.MirrorManager._agent_home_directory = lambda self: Path.home()
+project_cli._CODEX_SYSTEM_CONFIG = Path.home() / "no-system-config.toml"
+project_cli.run_startup_checks = lambda *args, **kwargs: None
+sys.exit(project_cli.resume_relaunch(sys.argv[1:]))
 """
 
 # A scripted login stands in for the operator's interactive sign-in.
@@ -872,12 +1254,18 @@ def headless_project(tmp_path, model):
     import sys
     binary.write_text(CODEX_WRAPPER.format(python=sys.executable, codex=shutil.which("codex")))
     binary.chmod(0o755)
+    base = {"human_user": user, "agent_user": user, "agent_group": user, "mirror_root": str(tmp_path / "mirrors"),
+            "log_dir": str(home / "logs")}
+    launcher = {"command": [str(binary)], "needs_yolo": False, "accepts_inline_prompt": False}
+    # The operator's earlier headless launch.
+    operator = tmp_path / "operator.yaml"
+    operator.write_text(yaml.safe_dump(dict(base, agent_launcher=dict(
+        launcher, codex_remote_control="server", launch_mode="exec"))))
+    # The documented resume config: the agent's ordinary launcher settings, in
+    # terminal mode with the default (subprocess) launch mode. Resume forces
+    # the relaunch headless regardless.
     cfg = tmp_path / "resume.yaml"
-    cfg.write_text(yaml.safe_dump({
-        "human_user": user, "agent_user": user, "agent_group": user, "mirror_root": str(tmp_path / "mirrors"),
-        "log_dir": str(home / "logs"),
-        "agent_launcher": {"command": [str(binary)], "codex_remote_control": "server", "launch_mode": "exec",
-                           "needs_yolo": False, "accepts_inline_prompt": False}}))
+    cfg.write_text(yaml.safe_dump(dict(base, agent_launcher=dict(launcher, codex_remote_control="terminal"))))
     account = home / ".codex"
     account.mkdir()
     (account / "config.toml").write_text(
@@ -886,7 +1274,7 @@ def headless_project(tmp_path, model):
         f'[model_providers.offline]\nname="offline"\nbase_url="http://127.0.0.1:{model.port}"\nwire_api="responses"\n')
     env = {"PATH": os.environ["PATH"], "HOME": str(home), "NO_PROXY": "127.0.0.1", "LANG": "C.UTF-8"}
     state = project_cli.project_state_root(home)
-    launch = child_python.argv(PROJECT_BOOTSTRAP, "--config", str(cfg), "project", "Example")
+    launch = child_python.argv(PROJECT_BOOTSTRAP, "--config", str(operator), "project", "Example")
     with (tmp_path / "first.log").open("w+") as log:
         proc = subprocess.Popen(launch, env=dict(env, CODEX_HOME=str(account)), stdin=subprocess.DEVNULL,
                                 stdout=log, stderr=log, start_new_session=True)
@@ -923,7 +1311,7 @@ def headless_project(tmp_path, model):
                 proc.wait(5)
     owner = json.loads((run / "owner.json").read_text())
     return SimpleNamespace(user=user, home=home, project=project, binary=binary, cfg=cfg, env=env, state=state,
-                           run=run, thread=tid, owner=owner, launch_prefix=child_python.argv(PROJECT_BOOTSTRAP))
+                           run=run, thread=tid, owner=owner, launch_prefix=child_python.argv(RELAUNCH_BOOTSTRAP))
 
 
 @pytest.mark.timeout(400)
@@ -944,7 +1332,7 @@ def test_unit_helper_resumes_the_exact_conversation_headless(tmp_path, monkeypat
 
     with FakeModel("answer") as model:
         p = headless_project(tmp_path, model)
-        assert p.owner["private_home"] is True and local_resume.launch_mode(p.owner["command"]) == "server"
+        assert p.owner["private_home"] is True
         scope = scope_id("local", p.user, str(p.project))
         assert p.run.parent.name == scope
         monkeypatch.setattr(broker, "_project_scope", lambda name: (
@@ -962,9 +1350,9 @@ def test_unit_helper_resumes_the_exact_conversation_headless(tmp_path, monkeypat
                             "durable": p.owner["durable_root"]}})
         with tempfile.TemporaryDirectory(prefix="rs-") as short:
             runtime = Path(short) / "run" / str(os.getuid())
-            runtime.mkdir(parents=True)
+            (runtime / "systemd").mkdir(parents=True)
             bus = socket.socket(socket.AF_UNIX)
-            bus.bind(str(runtime / "bus"))
+            bus.bind(str(runtime / "systemd" / "private"))
             (Path(short) / "linger").mkdir()
             (Path(short) / "linger" / p.user).touch()
             monkeypatch.setattr(local_resume, "USER_RUNTIME", runtime.parent)
@@ -980,8 +1368,7 @@ broker._project_scope = lambda name: (scope_id("local", {p.user!r}, str(home / "
                                       str(home / "projects" / name))
 local_messages.project_state_root = lambda _home: Path({str(p.state)!r})
 local_messages._TMP = Path({str(tmp_path / "no-temporary-roots")!r})
-local_resume._launch_argv = lambda config, project: {p.launch_prefix!r} + [
-    "--config", str(config), "project", project[:-len("_agent")], "--private-home"]
+local_resume._launch_argv = lambda config, project, run_id: {p.launch_prefix!r} + [str(config), project, run_id]
 sys.exit(local_resume.main(sys.argv[1:]))
 """
             unit = {"proc": None, "starts": 0}
@@ -992,7 +1379,10 @@ sys.exit(local_resume.main(sys.argv[1:]))
                 if args[0] == "show":
                     active = ("inactive" if proc is None else "active" if proc.poll() is None
                               else "inactive" if proc.returncode == 0 else "failed")
-                    return subprocess.CompletedProcess(args, 0, "LoadState=loaded\nActiveState=%s\n" % active, "")
+                    return subprocess.CompletedProcess(args, 0, "LoadState=loaded\nActiveState=%s\nResult=success\n"
+                                                       % active, "")
+                if args[0] == "list-units":
+                    return subprocess.CompletedProcess(args, 0, "", "")
                 unit["starts"] += 1
                 instance = args[-1][len("sucoder-resume@"):-len(".service")]
                 unit["proc"] = subprocess.Popen(
@@ -1042,17 +1432,24 @@ sys.exit(local_resume.main(sys.argv[1:]))
                     "unit-helper", loaded_thread_matches=loaded == [p.thread], unit_starts=unit["starts"],
                     model_requests=model.count() - requests, expected_starts=1,
                     new_rollout_lines=rollout[0].read_bytes().count(b"\n") - records)
+                # Headless whatever the resume config says: server mode, no
+                # terminal, unattended, the same run reused in place.
                 owner = json.loads((p.run / "owner.json").read_text())
                 assert owner["reused_run"] is True and owner["terminal"] == "none"
-                assert local_resume.launch_mode(owner["command"]) == "server"
+                assert owner["command"][3:5] == ["sucoder-codex-remote", "server"]
+                runner_argv = Path("/proc/%d/cmdline" % owner["runner_pid"]).read_bytes().split(b"\0")
+                assert b"--unattended" in runner_argv and b"--private-home" in runner_argv
+                assert runner_argv[runner_argv.index(b"--require-run") + 1] == p.run.name.encode()
                 # The operator's attach path finds the resumed server.
                 monkeypatch.setattr("sys.stdin", io.StringIO())
                 assert project_cli._attach_project(None, AgentLauncher(), str(p.binary), p.run.parent,
                                                    p.project, {}) == 0
                 assert exchange_example(query()) == response and unit["starts"] == 1
                 # systemd's KillMode=mixed stop: SIGTERM to the helper only.
+                # The helper waits for the runner's final checkpoint, and a
+                # requested stop exits 0.
                 unit["proc"].send_signal(signal.SIGTERM)
-                assert unit["proc"].wait(timeout=90) == 0
+                assert unit["proc"].wait(timeout=150) == 0
                 assert process_start(owned["pid"]) != owned["start"]
                 assert json.loads((p.run / "status.json").read_text())["last_generation"]["class"] == "sealed"
             finally:
@@ -1191,8 +1588,8 @@ def _as(account, argv, *, env=None, check=False, timeout=120, **kwargs):
 
 def _user_systemctl(account, *args):
     runtime = "/run/user/%d" % account.pw_uid
-    return _as(account, ["systemctl", "--user", *args],
-               env={"XDG_RUNTIME_DIR": runtime, "DBUS_SESSION_BUS_ADDRESS": "unix:path=" + runtime + "/bus"})
+    # systemd/private reaches the manager without dbus-user-session.
+    return _as(account, ["systemctl", "--user", *args], env={"XDG_RUNTIME_DIR": runtime})
 
 
 def _unit_text(name, replacements):
@@ -1257,16 +1654,19 @@ def test_root_resume_through_systemd_brings_back_the_exact_conversation(tmp_path
     for path in (whome / "mirrors", whome / "logs", whome / ".codex"):
         path.mkdir(mode=0o700, exist_ok=True)
         os.chown(path, worker.pw_uid, worker.pw_gid)
-    launcher = {"command": [str(wrapper)], "codex_remote_control": "server", "launch_mode": "exec",
-                "needs_yolo": False, "accepts_inline_prompt": False}
-    resume_cfg, caller_cfg = etc / "resume.yaml", etc / "caller.yaml"
-    resume_cfg.write_text(yaml.safe_dump({
-        "human_user": caller.pw_name, "agent_user": worker.pw_name, "agent_group": group[worker.pw_name],
-        "mirror_root": str(whome / "mirrors"), "log_dir": str(whome / "logs"), "agent_launcher": launcher}))
+    launcher = {"command": [str(wrapper)], "needs_yolo": False, "accepts_inline_prompt": False}
+    base = {"human_user": caller.pw_name, "agent_user": worker.pw_name, "agent_group": group[worker.pw_name],
+            "mirror_root": str(whome / "mirrors"), "log_dir": str(whome / "logs")}
+    operator_cfg, resume_cfg, caller_cfg = etc / "operator.yaml", etc / "resume.yaml", etc / "caller.yaml"
+    # The operator's earlier headless launch, then the documented resume
+    # config: terminal mode and the default launch mode, made headless by resume.
+    operator_cfg.write_text(yaml.safe_dump(dict(base, agent_launcher=dict(
+        launcher, codex_remote_control="server", launch_mode="exec"))))
+    resume_cfg.write_text(yaml.safe_dump(dict(base, agent_launcher=dict(launcher, codex_remote_control="terminal"))))
     caller_cfg.write_text(yaml.safe_dump({
         "human_user": caller.pw_name, "agent_user": worker.pw_name, "agent_group": group[worker.pw_name],
         "mirror_root": "/tmp"}))
-    for path in (resume_cfg, caller_cfg):
+    for path in (operator_cfg, resume_cfg, caller_cfg):
         path.chmod(0o644)
     _as(worker, [python, "-I", "-c", "from pathlib import Path\nfrom sucoder.project_workspace import open_project\n"
                  "open_project(Path.home() / 'projects', 'Example')"], check=True)
@@ -1334,7 +1734,7 @@ def test_root_resume_through_systemd_brings_back_the_exact_conversation(tmp_path
             # 1. The operator's earlier headless launch holds one conversation,
             #    which the caller messages through the broker.
             log = (tmp_path / "first.log").open("w+")
-            first = subprocess.Popen([str(sucoder_bin), "--config", str(resume_cfg), "project", "Example"],
+            first = subprocess.Popen([str(sucoder_bin), "--config", str(operator_cfg), "project", "Example"],
                                      user=worker.pw_uid, group=worker.pw_gid, extra_groups=[], cwd=whome,
                                      env={"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(whome),
                                           "LANG": "C.UTF-8", "NO_PROXY": "127.0.0.1"},
@@ -1445,10 +1845,13 @@ def test_root_resume_through_systemd_brings_back_the_exact_conversation(tmp_path
             # 8. The operator's attach path finds the resumed server.
             attach = _as(worker, [sucoder_bin, "--config", resume_cfg, "project", "Example"], timeout=60)
             assert attach.returncode == 0 and "Project server already running" in attach.stdout, attach
-            # 9. Stopping the unit stops the server through the runner.
+            # 9. Stopping the unit stops the server through the runner, which
+            #    seals its final generation, and the unit ends successfully.
             assert _user_systemctl(worker, "stop", "--", unit).returncode == 0
             assert process_start(owned["pid"]) != owned["start"]
             assert json.loads((run / "status.json").read_text())["last_generation"]["class"] == "sealed"
+            ended = _user_systemctl(worker, "show", "--property=ActiveState,Result", "--", unit).stdout
+            assert "ActiveState=inactive" in ended and "Result=success" in ended, ended
     finally:
         if first is not None and first.poll() is None:
             os.killpg(first.pid, signal.SIGKILL)

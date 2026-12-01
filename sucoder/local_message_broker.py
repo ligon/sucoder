@@ -87,7 +87,9 @@ def _receipt_id():
         raise PermissionError("Broker receipts require private service state")
     for _ in range(8):
         msg_id = new_message_id()
-        if not (RECEIPTS / (msg_id + ".json")).exists():
+        # Never reuse an ID that still has a resume receipt (issue 166).
+        if not any(path.exists() for path in (RECEIPTS / (msg_id + ".json"),
+                                              RECEIPTS / "resume" / "receipts" / (msg_id + ".json"))):
             return msg_id
     raise OSError("Could not allocate a message ID")
 
@@ -324,13 +326,14 @@ def peek_delegated_reply(msg_id):
 
 # Resume exit codes: 0 only when the receipt's conversation is verified loaded;
 # 1 not found or busy (like peek --reply local: and replies.EXIT_AMBIGUOUS);
-# 4 something is pending, so replay the same ID (like replies.EXIT_NO_ANSWER);
-# 3 everything else: denied, unavailable, failed, and each refusal made before
-# anything was placed. Invalid CLI arguments exit 2 before any request.
+# 4 something is pending, so replay the same ID (like replies.EXIT_NO_ANSWER),
+# including a successful dry run; 3 everything else: denied, unavailable, a
+# start-limited unit, and each refusal made before anything was placed.
+# Invalid CLI arguments exit 2 before any request.
 RESUME_EXIT = {"live": 0, "not_found": 1, "busy": 1, "starting": 4, "launch_unknown": 4,
                "would_load": 4, "would_start": 4}
 RESUME_STATES = frozenset([*RESUME_EXIT, "denied", "invalid", "unavailable", "failed", "not_logged_in",
-                           "missing", "uncertain", "not_server", "no_user_manager"])
+                           "missing", "uncertain", "pending_work", "no_user_manager"])
 _REASON = re.compile(r"[a-z_]{1,32}")
 _REQUESTED_AT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]{8,15}Z")
 _UNIT = re.compile(r"sucoder-resume@[A-Za-z0-9][A-Za-z0-9_.-]{0,127}_agent\.[0-9a-f]{16}\.service")
@@ -342,18 +345,19 @@ _RESUME_TEXT = {
     "would_load": "would load the conversation of {id} into the running local:{project} server",
     "would_start": "would start local:{project} and load the conversation of {id}",
     "not_found": "Local message receipt not found.",
-    "busy": "Local Codex resume refused: local:{project} has a different conversation loaded.",
+    "busy": "Local Codex resume refused: local:{project} has a different conversation loaded or starting.",
     "not_logged_in": "Local Codex resume refused: the private Codex home of local:{project} is not signed in. "
                      "The operator must open the project once in a terminal (sucoder project NAME) and "
                      "complete the Codex sign-in.",
     "missing": "Local Codex resume refused: the conversation of {id} is missing from local:{project} ({reason}).",
-    "uncertain": "Local Codex resume refused: the {reason} recorded for {id} no longer matches local:{project}.",
-    "not_server": "Local Codex resume refused: local:{project} was not last launched as a headless server "
-                  "(agent_launcher.codex_remote_control: server).",
+    "uncertain": "Local Codex resume refused: the {reason} recorded for {id} is not local:{project}'s own "
+                 "reusable run.",
+    "pending_work": "Local Codex resume refused: local:{project} holds pending work ({reason}) that loading would "
+                    "run. The operator must pause the goal or clear the queue in Codex first.",
     "no_user_manager": "Local Codex resume unavailable: the agent account has no systemd user manager. "
                        "The operator must enable linger for it (loginctl enable-linger AGENT).",
-    "failed": "Local Codex resume unavailable: the last resume unit for local:{project} failed. "
-              "Ask the operator to inspect and reset it ({unit}).",
+    "failed": "Local Codex resume unavailable: the resume unit for local:{project} failed repeatedly and hit "
+              "systemd's start limit. Ask the operator to inspect and reset it ({unit}).",
     "denied": "Local Codex resume unavailable: caller UID is not allowed by the local message broker.",
 }
 _UNAVAILABLE_TEXT = {
@@ -375,6 +379,9 @@ def _resume_view(msg_id, response):
         at, unit = receipt.get("requested_at"), receipt.get("unit")
         if isinstance(at, str) and _REQUESTED_AT.fullmatch(at) and isinstance(unit, str) and _UNIT.fullmatch(unit):
             view["receipt"] = {"requested_at": at, "unit": unit}
+    started = response.get("started_at")
+    if isinstance(started, str) and _REQUESTED_AT.fullmatch(started):
+        view["started_at"] = started
     if not known:
         reason = "response"
     if isinstance(reason, str) and _REASON.fullmatch(reason):
