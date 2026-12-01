@@ -3838,6 +3838,7 @@ class MirrorManager:
         project_private_home: bool = False,
         replace_job: Optional[int] = None,
         detached: bool = False,
+        codex_state_require_run: Optional[str] = None,
     ) -> int:
         """Launch the configured agent command within the mirror working tree.
 
@@ -4024,6 +4025,10 @@ class MirrorManager:
             if state is None or not state.remote_control or ctx.is_remote:
                 raise MirrorError("A private project home requires a local managed Codex remote-control launch.")
             state = replace(state, temporary_local_root=False)
+        if codex_state_require_run is not None:
+            if not project_private_home:
+                raise MirrorError("Reusing one recorded run requires a private project home.")
+            state = replace(state, require_run=codex_state_require_run)
         self._log_codex_state_placement(ctx, state)
         # What a renewal must know to replace this managed owner with its
         # own history: the command and model as this launch received them
@@ -4220,6 +4225,7 @@ class MirrorManager:
                 remote_helper=remote_helper, project_login=project_login,
                 publish_run=state.remote_control,
                 python=self._target_python(ctx),
+                require_run=state.require_run,
             )
 
         # The Codex attention hooks' record key (not a secret): an argv

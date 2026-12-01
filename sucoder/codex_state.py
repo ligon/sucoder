@@ -51,6 +51,7 @@ class CodexStateLaunch:
     unattended: bool = False        # no client attached: sealed-only restore, pending work refuses
     temporary_local_root: bool = False  # remote control without a local-tier clone
     remote_control: bool = False        # private installation identity as well as SQLite
+    require_run: Optional[str] = None   # reuse exactly this run in place, or refuse (resume relaunch)
 
     @property
     def selection(self) -> Optional[str]:
@@ -205,6 +206,7 @@ def runner_command(
     remote_helper: Optional[str] = None,
     publish_run: bool = False,
     python: str = "python3",
+    require_run: Optional[str] = None,
 ) -> List[str]:
     """The outermost command: the staged runner owning everything after ``--``.
 
@@ -225,6 +227,8 @@ def runner_command(
     """
     if restore is not None and fresh:
         raise ValueError("restore and fresh are mutually exclusive")
+    if require_run is not None and (restore is not None or fresh or not RUN_ID.fullmatch(require_run)):
+        raise ValueError("require_run takes a run ID and excludes restore and fresh")
     if app_server is not None and sum(PLACEHOLDER in arg for arg in app_server) != 1:
         raise ValueError("the app-server command must carry the sqlite_home placeholder exactly once")
     argv = [
@@ -241,6 +245,8 @@ def runner_command(
         argv += ["--restore", validate_restore_selector(restore)]
     elif fresh:
         argv.append("--fresh")
+    if require_run is not None:
+        argv += ["--require-run", require_run]
     if unattended:
         argv.append("--unattended")
     if temporary_local_root:
