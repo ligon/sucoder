@@ -1472,6 +1472,7 @@ Admission is unchanged: the broker's single caller UID and its =--project= allow
 cd "$HOME"
 sucoder --no-agent-sudo resume local:01234567 --dry-run
 sucoder --no-agent-sudo resume local:01234567 --json
+sucoder --no-agent-sudo resume local:01234567 --retry
 #+end_src
 
 The outcome depends on the project's owned server:
@@ -1479,27 +1480,29 @@ The outcome depends on the project's owned server:
 - The conversation is already loaded: =live=, and nothing is started.
 - The server runs with no conversation loaded, the normal state in server mode: after the same checks as a start (below, except the user manager), the broker loads the receipt's conversation into it and answers =live=, without starting a unit.
 - The server has a different conversation loaded, or another conversation's resume unit for the project is starting or running: =busy=.
-- No server runs: the broker checks the preconditions below, writes a resume receipt and starts the agent's =sucoder-resume@= user unit, then answers =starting=.
+- No server runs: the broker checks the preconditions below, writes a resume receipt, records the start attempt and starts the agent's =sucoder-resume@= user unit, then answers =starting=.
   Repeat the same request, with the same ID, until it answers =live=.
   A repeat while the unit is starting or running never starts a second one.
-  After the unit has ended, cleanly or failed, a new request starts it again.
+- Once a receipt has a recorded start, a plain request never starts the unit again, because it cannot tell a replay from a new request and an inactive unit does not prove that the start never happened.
+  If that unit has failed it answers =failed=, and if it has ended it answers =stopped=, both with reason =retry=.
+  Only =--retry= starts it again, clearing a failed unit first; a retry while the unit starts or runs still starts nothing.
 
 | Exit | States | Meaning |
 |------+--------+---------|
 | 0 | =live= | The receipt's conversation is loaded on a live owned server |
 | 1 | =not_found=, =busy= | Unknown or foreign receipt, or the project has a different conversation loaded or starting |
 | 2 | | Invalid arguments or a malformed ID; nothing was sent |
-| 3 | =denied=, =unavailable=, =not_logged_in=, =missing=, =uncertain=, =pending_work=, =no_user_manager=, =failed= | Denied, unavailable, or refused before anything was placed |
-| 4 | =starting=, =launch_unknown=, and a successful dry run's =would_load= or =would_start= | Pending: repeat the same ID to check |
+| 3 | =denied=, =unavailable=, =not_logged_in=, =missing=, =uncertain=, =pending_work=, =no_user_manager=; =failed=, =stopped= | Denied, unavailable, or refused before anything was placed; or this receipt's recorded start failed or ended, and only =--retry= starts it again |
+| 4 | =starting=, =launch_unknown=, a successful dry run's =would_load= or =would_start=, and any answer the client does not recognize after a real request | Pending: repeat the same ID, without =--retry=, to check |
 
-=launch_unknown= means the resume may have been placed and could not be confirmed: =systemctl= failed ambiguously, loading into an idle server failed after =thread/resume= was sent or the resume receipt was written, or the broker's reply was lost after a real request was sent.
-Repeat the same request rather than creating a new receipt.
-Exit 3 for =unavailable= applies only when nothing was placed: no socket, a refused connection, a listener that is not root-owned, a denied caller, or a broker check that could not run.
-=failed= means systemd's start limit stopped a crash loop of the unit (three starts in ten minutes); the operator inspects it with =journalctl --user -u UNIT= as the agent and clears it with =systemctl --user reset-failed UNIT=.
-With =--json= the client prints one object with =state=, =id=, =project=, =receipt= and, for refusals, =reason=.
+=launch_unknown= means the resume may have been placed and could not be confirmed: =systemctl= failed ambiguously, loading into an idle server failed after =thread/resume= was sent or the resume receipt was written, the broker's reply was lost after a real request was sent, or the client did not recognize the broker's answer to a real request.
+Repeat the same request, without =--retry=, rather than creating a new receipt; the repeat answers =starting=, =live=, or a definite =failed= or =stopped=.
+Exit 3 for =unavailable= applies only when nothing was placed: no socket, a refused connection, a listener that is not root-owned, a denied caller, a broker check that could not run, or an unrecognized answer to a dry run.
+=failed= with reason =start_limit= means systemd's start limit stopped a crash loop of the unit (three starts in ten minutes) for a receipt that has not started it; =--retry= clears it, and the operator can inspect it with =journalctl --user -u UNIT= as the agent.
+With =--json= the client prints one object with =state=, =id=, =project=, =receipt=, =attempt= when the receipt has started the unit, and, for refusals, =reason=.
 =receipt= holds =requested_at= and =unit= from the first real request for that ID and is returned unchanged on every repeat.
-=started_at=, when present, is when the broker last started that conversation's unit: a repeat during a start returns the same value, and a new start after the unit ended returns a later one.
-A dry run reports what a real request would do, with exit 4 when it would load or start, and creates or changes nothing.
+=attempt= is the current start: =count= is how many starts this receipt has asked for, and =started_at= when the last one was, so a caller can tell a replay from a new start.
+A dry run reports what a real request would do, with exit 4 when it would load or start, and creates or changes nothing; a dry run with =--retry= reports =would_start= where a retry would start the unit.
 
 Before starting a unit the broker checks, cheapest first and the login last:
 
