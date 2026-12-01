@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import datetime
+import errno
 import json
 import logging
 import os
@@ -154,27 +155,56 @@ def _answer(entry):
     return reply_probe.strongest(answers) if answers else {"status": "unreadable"}
 
 
+class UnsafeRollout(reply_probe.Unreadable):
+    """A rollout copy another account could have written: never read, skipped."""
+
+
 def _read_broker_rollout(root, path, limit):
-    """Pin components and accept only an owned, bounded rollout."""
+    """Pin components and accept only an owned, bounded rollout.
+
+    Every component is opened without following links, and every one from
+    the trusted root down must belong to the agent. Below an agent-owned
+    directory that grants no group or other access at all (mode & 0o077 == 0,
+    which with POSIX ACLs also means a zero mask), no other account can reach
+    anything, so from there down group and other write bits are not refused:
+    Codex creates its date directories and rollouts with the launch's umask.
+    Above such a directory they are. A file accepted only because of that seal
+    must have one link: making another needs a path to it, which the seal
+    denies, but a link made before sealing would be an unsealed second path.
+    """
     if root.anchor != "/" or root == Path("/") or ".." in path.parts or not path.is_relative_to(root):
         raise ValueError("Invalid saved rollout path")
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    sealed = False
     directory = os.open("/", flags)
     try:
         for depth, component in enumerate(path.parts[1:-1], start=1):
-            child = os.open(component, flags, dir_fd=directory)
+            try:
+                child = os.open(component, flags, dir_fd=directory)
+            except OSError as error:
+                if error.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise UnsafeRollout("Linked rollout directory")
+                raise
             os.close(directory)
             directory = child
             if depth >= len(root.parts) - 1:
                 info = os.fstat(directory)
-                if info.st_uid != os.getuid() or info.st_mode & 0o022:
-                    raise reply_probe.Unreadable("Unsafe rollout directory")
-        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                if info.st_uid != os.getuid() or (not sealed and info.st_mode & 0o022):
+                    raise UnsafeRollout("Unsafe rollout directory")
+                sealed = sealed or not info.st_mode & 0o077
+        try:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                raise UnsafeRollout("Linked rollout")
+            raise
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(stream.fileno())
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                    or info.st_mode & 0o022 or info.st_size > limit):
-                raise reply_probe.Unreadable("Unsafe or oversized rollout")
+                    or (info.st_mode & 0o022 and (not sealed or info.st_nlink != 1))):
+                raise UnsafeRollout("Unsafe rollout")
+            if info.st_size > limit:
+                raise reply_probe.Unreadable("Oversized rollout")
             data = stream.read(limit + 1)
         if len(data) > limit:
             raise reply_probe.Unreadable("Rollout read budget exceeded")
@@ -210,6 +240,11 @@ def broker_answer(entry, why=None):
         try:
             data = _read_broker_rollout(root, path, remaining)
         except FileNotFoundError:  # the live rollout can move to the archive
+            continue
+        except UnsafeRollout as error:
+            # Another account could have written this copy: answer only from safe ones.
+            if why is not None:
+                why("unsafe_copy:" + kind, error)
             continue
         except (OSError, ValueError, reply_probe.Unreadable) as error:
             if why is not None:

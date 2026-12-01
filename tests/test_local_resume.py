@@ -24,7 +24,8 @@ import typer
 
 from sucoder import cli, codex_remote_client, local_message_broker as broker, local_messages, local_resume
 from sucoder.codex_state import scope_id
-from tests.test_reply_probe import HEADER, ID, SENT
+from tests.test_reply_probe import HEADER, ID, SENT, x_assistant, x_user
+from tests.test_local_broker_replies import FRAME as REPLY_FRAME, data as reply_data, receipt  # noqa: F401  (fixture)
 from tests.test_session_relay import run as cli_runner  # noqa: F401  (pytest fixture)
 
 
@@ -1316,11 +1317,11 @@ def test_unavailable_answers_log_a_reason_and_tell_the_caller_nothing_more(world
     """Round 4 diagnostics: the operator's journal says why; the caller's answer is unchanged."""
     reply = {"operation": "reply", "id": ID}
     cases = [
-        # An unsafe session directory: the reader refuses it.
-        (lambda: world.rollout.parent.chmod(0o775),
-         "reply unavailable (rollout_read:sessions) for local:Foo_agent: Unreadable: Unsafe rollout directory"),
+        # A group-writable run directory, above any sealed one: that copy is skipped.
+        (lambda: world.run.chmod(0o775),
+         "reply unavailable (unsafe_copy:sessions) for local:Foo_agent: UnsafeRollout: Unsafe rollout directory"),
         # A copy whose first record is not this thread's session_meta.
-        (lambda: (world.rollout.parent.chmod(0o755), world.rollout.write_text('{"type":"session_meta"}\n')),
+        (lambda: (world.run.chmod(0o700), world.rollout.write_text('{"type":"session_meta"}\n')),
          "reply unavailable (session_meta:sessions) for local:Foo_agent"),
         # No copy the reader could interpret.
         (lambda: world.rollout.write_text(json.dumps({"type": "session_meta", "payload": {"id": THREAD}})
@@ -1340,6 +1341,81 @@ def test_unavailable_answers_log_a_reason_and_tell_the_caller_nothing_more(world
     err = capsys.readouterr().err
     assert "resume unavailable (discovery) for local:Foo_agent: RemoteError: socket for <thread> closed" in err
     assert THREAD not in err
+
+
+def answered(text="answer"):
+    return reply_data(x_user(REPLY_FRAME), x_assistant("REPLY " + ID + ": " + text))
+
+
+def seal_run(receipt, below=0o775, rollout=0o664):
+    """The CI layout: run, home and sessions 0700 (sealed), date directories and rollout per the umask."""
+    run = receipt.rollout.parents[5]
+    for directory in (run, run / "home", run / "home" / "sessions"):
+        directory.chmod(0o700)
+    for directory in receipt.rollout.parents[:3]:
+        directory.chmod(below)
+    receipt.rollout.chmod(rollout)
+    return run
+
+
+def test_reader_accepts_umask_002_files_below_a_sealed_run(receipt):
+    """Round 4 cause: Codex under umask 002 makes 0775 date directories and a 0664 rollout."""
+    receipt.rollout.write_bytes(answered())
+    seal_run(receipt)
+    assert exchange({"operation": "reply", "id": ID}) == {"state": "replied", "reply": "answer"}
+
+
+def test_group_write_above_any_sealed_directory_skips_only_that_copy(receipt, capsys):
+    receipt.rollout.write_bytes(answered("planted"))
+    run = seal_run(receipt)
+    run.chmod(0o775)  # the trusted root itself is group-writable: nothing below is sealed
+    assert exchange({"operation": "reply", "id": ID}) == {"state": "unavailable"}
+    assert "unsafe_copy:sessions" in capsys.readouterr().err
+    # A safe replica answers instead; the unsafe copy is never read, so no conflict.
+    receipt.replica.write_bytes(answered("durable"))
+    assert exchange({"operation": "reply", "id": ID}) == {"state": "replied", "reply": "durable"}
+
+
+@pytest.mark.parametrize("link", ["directory", "rollout"])
+def test_a_link_below_a_sealed_run_is_still_refused(receipt, tmp_path, link):
+    receipt.rollout.write_bytes(answered())
+    seal_run(receipt)
+    if link == "directory":
+        moved = tmp_path / "elsewhere"
+        receipt.rollout.parent.rename(moved)
+        receipt.rollout.parent.symlink_to(moved, target_is_directory=True)
+    else:
+        moved = receipt.rollout.with_name("real.jsonl")
+        receipt.rollout.rename(moved)
+        receipt.rollout.symlink_to(moved)
+    assert exchange({"operation": "reply", "id": ID}) == {"state": "unavailable"}
+
+
+def test_a_foreign_owner_below_a_sealed_run_is_still_refused(receipt, monkeypatch):
+    receipt.rollout.write_bytes(answered())
+    seal_run(receipt)
+    foreign = receipt.rollout.parent.stat().st_ino
+    real_fstat = os.fstat
+
+    def fstat(fd):
+        info = real_fstat(fd)
+        if info.st_ino != foreign:
+            return info
+        fields = list(info[:10])
+        fields[4] = os.getuid() + 1  # st_uid
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(local_messages.os, "fstat", fstat)
+    assert exchange({"operation": "reply", "id": ID}) == {"state": "unavailable"}
+
+
+def test_a_writable_rollout_with_a_second_link_is_refused_even_when_sealed(receipt, tmp_path):
+    receipt.rollout.write_bytes(answered())
+    seal_run(receipt)
+    os.link(receipt.rollout, tmp_path / "second-path.jsonl")
+    assert exchange({"operation": "reply", "id": ID}) == {"state": "unavailable"}
+    receipt.rollout.chmod(0o644)  # nobody else can write it, whatever its links
+    assert exchange({"operation": "reply", "id": ID}) == {"state": "replied", "reply": "answer"}
 
 
 # ----------------------------------------------------------------- installed Codex, FakeModel
