@@ -183,8 +183,18 @@ def _read_broker_rollout(root, path, limit):
         os.close(directory)
 
 
-def broker_answer(entry):
-    """One tagged reply from the recorded thread, never mailbox or pane data."""
+def broker_answer(entry, why=None):
+    """One tagged reply from the recorded thread, never mailbox or pane data.
+
+    ``why(reason, error=None)``, when given, hears a fixed-vocabulary reason
+    for each unavailable answer, for the operator's log; the answer itself
+    stays as opaque as before.
+    """
+    def unavailable(reason, error=None):
+        if why is not None:
+            why(reason, error)
+        return {"state": "unavailable"}
+
     recipient = entry["local_codex"]
     tid, run = recipient["thread"], Path(recipient["run"])
     if not _THREAD.fullmatch(tid) or not RUN_ID.fullmatch(run.name):
@@ -192,34 +202,43 @@ def broker_answer(entry):
     remaining = BROKER_ROLLOUT_BYTES
     answers = set()
     checked = False
+    statuses = []
     for count, (root, path) in enumerate(_rollout_paths(recipient, tid), start=1):
+        kind = "replica" if root != run else "archived" if "archived_sessions" in path.parts else "sessions"
         if count > BROKER_ROLLOUT_FILES:
-            return {"state": "unavailable"}
+            return unavailable("too_many_copies")
         try:
             data = _read_broker_rollout(root, path, remaining)
         except FileNotFoundError:  # the live rollout can move to the archive
             continue
+        except (OSError, ValueError, reply_probe.Unreadable) as error:
+            if why is not None:
+                why("rollout_read:" + kind, error)
+            raise
         remaining -= len(data)
         newline = data.find(b"\n")
         if newline <= 0:
-            return {"state": "unavailable"}
+            return unavailable("empty_first_line:" + kind)
         meta = json.loads(data[:newline])
         payload = meta.get("payload") if isinstance(meta, dict) else None
         if not isinstance(payload, dict) or meta.get("type") != "session_meta" or payload.get("id") != tid:
-            return {"state": "unavailable"}
+            return unavailable("session_meta:" + kind)
         result = reply_probe.read_transcript(data, "codex", entry["id"], entry["header"],
                                              entry["sent_epoch"], expected_frame=entry["frame"])
         state = result["status"]
+        statuses.append(kind + "=" + str(state))
         if state == "replied":
             text = sanitize_reply(result["reply"], max_lines=1)
             if text:
                 answers.add(text)
         checked |= state in ("replied", "seen", "queued", "absent")
     if len(answers) > 1:
-        return {"state": "unavailable"}
+        return unavailable("conflicting_replies")
     if answers:
         return {"state": "replied", "reply": answers.pop()}
-    return {"state": "no_reply" if checked else "unavailable"}
+    if checked:
+        return {"state": "no_reply"}
+    return unavailable("no_copy_checked(%s)" % (",".join(statuses) or "none"))
 
 
 def _work(req):

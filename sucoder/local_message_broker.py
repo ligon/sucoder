@@ -13,6 +13,7 @@ import re
 import socket
 import stat
 import struct
+import sys
 import time
 
 import typer
@@ -217,6 +218,28 @@ def _project_scope(name):
     return scope_id("local", agent.pw_name, project), project
 
 
+_UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+def _unavailable(route, reason, error=None, project=None):
+    """Log why a route answered unavailable, for the operator's journal.
+
+    The caller's answer stays as opaque as before. The line names the route,
+    a fixed-vocabulary reason, the project and the exception's class and
+    message, never a frame, reply text or conversation UUID.
+    """
+    line = "sucoder-local-message: %s unavailable (%s)" % (route, reason)
+    if project:
+        line += " for local:" + project
+    if error is not None:
+        message = _UUID.sub("<thread>", str(error))
+        line += ": %s: %s" % (type(error).__name__, "".join(c if c.isprintable() else " " for c in message)[:300])
+    try:
+        print(line, file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
 def _owned_receipt(caller_uid, projects, msg_id):
     """``(entry, project)`` for the caller's own receipt of an allowlisted project.
 
@@ -225,7 +248,8 @@ def _owned_receipt(caller_uid, projects, msg_id):
     """
     try:
         entry = _load_reply_receipt(msg_id)
-    except OSError:
+    except OSError as error:
+        _unavailable("receipt", "receipt_store", error)
         return None, {"state": "unavailable"}
     hidden = {"state": "not_found"}
     if (entry is None or entry.get("id") != msg_id or type(entry.get("local_broker_uid")) is not int
@@ -249,12 +273,16 @@ def _reply(caller_uid, projects, request):
     if (not isinstance(header, str) or not header.startswith("[message " + msg_id + " ")
             or not isinstance(line, str) or not line.startswith(header + " ")
             or type(stamp) not in (float, int) or not 0 < stamp < float("inf")):
+        _unavailable("reply", "receipt_fields", project=name)
         return {"state": "unavailable"}
     try:
         if Path(entry["local_codex"]["run"]).parent.name != _project_scope(name)[0]:
+            _unavailable("reply", "scope", project=name)
             return {"state": "unavailable"}
-        return local_messages.broker_answer(entry)
-    except (OSError, KeyError, TypeError, ValueError, OverflowError, RecursionError, reply_probe.Unreadable):
+        return local_messages.broker_answer(
+            entry, why=lambda reason, error=None: _unavailable("reply", reason, error, name))
+    except (OSError, KeyError, TypeError, ValueError, OverflowError, RecursionError, reply_probe.Unreadable) as error:
+        _unavailable("reply", "lookup", error, name)
         return {"state": "unavailable"}
 
 

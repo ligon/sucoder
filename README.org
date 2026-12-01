@@ -1457,6 +1457,7 @@ Only the recorded caller UID can retrieve it, and the project must still be allo
 A missing, foreign, or revoked receipt all exit 1.
 An owned receipt without a tagged answer exits 4, and an unavailable lookup exits 3.
 The broker returns at most one sanitized line and does not expose a transcript path or other transcript content.
+For every unavailable answer, of a reply or a resume, the broker logs a short fixed-vocabulary reason, the project and the error's class and message to its service's journal (=journalctl -u 'sucoder-local-message@*'), never a frame, reply text or conversation UUID; the caller's answer stays as opaque as before.
 It does not read reply mailboxes, poll, resend, or start a Codex turn.
 Delegated =message --wait= is still unsupported.
 Direct local sends and cluster messaging continue to use their existing routes.

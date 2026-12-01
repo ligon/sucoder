@@ -253,7 +253,7 @@ def test_reply_and_resume_share_the_receipt_ownership_check(world, monkeypatch):
         return original(*args)
 
     monkeypatch.setattr(broker, "_owned_receipt", spy)
-    monkeypatch.setattr(local_messages, "broker_answer", lambda entry: {"state": "no_reply"})
+    monkeypatch.setattr(local_messages, "broker_answer", lambda entry, **kwargs: {"state": "no_reply"})
     assert exchange({"operation": "reply", "id": ID})["state"] == "no_reply"
     assert exchange(query(dry_run=True))["state"] == "would_start"
     assert seen == [(os.getuid(), PROJECTS, ID)] * 2
@@ -1004,9 +1004,10 @@ drain = (
     "    open(sys.argv[1], 'w').write('sealed')\\n"
     "    sys.exit(0)\\n"
     "signal.signal(signal.SIGTERM, stop)\\n"
+    "open(sys.argv[2], 'w').close()\\n"
     "time.sleep(60)\\n"
 )
-subprocess.Popen([sys.executable, "-c", drain, sys.argv[1]])
+subprocess.Popen([sys.executable, "-c", drain, sys.argv[1], sys.argv[2]])
 time.sleep(60)
 """
 
@@ -1022,9 +1023,12 @@ def test_unit_outlives_the_launchs_orderly_shutdown(tmp_path):
     import signal
     import sys
     import time
-    marker = tmp_path / "sealed"
-    child = subprocess.Popen([sys.executable, "-c", DRAINING_TREE, str(marker)], start_new_session=True)
-    time.sleep(1)
+    marker, ready = tmp_path / "sealed", tmp_path / "draining"
+    child = subprocess.Popen([sys.executable, "-c", DRAINING_TREE, str(marker), str(ready)], start_new_session=True)
+    deadline = time.monotonic() + 30
+    while not ready.exists():  # the draining process has its SIGTERM handler
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
     started = time.monotonic()
     assert local_resume._finish(child, [signal.SIGTERM]) == 0
     assert marker.read_text() == "sealed" and time.monotonic() - started >= 1.4
@@ -1306,6 +1310,36 @@ def test_a_connection_dropped_before_its_greeting_is_retried_but_never_a_sent_re
         worker.join(5)
         assert err.value.exit_code == 4 and seen == ["swallow", query()]
         assert json.loads(capsys.readouterr().out.splitlines()[-1])["state"] == "launch_unknown"
+
+
+def test_unavailable_answers_log_a_reason_and_tell_the_caller_nothing_more(world, monkeypatch, capsys):
+    """Round 4 diagnostics: the operator's journal says why; the caller's answer is unchanged."""
+    reply = {"operation": "reply", "id": ID}
+    cases = [
+        # An unsafe session directory: the reader refuses it.
+        (lambda: world.rollout.parent.chmod(0o775),
+         "reply unavailable (rollout_read:sessions) for local:Foo_agent: Unreadable: Unsafe rollout directory"),
+        # A copy whose first record is not this thread's session_meta.
+        (lambda: (world.rollout.parent.chmod(0o755), world.rollout.write_text('{"type":"session_meta"}\n')),
+         "reply unavailable (session_meta:sessions) for local:Foo_agent"),
+        # No copy the reader could interpret.
+        (lambda: world.rollout.write_text(json.dumps({"type": "session_meta", "payload": {"id": THREAD}})
+                                          + "\n" + '{"interrupted\n'),
+         "reply unavailable (no_copy_checked("),
+    ]
+    for damage, logged in cases:
+        damage()
+        assert exchange(reply) == {"state": "unavailable"}
+        err = capsys.readouterr().err
+        assert logged in err, err
+        assert THREAD not in err and "please review" not in err and HEADER not in err
+    def broken(*args):
+        raise codex_remote_client.RemoteError("socket for " + THREAD + " closed")
+    monkeypatch.setattr(local_messages, "_candidates", broken)
+    assert exchange(query()) == expected("unavailable", "discovery")
+    err = capsys.readouterr().err
+    assert "resume unavailable (discovery) for local:Foo_agent: RemoteError: socket for <thread> closed" in err
+    assert THREAD not in err
 
 
 # ----------------------------------------------------------------- installed Codex, FakeModel
@@ -1771,6 +1805,104 @@ sys.exit(local_resume.main(sys.argv[1:]))
                     pass
 
 
+@pytest.mark.timeout(300)
+def test_real_reply_readback_with_the_privileged_fixtures_layout(tmp_path, monkeypatch, capsys):
+    """Round 4: the CI fixture's layout without root, a real send and the broker's reply lookup.
+
+    As the privileged job builds it: a 0750 home, the projects directory
+    open_project shares (setgid, group-writable, default ACL), the
+    launcher's state and durable roots, umask 022, a real headless launch
+    with the runner and Codex, and the broker's own send and reply routes.
+    """
+    import shutil
+    import stat as stat_module
+    import sys
+    import time
+    from types import SimpleNamespace
+    import yaml
+    from sucoder import child_python, project_cli
+    from sucoder.codex_remote_client import RPC, load_receipt, process_start
+
+    if not shutil.which("codex"):
+        pytest.skip("requires installed Codex")
+    user = pwd.getpwuid(os.getuid()).pw_name
+    home = tmp_path / "worker"
+    home.mkdir(mode=0o750)
+    project = project_cli.open_project(home / "projects", "Example")
+    assert stat_module.S_IMODE((home / "projects").stat().st_mode) == 0o2770
+    (tmp_path / "mirrors").mkdir()
+    binary = home / "bin" / "codex"
+    binary.parent.mkdir()
+    binary.write_text(CODEX_WRAPPER.format(python=sys.executable, codex=shutil.which("codex")))
+    binary.chmod(0o755)
+    cfg = tmp_path / "operator.yaml"
+    cfg.write_text(yaml.safe_dump({"human_user": user, "agent_user": user, "agent_group": user,
+                                   "mirror_root": str(tmp_path / "mirrors"), "log_dir": str(home / "logs"),
+                                   "agent_launcher": {"command": [str(binary)], "needs_yolo": False,
+                                                      "accepts_inline_prompt": False,
+                                                      "codex_remote_control": "server", "launch_mode": "exec"}}))
+    (home / ".codex").mkdir()
+    state = project_cli.project_state_root(home)
+    agent = SimpleNamespace(pw_dir=str(home), pw_name=user)
+    monkeypatch.setattr(broker, "pwd", SimpleNamespace(getpwuid=lambda uid: agent))
+    monkeypatch.setattr(local_messages, "project_state_root", lambda _home: state)
+    monkeypatch.setattr(local_messages, "_TMP", tmp_path / "no-temporary-roots")
+    receipts = tmp_path / "receipts"
+    receipts.mkdir(mode=0o700)
+    monkeypatch.setattr(broker, "RECEIPTS", receipts)
+    projects = {"Example_agent"}
+    with _echo_model() as model:
+        (home / ".codex" / "config.toml").write_text(
+            'approval_policy="never"\nmodel="test"\nmodel_provider="offline"\n'
+            '[features]\nplugins=false\napps=false\nenable_request_compression=false\n'
+            f'[model_providers.offline]\nname="offline"\nbase_url="http://127.0.0.1:{model.port}"\n'
+            'wire_api="responses"\n')
+        env = {"PATH": os.environ["PATH"], "HOME": str(home), "NO_PROXY": "127.0.0.1", "LANG": "C.UTF-8"}
+        log = (tmp_path / "first.log").open("w+")
+        proc = subprocess.Popen(child_python.argv(PROJECT_BOOTSTRAP, "--config", str(cfg), "project", "Example"),
+                                env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+        try:
+            deadline = time.monotonic() + 90
+            while True:
+                found = list(state.glob("state/codex/*/*/remote.json"))
+                if found:
+                    owned = load_receipt(str(found[0].parent))
+                    if process_start(owned["pid"]) == owned["start"]:
+                        break
+                if proc.poll() is not None or time.monotonic() > deadline:
+                    log.seek(0)
+                    pytest.fail("the launch did not register: " + log.read())
+                time.sleep(0.1)
+            rpc = RPC(owned["socket"], timeout=40)
+            try:
+                tid = rpc.call("thread/start", {"cwd": str(project)})["thread"]["id"]
+                rpc.call("turn/start", {"threadId": tid, "input": [
+                    {"type": "text", "text": "first turn", "text_elements": []}]})
+                while rpc.receive().get("method") != "turn/completed":
+                    pass
+            finally:
+                rpc.close()
+            sent = exchange({"project": "Example_agent", "text": "before the restart", "dry_run": False},
+                            projects=projects)
+            assert sent["state"] == "accepted", sent
+            deadline = time.monotonic() + 60
+            while True:
+                answer = exchange({"operation": "reply", "id": sent["id"]}, projects=projects)
+                if answer["state"] == "replied" or time.monotonic() > deadline:
+                    break
+                time.sleep(1)
+            monkeypatch.setattr("sys.argv", ["probe", sent["id"]])
+            exec(READER_PROBE, {})
+            probe = capsys.readouterr().out
+            print(probe)
+            assert answer == {"state": "replied", "reply": "resumed"}, (answer, probe)
+            assert "link" not in probe and tid not in probe
+        finally:
+            proc.terminate()
+            proc.wait(60)
+            log.close()
+
+
 # ----------------------------------------------------------------- root only: the privileged CI job
 
 
@@ -1913,6 +2045,53 @@ def _unit_text(name, replacements):
     return text
 
 
+# Run as the worker on a failed reply lookup: what the broker's reader sees,
+# component by component, with record types only and the thread UUID masked.
+READER_PROBE = r"""
+import json, os, stat, sys
+from pathlib import Path
+from sucoder import local_message_broker as broker, local_messages as lm, reply_probe
+entry = broker._load_reply_receipt(sys.argv[1])
+print("receipt fields:", None if entry is None else sorted(entry))
+if entry:
+    binding = entry["local_codex"]
+    tid = binding["thread"]
+    mask = lambda text: str(text).replace(tid, "<thread>")
+    try:
+        print("answer:", lm.broker_answer(entry, why=lambda reason, error=None: print(
+            "  reason:", reason, type(error).__name__ if error else "", mask(error) if error else "")))
+    except Exception as error:
+        print("answer raised:", type(error).__name__, mask(error))
+    for root, path in lm._rollout_paths(binding, tid):
+        print("copy under", mask(root))
+        current = Path("/")
+        for part in path.parts[1:]:
+            current = current / part
+            try:
+                info = os.lstat(current)
+                print("   %s %04o uid=%d %s" % ("link" if stat.S_ISLNK(info.st_mode) else "    ",
+                                             info.st_mode & 0o7777, info.st_uid, mask(part)))
+            except OSError as error:
+                print("   missing", type(error).__name__, mask(part))
+        try:
+            data = lm._read_broker_rollout(root, path, lm.BROKER_ROLLOUT_BYTES)
+        except Exception as error:
+            print("   read failed:", type(error).__name__, mask(error))
+            continue
+        kinds = []
+        for line in data.splitlines():
+            try:
+                record = json.loads(line)
+                kinds.append("%s:%s" % (record.get("type"), (record.get("payload") or {}).get("type")))
+            except ValueError:
+                kinds.append("<unparseable>")
+        print("   read %d bytes; last records: %s" % (len(data), " ".join(kinds[-30:])))
+        result = reply_probe.read_transcript(data, "codex", entry["id"], entry["header"], entry["sent_epoch"],
+                                             expected_frame=entry["frame"])
+        print("   transcript status:", result.get("status"))
+"""
+
+
 def _echo_model():
     import re
     from tests.codex_app_server import FakeModel
@@ -2018,13 +2197,18 @@ def test_root_resume_through_systemd_brings_back_the_exact_conversation(tmp_path
         shown = _user_systemctl(worker, "show", "--property=ActiveState,InvocationID,NRestarts", "--", unit)
         return dict(line.split("=", 1) for line in shown.stdout.splitlines() if "=" in line)
 
-    def broker_diagnostics():
-        """The socket unit's and broker instances' journal and the broker's private state."""
+    def broker_diagnostics(reply_id=None):
+        """The broker instances' journal (with their logged reasons), the broker's private
+        state, and, for a receipt, what the reader sees, run as the worker."""
         journal = subprocess.run(["journalctl", "--no-pager", "-n", "200", "-o", "short-precise",
                                   "-u", "sucoder-local-message.socket", "-u", "sucoder-local-message@*"],
                                  capture_output=True, text=True)
+        reasons = "\n".join(line for line in journal.stdout.splitlines() if "sucoder-local-message:" in line)
         state = subprocess.run(["ls", "-laR", "/var/lib/sucoder-local-message"], capture_output=True, text=True)
-        return "\n--- journal ---\n%s\n--- broker state ---\n%s%s" % (journal.stdout, state.stdout, state.stderr)
+        probe = _as(worker, [python, "-I", "-c", READER_PROBE, reply_id], timeout=60) if reply_id else None
+        return "\n--- broker reasons ---\n%s\n--- journal ---\n%s\n--- broker state ---\n%s%s%s" % (
+            reasons or "(none logged)", journal.stdout, state.stdout, state.stderr,
+            "\n--- reader as the worker ---\n%s%s" % (probe.stdout, probe.stderr) if probe else "")
 
     def wait_for_reply(reply_id):
         """Exit 4 (no tagged reply yet) and 3 (lookup unavailable, e.g. a rollout mid-write) are
@@ -2039,10 +2223,11 @@ def test_root_resume_through_systemd_brings_back_the_exact_conversation(tmp_path
                 transient.append(peek.stderr.strip())
             if peek.returncode not in (3, 4) or time.monotonic() >= deadline:
                 pytest.fail("reply lookup for %s ended %d: %r (transient: %r)%s" % (
-                    reply_id, peek.returncode, (peek.stdout, peek.stderr), transient, broker_diagnostics()))
+                    reply_id, peek.returncode, (peek.stdout, peek.stderr), transient, broker_diagnostics(reply_id)))
             time.sleep(1)
         if transient:
-            print("RESUME-REPLY-LOOKUP %s transient_unavailable=%d%s" % (reply_id, len(transient), broker_diagnostics()))
+            print("RESUME-REPLY-LOOKUP %s transient_unavailable=%d%s" % (reply_id, len(transient),
+                                                                          broker_diagnostics(reply_id)))
         assert peek.stdout.strip() == "REPLY %s: resumed" % reply_id
 
     def journal_launched(unit, expected):

@@ -445,11 +445,15 @@ def resume(entry, project, dry_run, retry=False):
     msg_id = entry["id"]
     try:
         existing = _resume_receipt(msg_id)
-    except (OSError, ValueError, RecursionError):
+    except (OSError, ValueError, RecursionError) as error:
         # Never taken for "no recorded start": that could start the unit twice.
+        broker._unavailable("resume", "store", error, project)
         return {"state": "unavailable", "id": msg_id, "project": project, "receipt": None, "reason": "store"}
 
-    def answer(state, reason=None, receipt=None):
+    def answer(state, reason=None, receipt=None, error=None):
+        if state in ("unavailable", "launch_unknown"):
+            broker._unavailable("resume" if state == "unavailable" else "resume launch_unknown",
+                                reason or "unknown", error, project)
         current = receipt or existing
         response = {"state": state, "id": msg_id, "project": project, "receipt": _public(current)}
         if reason:
@@ -465,8 +469,8 @@ def resume(entry, project, dry_run, retry=False):
         instance = instance_name(project, thread)
     except Refusal as refusal:
         return answer(refusal.state, refusal.reason)
-    except (KeyError, TypeError, ValueError):
-        return answer("unavailable", "receipt")
+    except (KeyError, TypeError, ValueError) as error:
+        return answer("unavailable", "receipt", error=error)
     if existing is not None and (existing.get("project") != project or existing.get("instance") != instance):
         # A resume receipt left from another binding of a reused ID.
         existing = None
@@ -477,8 +481,8 @@ def resume(entry, project, dry_run, retry=False):
         if local_messages._candidates({scope: path}, thread, None):
             return answer("live")
         servers = _live_servers(scope)
-    except (OSError, ValueError, KeyError, TypeError, RemoteError):
-        return answer("unavailable", "discovery")
+    except (OSError, ValueError, KeyError, TypeError, RemoteError) as error:
+        return answer("unavailable", "discovery", error=error)
     if servers:
         if any(thread in loaded for _, loaded in servers):
             # Loaded between the two looks, by the unit's helper for example.
@@ -498,13 +502,13 @@ def resume(entry, project, dry_run, retry=False):
             return answer("would_load")
         try:
             receipt = _first_receipt(existing, msg_id, project, instance)
-        except OSError:
-            return answer("unavailable", "store")
+        except OSError as error:
+            return answer("unavailable", "store", error=error)
         try:
             return answer(load_server(run, thread, cwd), receipt=receipt)
-        except (OSError, ValueError, KeyError, TypeError, RemoteError):
+        except (OSError, ValueError, KeyError, TypeError, RemoteError) as error:
             # The server may have applied the load; a replay reports it.
-            return answer("launch_unknown", "load", receipt)
+            return answer("launch_unknown", "load", receipt, error)
 
     try:
         check_user_manager()
@@ -527,8 +531,8 @@ def resume(entry, project, dry_run, retry=False):
                 # plain request for this receipt never starts the unit either.
                 receipt = _record_attempt(receipt, retry, joined=True, invocation=_invocation(unit))
             return answer("starting", receipt=receipt)
-        except OSError:
-            return answer("unavailable", "store")
+        except OSError as error:
+            return answer("unavailable", "store", error=error)
     if active not in ("inactive", "failed"):
         return answer("unavailable", "unit_state")
     if _attempt_record(existing) and not retry:
@@ -548,19 +552,22 @@ def resume(entry, project, dry_run, retry=False):
         return answer("would_start")
     try:
         receipt = _record_attempt(_first_receipt(existing, msg_id, project, instance), retry)
-    except OSError:
-        return answer("unavailable", "store")
+    except OSError as error:
+        return answer("unavailable", "store", error=error)
+    failure = None
     try:
         _save_target(instance, project, thread, run, cwd, msg_id)
         if retry and active == "failed":
             # An explicit retry clears the failure, and with it the start limit.
             systemctl("reset-failed", "--", unit)
-        launched = systemctl("start", "--no-block", "--", unit).returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        launched = False
-    if launched:
-        receipt = _note_invocation(receipt, unit)
-    return answer("starting" if launched else "launch_unknown", receipt=receipt)
+        started = systemctl("start", "--no-block", "--", unit)
+        if started.returncode:
+            failure = RuntimeError("systemctl start exited %d: %s" % (started.returncode, started.stderr.strip()[:200]))
+    except (OSError, subprocess.SubprocessError) as error:
+        failure = error
+    if failure is None:
+        return answer("starting", receipt=_note_invocation(receipt, unit))
+    return answer("launch_unknown", "unit_start", receipt, failure)
 
 
 # ----------------------------------------------------------------- unit half
