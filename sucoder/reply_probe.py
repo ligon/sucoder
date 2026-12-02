@@ -54,6 +54,16 @@ INPUT = "input"          # an input delivered to the model (framed or not, human
 ENQUEUE = "enqueue"      # Claude: typed while busy, not yet taken up
 TEXT = "text"            # assistant text the model wrote
 TURN_END = "turn_end"    # the agent's turn ended
+PEER = "peer"            # Claude: a cross-session message, wrapped by Claude Code (issue 167)
+
+# The line Claude Code puts before a peer message's text in the user entry it
+# records (read from 2.1.334): idle, mid-turn, and a peer whose session is not
+# named.  The text itself follows on the next line.
+PEER_PREAMBLES = (
+    "Another Claude session sent a message:\n",
+    "Another Claude session sent a message while you were working:\n",
+    "A peer session sent a message while you were working:\n",
+)
 
 
 class ProbeTimeout(Exception):
@@ -122,7 +132,7 @@ def _tagged_line(text, msg_id):
 _CLAUDE_KNOWN = frozenset([
     "last-prompt", "api-request-blob", "api-request", "api-request-shape", "system", "summary",
     "file-history-snapshot", "file-history-delta", "ai-title", "agent-name", "atis-latch", "mode",
-    "permission-mode", "pr-link", "custom-title", "tag",
+    "permission-mode", "pr-link", "custom-title", "tag", "tools-used", "cost-state",
 ])
 
 
@@ -136,6 +146,12 @@ def claude_events(entry):
     as the former.  ``tool_result`` entries, sidechains and every other copy
     of the frame are not deliveries.  Assistant output is one entry per
     block; only ``text`` blocks can hold a reply, never ``tool_use`` inputs.
+
+    A message from another session over Claude Code's inbox socket is a
+    ``user`` entry with ``isMeta`` and ``origin.kind == "peer"``: it is
+    :data:`PEER`, its whole wrapped text, which :func:`read_transcript`
+    takes as an input (see ``expected_peer`` there).  Other meta entries
+    are nobody's input.
     """
     if not isinstance(entry, dict):
         return None
@@ -143,8 +159,18 @@ def claude_events(entry):
     if entry.get("isSidechain"):
         return []
     if kind == "user":
-        if entry.get("isCompactSummary") or entry.get("isMeta"):
+        if entry.get("isCompactSummary"):
             return []
+        if entry.get("isMeta"):
+            origin = entry.get("origin")
+            if not isinstance(origin, dict) or origin.get("kind") != "peer":
+                return []
+            content = (entry.get("message") or {}).get("content")
+            if isinstance(content, list):
+                texts = [i.get("text") for i in content
+                         if isinstance(i, dict) and i.get("type") == "text" and isinstance(i.get("text"), str)]
+                content = texts[0] if texts else ""
+            return [(PEER, content if isinstance(content, str) else "")]
         content = (entry.get("message") or {}).get("content")
         if isinstance(content, str):
             return [(INPUT, content)]
@@ -247,7 +273,31 @@ def entry_time(entry):
     return float(seconds)
 
 
-def read_transcript(data, harness, msg_id, header, sent_at, skew=DEFAULT_SKEW, *, expected_frame=None):
+def _peer_delivery(entry, text, frame, peer):
+    """Is this peer entry the broker's own delivery of *frame*?
+
+    Claude Code verified the sending process itself (``SO_PEERCRED`` and the
+    process start time) and recorded both in ``origin``; they must be the
+    broker connection's own.  The text is one fixed preamble line, then
+    exactly the frame as the whole second line.
+    """
+    origin = entry.get("origin") if isinstance(entry, dict) else None
+    if not isinstance(origin, dict) or not isinstance(text, str):
+        return False
+    pid, start = origin.get("verifiedPeerPid"), origin.get("verifiedPeerProcStart")
+    if type(pid) is not int or pid != peer.get("pid") or not isinstance(start, (str, int)):
+        return False
+    if str(start) != str(peer.get("start")):
+        return False
+    for preamble in PEER_PREAMBLES:
+        if text.startswith(preamble):
+            rest = text[len(preamble):]
+            return rest == frame or rest.startswith(frame + "\n")
+    return False
+
+
+def read_transcript(data, harness, msg_id, header, sent_at, skew=DEFAULT_SKEW, *, expected_frame=None,
+                    expected_peer=None):
     """Read one transcript's bytes for message *msg_id*.
 
     Only complete, newline-terminated lines are parsed: a replica grows by
@@ -263,6 +313,13 @@ def read_transcript(data, harness, msg_id, header, sent_at, skew=DEFAULT_SKEW, *
     the window closes at the next delivered input of any kind.
     The delegated broker sets ``expected_frame`` to require the exact delivery,
     end at turn completion as well, and return only one explicitly tagged line.
+
+    ``expected_peer`` (with ``expected_frame``; Claude's inbox socket, issue
+    167) is ``{"pid": int, "start": str}``, the broker process that wrote
+    the line: then only a :data:`PEER` entry that Claude Code verified as
+    coming from that process, holding exactly the frame, is the delivery,
+    never a typed or pasted copy.  Any other peer message is an input like
+    any other, so after the delivery it closes the window.
     """
     classify = ADAPTERS[harness]
     end = data.rfind(b"\n") + 1
@@ -278,6 +335,7 @@ def read_transcript(data, harness, msg_id, header, sent_at, skew=DEFAULT_SKEW, *
     fresh = unknown = delivered = enqueued = turn_ended = False
     reply = bare = None
     strict = expected_frame is not None
+    peer = expected_peer if strict else None
     for raw in data[start:end].split(b"\n"):
         if not raw.strip():
             continue
@@ -300,9 +358,16 @@ def read_transcript(data, harness, msg_id, header, sent_at, skew=DEFAULT_SKEW, *
             continue
         closed = False
         for kind, text in events:
+            if kind == PEER:
+                if peer is not None and not delivered:
+                    if _peer_delivery(entry, text, expected_frame, peer) and (stamp is None or stamp >= floor):
+                        delivered = True
+                    continue
+                kind = INPUT            # another session's message: an input like any other
             if not delivered:
                 if strict:
-                    matched = kind == INPUT and text == expected_frame and (stamp is None or stamp >= floor)
+                    matched = (kind == INPUT and peer is None and text == expected_frame
+                               and (stamp is None or stamp >= floor))
                     if matched and harness == "codex":
                         # The broker delivered one text item, not a larger
                         # input which only happened to begin with the frame.
