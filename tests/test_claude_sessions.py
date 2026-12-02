@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import shutil
 import socket
 import stat
@@ -43,9 +44,12 @@ SUFFIX = "\n\nThis came from another Claude session — not typed by your user."
 # A stand-in Claude session: its own process, listening on <dir>/<pid>.sock.
 # Each connection's bytes go to LOG as one JSON line.  Modes: accept (close
 # after the sender's half-close), hold/refuse (also send a status receipt to
-# the line's `from`), hang (read, never close), talk (answer on the inbox).
+# the line's `from`), hang (read, never close), talk (answer on the inbox),
+# and two forged receipts: hold-child (the right `from`, sent by another
+# process) and hold-wrong-from (sent by the session, naming another socket).
 FAKE_SESSION = r"""
-import json, os, socket, sys, threading, time
+import json, os, socket, subprocess, sys, threading, time
+SEND = "import socket, sys; s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(sys.argv[2].encode())"
 directory, mode, log = sys.argv[1:4]
 path = os.path.join(directory, "%d.sock" % os.getpid())
 server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -72,15 +76,19 @@ def serve(conn):
     if mode == "talk" and data:
         conn.sendall(b"surprise\n")
     conn.close()
-    if mode in ("hold", "refuse") and data:
-        line = json.loads(data.decode().splitlines()[-1])
-        status = {"held": {"status": "held"}, "refuse": {"status": "expired", "status_detail": "refused"}}
-        receipt = dict(status["held" if mode == "hold" else "refuse"], type="control",
-                       action="peer_message_status", reason="test", msgV=1, **{"from": "uds:" + path})
-        back = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        back.connect(line["from"][4:])
-        back.sendall(json.dumps(receipt).encode() + b"\n")
-        back.close()
+    reply_to = json.loads(data.decode().splitlines()[-1]).get("from") if data else None
+    if mode.startswith(("hold", "refuse")) and reply_to:
+        status = {"status": "held"} if mode.startswith("hold") else {"status": "expired", "status_detail": "refused"}
+        sender = "/elsewhere/cc-socks/1.sock" if mode == "hold-wrong-from" else path
+        receipt = json.dumps(dict(status, type="control", action="peer_message_status", reason="test", msgV=1,
+                                  **{"from": "uds:" + sender})) + "\n"
+        if mode == "hold-child":
+            subprocess.run([sys.executable, "-I", "-c", SEND, reply_to[4:], receipt], timeout=10)
+        else:
+            back = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            back.connect(reply_to[4:])
+            back.sendall(receipt.encode())
+            back.close()
 
 while True:
     conn, _ = server.accept()
@@ -132,9 +140,10 @@ class Sessions:
         self.socks.mkdir(parents=True, mode=0o700)
         self.procs = []
 
-    def start(self, mode="accept"):
+    def start(self, mode="accept", socks=None):
         log = self.root / ("log-%d" % len(self.procs))
-        proc = subprocess.Popen([sys.executable, "-I", "-c", FAKE_SESSION, str(self.socks), mode, str(log)],
+        socks = socks or self.socks
+        proc = subprocess.Popen([sys.executable, "-I", "-c", FAKE_SESSION, str(socks), mode, str(log)],
                                 stdout=subprocess.PIPE, text=True)
         path = proc.stdout.readline().strip()
         self.procs.append(proc)
@@ -490,7 +499,7 @@ def test_one_tagged_send_writes_one_line_and_records_a_receipt_with_the_version(
     line = json.loads(inbox[0])
     assert set(line) == {"type", "session_id", "message", "from"}
     assert line["message"] == {"role": "user", "content": receipt["frame"]}
-    assert line["from"].startswith("uds:" + str(sessions.socks) + "/sucoder-")
+    assert re.fullmatch(r"uds:%s/s-[0-9a-f]{8}\.sock" % re.escape(str(sessions.socks)), line["from"])
     assert not os.path.exists(line["from"][4:]), "the status socket outlived the send"
     log = capsys.readouterr().err
     assert "sucoder-local-message: send accepted (claude 2.1.334) for local:" + PROJECT in log
@@ -519,21 +528,144 @@ def test_a_holding_or_refusing_session_still_gets_the_line_and_its_receipt_is_re
     assert ("do not resend" in out.out) if mode == "hold" else ("crossSessionInbound" in out.err)
 
 
-def test_a_receipt_from_another_address_is_not_the_sessions(agent, sessions):
-    session = sessions.start("accept")
-    _, record = record_for(agent, session)
-    [live] = cs.live_sessions(agent.home, agent.user, agent.project())
-    status = cs._StatusSocket(live["socket"])
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-            conn.connect(status.path)
-            conn.sendall(json.dumps({"type": "control", "action": "peer_message_status", "status": "held",
-                                     "from": "uds:/elsewhere/1.sock"}).encode() + b"\n")
-        # Sent by this process, not the session's: ignored either way.
-        assert status.wait(live, time.monotonic() + 0.5) is None
-    finally:
-        status.close()
-    assert not os.path.exists(status.path)
+@pytest.mark.parametrize("mode", ["hold-child", "hold-wrong-from"])
+def test_a_forged_status_receipt_is_ignored(agent, sessions, capsys, mode):
+    """A receipt counts only from the session's own PID and naming its own socket, both at once.
+
+    hold-child: the right ``from``, sent by another process.  hold-wrong-from:
+    sent by the session's process, naming another socket.
+    """
+    session = sessions.start(mode)
+    record_for(agent, session)
+    response = exchange(REQUEST)
+    assert response["state"] == "accepted" and set(response) == {"state", "id"}, response
+    assert json.loads((agent.receipts / (response["id"] + ".json")).read_text())["local_claude"]["status"] == "accepted"
+    assert len([line for line in sessions.lines(session) if line]) == 1
+
+
+def _socks_of_length(root, length):
+    """A private ``cc-socks`` directory whose path is exactly *length* bytes."""
+    pad = length - len(str(root)) - len("/") - len("/cc-socks")
+    assert pad > 0
+    directory = root / ("d" * pad) / "cc-socks"
+    directory.mkdir(parents=True, mode=0o700)
+    directory.parent.chmod(0o700)
+    assert len(os.fsencode(str(directory))) == length
+    return directory
+
+
+@pytest.mark.parametrize("length, state", [(88, "held"), (92, "accepted")])
+def test_a_long_socket_directory_still_gets_a_status_socket_or_says_why_not(
+        agent, sessions, short_root, capsys, length, state):
+    """``s-<hex8>.sock`` fits beside a session socket in an 88-byte directory, where a longer name would not.
+
+    At 92 bytes the session's own ``<pid>.sock`` still fits but no status
+    socket does: the line goes without ``from``, and the log says why.
+    """
+    socks = _socks_of_length(short_root, length)
+    assert len(os.fsencode(str(socks))) + len("/sucoder-0123456789abcdef.sock") > cs.SOCKET_PATH_MAX
+    session = sessions.start("hold", socks=socks)
+    assert len(os.fsencode(session.socket)) <= cs.SOCKET_PATH_MAX
+    record_for(agent, session)
+    capsys.readouterr()
+    response = exchange(REQUEST)
+    assert response["state"] == state, response
+    [line] = [json.loads(line) for line in sessions.lines(session) if line]
+    log = capsys.readouterr().err
+    if state == "held":
+        assert re.fullmatch(r"uds:%s/s-[0-9a-f]{8}\.sock" % re.escape(str(socks)), line["from"])
+        assert sorted(os.listdir(socks)) == [os.path.basename(session.socket)]
+    else:
+        assert "from" not in line
+        assert "no status socket (status_socket_path_too_long)" in log
+
+
+def test_the_status_socket_name_is_never_a_session_socket_name(short_root):
+    for _ in range(50):
+        status = cs._StatusSocket(str(short_root / "1234.sock"))
+        try:
+            name = os.path.basename(status.path)
+            assert re.fullmatch(r"s-[0-9a-f]{8}\.sock", name)
+            assert stat.S_IMODE(os.lstat(status.path).st_mode) == 0o600
+            assert not re.fullmatch(r"[0-9]+(?:-[0-9a-f]{8})?\.sock", name)
+            assert not re.fullmatch(r"(\d+(-[0-9a-f]{8})?|[0-9a-f]{1,16})\.sock", name)  # Claude's shape, 2.1.334
+        finally:
+            status.close()
+        assert not os.path.exists(status.path)
+
+
+def test_a_reused_pid_at_delivery_is_absent_and_nothing_is_written(agent, sessions, monkeypatch):
+    """Charter: Target resolution -- the writing connection rechecks the start time.
+
+    Between resolution and the write the PID now belongs to a process with
+    another start time (it answers the same ``<pid>.sock``): nothing is written.
+    """
+    session = sessions.start()
+    record_for(agent, session)
+    resolve, real_start = cs.live_sessions, cs.process_start
+
+    def then_reused(*args, **kwargs):
+        found = resolve(*args, **kwargs)
+        monkeypatch.setattr(cs, "process_start", lambda pid: "1" if pid == session.pid else real_start(pid))
+        return found
+
+    monkeypatch.setattr(cs, "live_sessions", then_reused)
+    assert exchange(REQUEST) == {"state": "absent"}
+    time.sleep(0.3)
+    assert not any(sessions.lines(session)) and not list(agent.receipts.iterdir())
+
+
+@pytest.mark.parametrize("same_tick", [False, True])
+def test_an_impostor_socket_at_delivery_is_absent_and_gets_nothing(agent, sessions, monkeypatch, same_tick):
+    """The writing connection's SO_PEERCRED must be the session's: a socket swapped in after resolution gets nothing.
+
+    ``same_tick``: the impostor started in the same clock tick as the session,
+    so only the PID tells them apart (start times have a 10 ms granularity).
+    """
+    victim, impostor = sessions.start(), sessions.start()
+    _, record = record_for(agent, victim)
+    resolve, real_start = cs.live_sessions, cs.process_start
+
+    def then_swapped(*args, **kwargs):
+        found = resolve(*args, **kwargs)
+        os.unlink(victim.socket)
+        os.rename(impostor.socket, victim.socket)
+        if same_tick:
+            monkeypatch.setattr(cs, "process_start", lambda pid: record["proc_start"] if pid == impostor.pid
+                                else real_start(pid))
+        return found
+
+    monkeypatch.setattr(cs, "live_sessions", then_swapped)
+    assert exchange(REQUEST) == {"state": "absent"}
+    time.sleep(0.3)
+    assert not any(sessions.lines(impostor)) and not any(sessions.lines(victim))
+
+
+def test_a_record_whose_cwd_is_elsewhere_is_ignored_even_with_a_matching_transcript(agent, sessions, capsys):
+    """``validate``'s cwd check alone: the transcript path is consistent with the other cwd."""
+    session = sessions.start()
+    path, record = record_for(agent, session)
+    elsewhere = str(agent.home / "projects" / "Hold_agent")
+    config = record["config_dir"]
+    transcript = os.path.join(config, "projects", reply_probe.encode_project(elsewhere), record["session_id"] + ".jsonl")
+    _rewrite(path, dict(record, cwd=elsewhere, transcript_path=transcript))
+    assert cs._transcript_problem(dict(record, cwd=elsewhere, transcript_path=transcript)) is None
+    capsys.readouterr()
+    assert exchange(dict(REQUEST, dry_run=True)) == {"state": "absent"}
+    assert "ignored claude record (record_cwd)" in capsys.readouterr().err
+
+
+def test_the_harness_scan_is_only_a_diagnostic(agent, monkeypatch, capsys):
+    """Item 1 of PR 169 round 1: a scan that cannot run (here, any exception) leaves a plain absent."""
+    for error in (ModuleNotFoundError("No module named 'sucoder.attention'"), RuntimeError("boom"), KeyError("x")):
+        def broken(*args, **kwargs):
+            raise error
+        monkeypatch.setattr(cs, "project_harnesses", broken)
+        capsys.readouterr()
+        assert exchange(REQUEST) == {"state": "absent"}
+        assert "send absent (harness_scan_failed)" in capsys.readouterr().err
+    # Nothing the scan needs is imported on first use, after a privilege drop.
+    assert cs.attention.scan_local_launches and cs.reply_probe.encode_project and cs.child_python.module_argv
 
 
 @pytest.mark.parametrize("mode", ["hang", "talk"])
@@ -850,28 +982,82 @@ def test_resume_of_a_claude_receipt_is_an_explicit_unavailable(claude_receipt, m
 
 # ----------------------------------------------------------------- versions
 
+def _run_copy(path, version=None):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(shutil.which("sleep"), path)
+    if version is not None:
+        (path.parent.parent / "package.json").write_text(
+            json.dumps({"name": "@anthropic-ai/claude-code", "version": version}))
+    proc = subprocess.Popen([str(path), "30"])
+    deadline = time.monotonic() + 5
+    while os.readlink("/proc/%d/exe" % proc.pid) != str(path) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return proc
+
+
 def test_the_version_comes_from_the_running_executable(tmp_path):
     """Charter: Version tracking -- native installer path and npm package layout."""
     native = tmp_path / "claude" / "versions" / "2.1.334"
-    package = tmp_path / "node_modules" / "@anthropic-ai" / "claude-code"
-    npm = package / "bin" / "claude.exe"
-    for path in (native, npm):
-        path.parent.mkdir(parents=True)
-        shutil.copy2(shutil.which("sleep"), path)
-    (package / "package.json").write_text(json.dumps({"name": "@anthropic-ai/claude-code", "version": "2.1.335"}))
+    npm = tmp_path / "node_modules" / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe"
     found = []
-    for path in (native, npm):
-        proc = subprocess.Popen([str(path), "30"])
+    for path, version in ((native, None), (npm, "2.1.335")):
+        proc = _run_copy(path, version)
         try:
-            deadline = time.monotonic() + 5
-            while os.readlink("/proc/%d/exe" % proc.pid) != str(path) and time.monotonic() < deadline:
-                time.sleep(0.05)
             found.append(cs.claude_version(proc.pid))
         finally:
             proc.kill()
             proc.wait()
     assert found == ["2.1.334", "2.1.335"]
     assert cs.claude_version(os.getpid()) is None
+
+
+def test_an_npm_update_under_a_running_session_keeps_the_recorded_version(tmp_path):
+    """PR 169 round 1 item 2: a replaced ``claude.exe`` is ``(deleted)``; its new package.json is not its version."""
+    npm = tmp_path / "pkg" / "bin" / "claude.exe"
+    native = tmp_path / "claude" / "versions" / "2.1.334"
+    old, versioned = _run_copy(npm, "2.1.335"), _run_copy(native)
+    try:
+        npm.unlink()
+        shutil.copy2(shutil.which("sleep"), npm)
+        (npm.parent.parent / "package.json").write_text(
+            json.dumps({"name": "@anthropic-ai/claude-code", "version": "2.1.336"}))
+        native.unlink()
+        assert os.readlink("/proc/%d/exe" % old.pid).endswith(" (deleted)")
+        assert cs.claude_version(old.pid) is None
+        assert cs.claude_version(versioned.pid) == "2.1.334"  # a versioned path still names what runs
+    finally:
+        for proc in (old, versioned):
+            proc.kill()
+            proc.wait()
+
+
+@pytest.mark.parametrize("package", ["list", "fifo", "oversized", "link"])
+def test_an_odd_package_json_is_no_version_and_never_blocks(tmp_path, package):
+    """PR 169 round 1 items 1 and 7: a non-object, a FIFO, an oversized file or a link next to claude.exe."""
+    npm = tmp_path / "pkg" / "bin" / "claude.exe"
+    target = npm.parent.parent / "package.json"
+    proc = _run_copy(npm)
+    try:
+        if package == "list":
+            target.write_text("[]")
+        elif package == "fifo":
+            os.mkfifo(str(target))
+        elif package == "oversized":
+            target.write_text(json.dumps({"name": "@anthropic-ai/claude-code", "version": "2.1.335",
+                                          "pad": "x" * cs.PACKAGE_LIMIT}))
+        else:
+            real = tmp_path / "real.json"
+            real.write_text(json.dumps({"name": "@anthropic-ai/claude-code", "version": "2.1.335"}))
+            target.symlink_to(real)
+        result = []
+        worker = Thread(target=lambda: result.append(cs.claude_version(proc.pid)), daemon=True)
+        worker.start()
+        worker.join(5)
+        assert not worker.is_alive(), "claude_version blocked"
+        assert result == [None]
+    finally:
+        proc.kill()
+        proc.wait()
 
 
 # ----------------------------------------------------------------- launch settings

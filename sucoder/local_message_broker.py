@@ -194,8 +194,9 @@ def _absent(agent, project, name):
     """
     try:
         harnesses = claude_sessions.project_harnesses(project, agent.pw_name, os.getuid())
-    except (OSError, ValueError):
-        harnesses = set()
+    except Exception as error:  # noqa: BLE001 -- only a diagnostic: never more than plain absent
+        _log_outcome("send", "absent", "harness_scan_failed", error, name)
+        return {"state": "absent"}
     if "claude" in harnesses:
         _log_outcome("send", "absent", "missing_session_hooks", project=name)
         return {"state": "absent", "reason": "missing_session_hooks"}
@@ -211,7 +212,8 @@ def _send_claude(session, msg_id, line, stamp, who, when, caller, caller_uid, na
     version = claude_sessions.claude_version(session["pid"]) or session.get("version")
     label = "claude " + (version or "version unknown")
     try:
-        state, reason = claude_sessions.deliver(session, line)
+        state, reason = claude_sessions.deliver(
+            session, line, why=lambda why, error=None: _log_outcome("send", "no status socket", why, error, name))
     except claude_sessions.NotSent as error:
         _log_outcome("send", "absent", "session_ended (%s)" % label, error, name)
         return {"state": "absent"}

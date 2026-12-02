@@ -38,6 +38,9 @@ import sys
 import time
 from urllib.parse import unquote
 
+# Imported here, not on first use: the broker may run them after dropping
+# to an account that cannot read SuCoder's source tree.
+from . import attention, child_python, reply_probe
 from .codex_remote_client import process_start
 from .codex_state import project_state_root, scope_id
 from .dispatch_protocol import atomic_json
@@ -55,6 +58,8 @@ RESOLVE_BUDGET = 8.0           # all liveness checks of one send, well inside th
 CLOSE_TIMEOUT = 5.0            # 2.1.334 closes within 0.33 s of the sender's half-close
 STATUS_WAIT = 2.0              # its status receipts came within 0.03 s of the write
 STATUS_LIMIT = 64 * 1024
+PACKAGE_LIMIT = 64 * 1024
+STATUS_BIND_ATTEMPTS = 4
 
 _SESSION = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _RECORD = re.compile(r"([1-9][0-9]{0,9})\.json")
@@ -92,8 +97,6 @@ def project_records(home, user, project):
 
 def hook_command(directory, project):
     """``python -I -m sucoder.claude_sessions hook DIR PROJECT``, importing this SuCoder."""
-    from . import child_python
-
     argv = child_python.module_argv("sucoder.claude_sessions", "hook", str(directory), str(project))
     argv.insert(1, "-I")
     return shlex.join(argv)
@@ -125,27 +128,47 @@ def claude_version(pid):
     The native installer runs ``.../claude/versions/X.Y.Z``; the npm package
     runs ``.../@anthropic-ai/claude-code/bin/claude.exe`` beside its
     ``package.json``.  A running process keeps its executable when an
-    update replaces the file, so this is the version that is running.
+    update replaces the file.  Then ``/proc/PID/exe`` ends in ``(deleted)``:
+    a versioned path still names the running version, but the
+    ``package.json`` beside a replaced ``claude.exe`` describes the update,
+    so the answer is None and the caller keeps the version recorded when
+    the session started.
     """
     try:
         exe = os.readlink("/proc/%d/exe" % pid)
     except (OSError, TypeError):
         return None
-    if exe.endswith(" (deleted)"):
+    deleted = exe.endswith(" (deleted)")
+    if deleted:
         exe = exe[:-len(" (deleted)")]
     name = os.path.basename(exe)
     if _VERSION.fullmatch(name):
         return name
-    package = os.path.join(os.path.dirname(os.path.dirname(exe)), "package.json")
-    try:
-        with open(package, "rb") as handle:
-            data = json.loads(handle.read(65536))
-    except (OSError, ValueError):
+    if deleted:
         return None
+    data = _package_json(os.path.join(os.path.dirname(os.path.dirname(exe)), "package.json"))
     version = data.get("version") if isinstance(data, dict) else None
-    if data.get("name") == "@anthropic-ai/claude-code" and isinstance(version, str) and _VERSION.fullmatch(version):
+    if (isinstance(data, dict) and data.get("name") == "@anthropic-ai/claude-code" and isinstance(version, str)
+            and _VERSION.fullmatch(version)):
         return version
     return None
+
+
+def _package_json(path):
+    """A bounded regular file's JSON, never through a link or blocking on a FIFO; else None."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > PACKAGE_LIMIT:
+                return None
+            raw = handle.read(PACKAGE_LIMIT + 1)
+        return json.loads(raw) if len(raw) <= PACKAGE_LIMIT else None
+    except (OSError, ValueError, RecursionError):
+        return None
 
 
 def _check_private(info, uid):
@@ -231,9 +254,7 @@ def _socket_problem(path, pid, uid):
 
 
 def encode_project(cwd):
-    from .reply_probe import encode_project as encode
-
-    return encode(cwd)
+    return reply_probe.encode_project(cwd)
 
 
 def _transcript_problem(record):
@@ -349,11 +370,9 @@ def project_harnesses(project, user, uid, proc_root="/proc"):
     and whose executable is a harness command.  Only names are returned:
     this says what runs there, never which session to message.
     """
-    from .attention import AGENT_COMMANDS, scan_local_launches
-
     real = os.path.realpath(project)
     found = set()
-    for cwd, agent, _ in scan_local_launches(agent_user=user, agent_uid=uid, proc_root=proc_root):
+    for cwd, agent, _ in attention.scan_local_launches(agent_user=user, agent_uid=uid, proc_root=proc_root):
         if os.path.realpath(cwd) == real:
             found.add(agent)
     try:
@@ -371,7 +390,7 @@ def project_harnesses(project, user, uid, proc_root="/proc"):
             continue
         name = os.path.basename(argv0.decode("utf-8", "replace"))
         name = name[:-len(".exe")] if name.endswith(".exe") else name
-        if name in AGENT_COMMANDS:
+        if name in attention.AGENT_COMMANDS:
             found.add(name)
         elif claude_version(int(pid)) is not None:
             found.add(HARNESS)  # run by its versioned path: .../claude/versions/X.Y.Z
@@ -467,30 +486,46 @@ class _StatusSocket:
     default ``cc-socks`` directories), and only to the process it verified
     as the sender.  That directory is the agent's own 0700 directory, which
     the record check required, so no other account can reach or replace
-    this socket.  The random name is no session's ``<pid>.sock``; the socket
-    is removed when the send ends.
+    this socket.  The short random name ``s-<8 hex>.sock`` is never a
+    session's ``<pid>.sock`` or ``<pid>-<8 hex>.sock``, and leaves room in a
+    long socket directory; the socket is removed when the send ends.
+    Without one, ``why`` hears the reason and held or refused cannot be
+    told from accepted.
     """
 
-    def __init__(self, session_socket):
+    def __init__(self, session_socket, why=None):
         self.path = None
         self.server = None
-        path = os.path.join(os.path.dirname(session_socket), "sucoder-%s.sock" % secrets.token_hex(8))
-        if len(os.fsencode(path)) > SOCKET_PATH_MAX:
+        directory = os.path.dirname(session_socket)
+        for _ in range(STATUS_BIND_ATTEMPTS):
+            path = os.path.join(directory, "s-%s.sock" % secrets.token_hex(4))
+            if len(os.fsencode(path)) > SOCKET_PATH_MAX:
+                if why is not None:
+                    why("status_socket_path_too_long")
+                return
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                server.bind(path)
+            except OSError as error:
+                server.close()
+                if error.errno == errno.EADDRINUSE:
+                    continue  # never another's socket: try another name
+                if why is not None:
+                    why("status_socket_bind", error)
+                return
+            try:
+                os.chmod(path, 0o600)
+                server.listen(4)
+            except OSError as error:
+                server.close()
+                _unlink(path)
+                if why is not None:
+                    why("status_socket_bind", error)
+                return
+            self.path, self.server = path, server
             return
-        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            server.bind(path)
-        except OSError:
-            server.close()
-            return
-        try:
-            os.chmod(path, 0o600)
-            server.listen(4)
-        except OSError:
-            server.close()
-            _unlink(path)
-            return
-        self.path, self.server = path, server
+        if why is not None:
+            why("status_socket_bind")
 
     def wait(self, session, deadline):
         """The first status receipt the session sends before *deadline*, or None."""
@@ -564,15 +599,16 @@ def inbox_line(session, line, reply_to=None):
     return json.dumps(message, separators=(",", ":"), ensure_ascii=True).encode("ascii") + b"\n"
 
 
-def deliver(session, line, status_wait=STATUS_WAIT):
+def deliver(session, line, status_wait=STATUS_WAIT, why=None):
     """Write *line* once to the session's inbox; ``(state, reason)``.
 
     ``accepted``: written and closed in order, and no status receipt said
     otherwise within *status_wait*.  ``held`` or ``refused`` (with a reason):
     the session's receipt said so.  :class:`NotSent` when nothing was written;
     :class:`Uncertain` for any failure after the first byte.  Never retried.
+    ``why(reason, error=None)`` hears why no status socket could be bound.
     """
-    status = _StatusSocket(session["socket"])
+    status = _StatusSocket(session["socket"], why)
     try:
         data = inbox_line(session, line, status.path)
         conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -632,7 +668,7 @@ def broker_answer(entry, project, why=None):
     answers only if it holds that delivery entry itself, and the reply is
     searched only after it; otherwise the lookup is unavailable.
     """
-    from . import local_messages, reply_probe
+    from . import local_messages
     from .messaging import sanitize_reply
 
     def unavailable(reason, error=None):
