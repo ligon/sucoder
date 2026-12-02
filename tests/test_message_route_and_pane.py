@@ -201,12 +201,16 @@ def test_no_route_is_recorded_when_neither_host_answers(monkeypatch, capsys):
 
 # -- 2. the pane that was checked is the pane typed into -----------------------
 
-def test_the_dry_run_names_the_agent_pane_and_no_other(monkeypatch, capsys):
-    trips = _wire(monkeypatch, probe=SAVIO_PANES)
+@pytest.mark.parametrize("probe, agent, other", [
+    (SAVIO_PANES, "%0", "%1"),
+    ("top\tterminal\t%0 top\t%1 claude\t", "%1", "%0"),   # by identity, not position
+])
+def test_the_dry_run_names_the_agent_pane_and_no_other(monkeypatch, capsys, probe, agent, other):
+    trips = _wire(monkeypatch, probe=probe)
     assert _message(dry_run=True) == 0
     out = capsys.readouterr().out
-    assert f"would send to {LABEL}, pane %0 (claude)" in out
-    assert "%1" not in out and "(top)" not in out
+    assert f"would send to {LABEL}, pane {agent} (claude)" in out
+    assert other not in out and "(top)" not in out
     assert "send" not in {t.kind for t in trips}
 
 
