@@ -1491,6 +1491,7 @@ What makes a session reachable:
   It ignores a record that is not the agent's, is group- or world-accessible, sits under a linked or shared directory, names a socket other than =<pid>.sock= in the agent's own 0700 =cc-socks= directory, or names another project, working directory or transcript path.
   It then requires the PID to be alive with the recorded start time, and the socket's =SO_PEERCRED= to name that PID and the agent's UID.
   For that check it connects and closes without writing anything; Claude Code's debug log shows a client that connected and disconnected.
+  A record directory the broker cannot use (unsafe, unreadable, more than 32 records, or liveness checks over their time budget) counts as no Claude session and is logged; a send to the project's Codex conversation goes ahead exactly as before.
   The group-shared attention directory (=~/.sucoder/attention=) is never consulted: the caller may be in the agent's group.
 - An operator's own =--settings= replaces SuCoder's, so that session has no record.
   The launch logs that the broker cannot reach it, and a send answers =absent= with the reason "missing session hooks".
@@ -1522,7 +1523,8 @@ Token handling.
 The broker never sends an auth line and never reads, stores or logs the session's messaging token.
 On Linux the inbox socket is the agent's own 0600 socket in a 0700 directory, and Claude Code documents the auth line as optional there.
 The token is not in the Claude process's environment anyway (Claude Code exports it only to its children), and the hook never reads it.
-If a future Claude Code version requires a token on Linux, it would drop the line and close the connection as it does after a delivery, so the broker could still answer =sent=; the pinned CI test fails at its transcript check instead, and such a version needs the operator's decision before it is pinned.
+A future Claude Code version that requires a token on Linux shows up as the pinned CI test failing at its transcript check, not as an =unavailable= answer: such a version would drop the line and close the connection as it does after a delivery, so the broker could still answer =sent=.
+Such a version needs the operator's decision before it is pinned.
 
 Replies.
 =peek --reply local:ID= reads the receipt's transcript, =<config>/projects/<cwd as dashes>/<session>.jsonl=.

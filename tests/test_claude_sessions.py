@@ -410,12 +410,51 @@ def test_the_group_shared_attention_directory_is_never_trusted(agent, sessions, 
     assert exchange(dict(REQUEST, dry_run=True)) == {"state": "absent"}
 
 
-def test_too_many_records_is_unavailable_not_a_guess(agent, sessions):
-    session = sessions.start()
-    path, record = record_for(agent, session)
+def _flood(path, record):
     for pid in range(1, cs.MAX_RECORDS + 1):
         _rewrite(path.with_name("%d.json" % (10_000_000 + pid)), dict(record, pid=10_000_000 + pid))
-    assert exchange(dict(REQUEST, dry_run=True)) == {"state": "unavailable"}
+
+
+def test_too_many_records_count_as_no_claude_session_and_are_logged(agent, sessions, capsys):
+    session = sessions.start()
+    path, record = record_for(agent, session)
+    _flood(path, record)
+    capsys.readouterr()
+    assert exchange(dict(REQUEST, dry_run=True)) == {"state": "absent"}
+    assert "ignored claude records (claude_records_unreadable)" in capsys.readouterr().err
+    assert not any(sessions.lines(session))
+
+
+@pytest.mark.parametrize("damage", ["too_many_records", "unreadable_directory", "group_writable_directory",
+                                    "liveness_budget"])
+def test_a_broken_claude_record_directory_leaves_a_codex_send_accepted(agent, sessions, monkeypatch, capsys,
+                                                                       damage):
+    """Charter: Codex unchanged -- a Claude record problem is never a Codex send's problem."""
+    session = sessions.start()
+    path, record = record_for(agent, session)
+    if damage == "too_many_records":
+        _flood(path, record)
+    elif damage == "unreadable_directory":
+        path.parent.chmod(0)
+    elif damage == "group_writable_directory":
+        path.parent.chmod(0o770)
+    else:
+        monkeypatch.setattr(cs, "RESOLVE_BUDGET", -1)
+    candidate = {"run": "private", "thread": "private", "cwd": "private", "durable": "private"}
+    delivered = []
+    monkeypatch.setattr(local_messages, "_candidates", lambda *a: [candidate])
+    monkeypatch.setattr(local_messages, "_deliver", lambda c, line: delivered.append((c, line)))
+    capsys.readouterr()
+    try:
+        assert exchange(dict(REQUEST, dry_run=True)) == {"state": "would_send"}
+        response = exchange(REQUEST)
+    finally:
+        path.parent.chmod(0o700)
+    assert response["state"] == "accepted" and set(response) == {"state", "id"}
+    receipt = json.loads((agent.receipts / (response["id"] + ".json")).read_text())
+    assert receipt["local_codex"] == candidate and "local_claude" not in receipt
+    assert len(delivered) == 1 and not any(sessions.lines(session))
+    assert "ignored claude record" in capsys.readouterr().err
 
 
 # ----------------------------------------------------------------- send

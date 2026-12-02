@@ -134,13 +134,15 @@ def _send(caller_uid, projects, request):
     except (OSError, ValueError, KeyError, RemoteError):
         return {"state": "unavailable"}
     # A Claude session counts only through its private record (issue 167).
+    # Records that cannot be read count as none: a Codex send goes ahead as
+    # it did before Claude sessions were reachable.
     try:
         sessions = claude_sessions.live_sessions(
             agent.pw_dir, agent.pw_name, project,
             why=lambda reason, error=None: _log_outcome("send", "ignored claude record", reason, error, name))
-    except (OSError, ValueError) as error:
-        _unavailable("send", "claude_records", error, name)
-        return {"state": "unavailable"}
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
+        _log_outcome("send", "ignored claude records", "claude_records_unreadable", error, name)
+        sessions = []
     if len(candidates) + len(sessions) != 1:
         if candidates or sessions:
             return {"state": "ambiguous"}
