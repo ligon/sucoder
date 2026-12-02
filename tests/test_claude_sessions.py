@@ -1,0 +1,904 @@
+"""Coordinator messaging with local Claude Code sessions through the broker (issue 167).
+
+Charter section 2 (``charters/claude-session-messaging.org`` in the agent
+records) maps to the tests named in each docstring.  Fake sessions are real
+processes with a real Unix socket, so ``SO_PEERCRED`` and process start
+times are the kernel's; the end-to-end tests run the pinned ``claude``
+provider-free (``tests/claude_fixture.py``).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import pwd
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+from threading import Thread
+from types import SimpleNamespace
+import time
+
+import pytest
+import typer
+
+from sucoder import claude_sessions as cs, local_message_broker as broker, local_messages, reply_probe
+from sucoder.codex_remote_client import process_start
+from sucoder.codex_state import scope_id
+from sucoder.messaging import frame, frame_header
+
+pytestmark = pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials required")
+
+PROJECT = "Foo_agent"
+PROJECTS = frozenset({PROJECT, "Hold_agent", "Refuse_agent"})
+TOKEN = "tok-" + "9" * 28
+REQUEST = {"project": PROJECT, "text": "review the handoff", "dry_run": False}
+PREAMBLE = "Another Claude session sent a message:\n"
+SUFFIX = "\n\nThis came from another Claude session — not typed by your user."
+
+# A stand-in Claude session: its own process, listening on <dir>/<pid>.sock.
+# Each connection's bytes go to LOG as one JSON line.  Modes: accept (close
+# after the sender's half-close), hold/refuse (also send a status receipt to
+# the line's `from`), hang (read, never close), talk (answer on the inbox).
+FAKE_SESSION = r"""
+import json, os, socket, sys, threading, time
+directory, mode, log = sys.argv[1:4]
+path = os.path.join(directory, "%d.sock" % os.getpid())
+server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+server.bind(path)
+os.chmod(path, 0o600)
+server.listen(8)
+print(path, flush=True)
+
+def serve(conn):
+    data = b""
+    conn.settimeout(10)
+    try:
+        while True:
+            block = conn.recv(65536)
+            if not block:
+                break
+            data += block
+    except OSError:
+        pass
+    with open(log, "a") as out:
+        out.write(json.dumps(data.decode("utf-8", "replace")) + "\n")
+    if mode == "hang" and data:
+        time.sleep(30)
+    if mode == "talk" and data:
+        conn.sendall(b"surprise\n")
+    conn.close()
+    if mode in ("hold", "refuse") and data:
+        line = json.loads(data.decode().splitlines()[-1])
+        status = {"held": {"status": "held"}, "refuse": {"status": "expired", "status_detail": "refused"}}
+        receipt = dict(status["held" if mode == "hold" else "refuse"], type="control",
+                       action="peer_message_status", reason="test", msgV=1, **{"from": "uds:" + path})
+        back = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        back.connect(line["from"][4:])
+        back.sendall(json.dumps(receipt).encode() + b"\n")
+        back.close()
+
+while True:
+    conn, _ = server.accept()
+    threading.Thread(target=serve, args=(conn,), daemon=True).start()
+"""
+
+
+@pytest.fixture
+def short_root():
+    """A short private directory: a socket path must fit in 107 bytes."""
+    with tempfile.TemporaryDirectory(prefix="sc") as directory:
+        os.chmod(directory, 0o700)
+        yield Path(directory)
+
+
+@pytest.fixture
+def agent(tmp_path, monkeypatch):
+    """The broker's agent account with a throwaway home, and private receipts."""
+    real = pwd.getpwuid
+    home = tmp_path / "home"
+    (home / "projects").mkdir(parents=True)
+    for name in PROJECTS:
+        (home / "projects" / name).mkdir()
+    me = real(os.getuid())
+
+    def getpwuid(uid):
+        entry = real(uid)
+        if uid != os.getuid():
+            return entry
+        return SimpleNamespace(pw_name=entry.pw_name, pw_dir=str(home), pw_uid=entry.pw_uid, pw_gid=entry.pw_gid)
+
+    monkeypatch.setattr(pwd, "getpwuid", getpwuid)
+    receipts = tmp_path / "receipts"
+    receipts.mkdir(mode=0o700)
+    monkeypatch.setattr(broker, "RECEIPTS", receipts)
+    # No Codex conversation anywhere in these tests, and no live process scan.
+    monkeypatch.setattr(local_messages, "_candidates", lambda *a: [])
+    monkeypatch.setattr(cs, "project_harnesses", lambda *a, **k: set())
+    return SimpleNamespace(home=home, user=me.pw_name, receipts=receipts, project=lambda name=PROJECT: str(
+        home / "projects" / name))
+
+
+class Sessions:
+    """Fake sessions: real processes, each listening on its own <pid>.sock."""
+
+    def __init__(self, root):
+        self.root = root
+        self.socks = root / "t" / "cc-socks"
+        self.socks.mkdir(parents=True, mode=0o700)
+        self.procs = []
+
+    def start(self, mode="accept"):
+        log = self.root / ("log-%d" % len(self.procs))
+        proc = subprocess.Popen([sys.executable, "-I", "-c", FAKE_SESSION, str(self.socks), mode, str(log)],
+                                stdout=subprocess.PIPE, text=True)
+        path = proc.stdout.readline().strip()
+        self.procs.append(proc)
+        return SimpleNamespace(proc=proc, pid=proc.pid, socket=path, log=log)
+
+    def lines(self, session):
+        try:
+            return [json.loads(line) for line in session.log.read_text().splitlines()]
+        except FileNotFoundError:
+            return []
+
+    def stop(self):
+        for proc in self.procs:
+            proc.kill()
+            proc.wait()
+
+
+@pytest.fixture
+def sessions(short_root):
+    fake = Sessions(short_root)
+    yield fake
+    fake.stop()
+
+
+def hook(event, directory, project, *, pid, sock=None, sid="00000000-0000-4000-8000-00000000000a",
+         config=None, cwd=None, extra_env=None):
+    """Run the real hook command, as Claude Code does: ``sh -c`` with the event on stdin."""
+    cwd = cwd or project
+    config = config or str(Path(directory).parents[5] / ".claude")
+    payload = {"session_id": sid, "hook_event_name": event, "cwd": cwd,
+               "transcript_path": os.path.join(config, "projects", reply_probe.encode_project(cwd), sid + ".jsonl")}
+    payload["source" if event == "SessionStart" else "reason"] = "startup" if event == "SessionStart" else "other"
+    env = {"PATH": "/usr/bin:/bin", "CLAUDE_PID": str(pid), "CLAUDE_CODE_MESSAGING_TOKEN": TOKEN,
+           **({"CLAUDE_CODE_MESSAGING_SOCKET": sock} if sock else {}), **(extra_env or {})}
+    command = cs.settings(directory, project)["hooks"][event][0]["hooks"][0]["command"]
+    return subprocess.run(["sh", "-c", command], input=json.dumps(payload), env=env, text=True,
+                          capture_output=True, timeout=60)
+
+
+def record_for(agent, session, name=PROJECT, **fields):
+    """Register a fake session through the real SessionStart hook; optionally edit its record."""
+    project = agent.project(name)
+    directory = cs.project_records(agent.home, agent.user, project)
+    result = hook("SessionStart", directory, project, pid=session.pid, sock=session.socket,
+                  sid=fields.pop("sid", "00000000-0000-4000-8000-%012x" % session.pid))
+    assert result.returncode == 0 and not result.stderr, result.stderr
+    path = directory / ("%d.json" % session.pid)
+    record = json.loads(path.read_text())
+    if fields:
+        record.update(fields)
+        _rewrite(path, record)
+    return path, record
+
+
+def _rewrite(path, record):
+    path.write_text(json.dumps(record))
+    path.chmod(0o600)
+
+
+def exchange(request, *, uid=None, projects=PROJECTS):
+    server, client = socket.socketpair()
+    with server, client:
+        worker = Thread(target=broker.serve_connection, args=(server, os.getuid() if uid is None else uid, projects))
+        worker.start()
+        try:
+            greeting = broker._read_frame(client, 3)
+            if greeting != {"state": "ready"}:
+                return greeting
+            broker._write_frame(client, request)
+            return broker._read_frame(client, 30)
+        finally:
+            client.close()
+            worker.join(30)
+            assert not worker.is_alive()
+
+
+# ----------------------------------------------------------------- the hook and its record
+
+def test_the_hook_writes_a_private_record_and_session_end_retires_only_its_own(agent, sessions):
+    """Charter: Target resolution (SessionEnd) and Token handling: the hook's record holds no token."""
+    session = sessions.start()
+    path, record = record_for(agent, session, sid="00000000-0000-4000-8000-000000000001")
+    assert record["harness"] == "claude" and record["pid"] == session.pid
+    assert record["proc_start"] == process_start(session.pid) and record["socket"] == session.socket
+    assert record["project"] == agent.project() and record["source"] == "startup"
+    assert TOKEN not in path.read_text() and "token" not in path.read_text().lower()
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    chain = path.parent
+    while chain.name != ".sucoder-project-state":
+        assert stat.S_IMODE(chain.stat().st_mode) == 0o700, chain
+        chain = chain.parent
+    assert stat.S_IMODE(chain.stat().st_mode) == 0o700
+    directory, project = path.parent, agent.project()
+    # A SessionEnd of another conversation (an earlier one, before /clear) keeps it.
+    hook("SessionEnd", directory, project, pid=session.pid, sid="00000000-0000-4000-8000-000000000002")
+    assert path.exists()
+    hook("SessionEnd", directory, project, pid=session.pid, sid="00000000-0000-4000-8000-000000000001")
+    assert not path.exists()
+
+
+def test_clear_rewrites_the_record_with_the_new_session_id(agent, sessions):
+    session = sessions.start()
+    path, _ = record_for(agent, session, sid="00000000-0000-4000-8000-000000000001")
+    hook("SessionEnd", path.parent, agent.project(), pid=session.pid, sock=session.socket,
+         sid="00000000-0000-4000-8000-000000000001")
+    hook("SessionStart", path.parent, agent.project(), pid=session.pid, sock=session.socket,
+         sid="00000000-0000-4000-8000-000000000003")
+    assert json.loads(path.read_text())["session_id"] == "00000000-0000-4000-8000-000000000003"
+    [live] = cs.live_sessions(agent.home, agent.user, agent.project())
+    line = json.loads(cs.inbox_line(live, "[message 01234567 from a@b via sucoder, now] hi"))
+    assert line["session_id"] == "00000000-0000-4000-8000-000000000003"
+
+
+@pytest.mark.parametrize("damage", ["garbage", "no_pid", "unsafe_chain", "messaging_off"])
+def test_the_hook_never_fails_the_session_and_writes_nothing_unsound(agent, sessions, damage):
+    session = sessions.start()
+    project = agent.project()
+    directory = cs.project_records(agent.home, agent.user, project)
+    command = cs.settings(directory, project)["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+    if damage == "garbage":
+        result = subprocess.run(["sh", "-c", command], input="{not json", text=True, capture_output=True,
+                                env={"CLAUDE_PID": str(session.pid), "CLAUDE_CODE_MESSAGING_SOCKET": session.socket})
+    elif damage == "no_pid":
+        result = hook("SessionStart", directory, project, pid="", sock=session.socket)
+    elif damage == "unsafe_chain":
+        state = agent.home / ".sucoder-project-state"
+        state.mkdir(mode=0o700)
+        state.chmod(0o770)
+        result = hook("SessionStart", directory, project, pid=session.pid, sock=session.socket)
+    else:
+        result = hook("SessionStart", directory, project, pid=session.pid)
+    assert result.returncode == 0
+    assert TOKEN not in result.stderr + result.stdout
+    assert not list(directory.glob("*.json")) if directory.exists() else True
+
+
+def test_a_new_session_prunes_records_of_sessions_that_crashed(agent, sessions):
+    first, second = sessions.start(), sessions.start()
+    stale, _ = record_for(agent, first)
+    first.proc.kill()
+    first.proc.wait()
+    record_for(agent, second)
+    assert not stale.exists()
+
+
+# ----------------------------------------------------------------- resolution and integrity
+
+def test_target_is_exactly_one_live_recorded_session(agent, sessions, capsys):
+    """Charter: Target resolution -- zero absent, several ambiguous, ended absent."""
+    assert exchange(REQUEST) == {"state": "absent"}
+    one, two = sessions.start(), sessions.start()
+    record_for(agent, one)
+    assert exchange(dict(REQUEST, dry_run=True)) == {"state": "would_send"}
+    record_for(agent, two)
+    assert exchange(dict(REQUEST, dry_run=True)) == {"state": "ambiguous"}
+    # A dead PID: the second session crashed without SessionEnd, its record and socket file stay.
+    two.proc.kill()
+    two.proc.wait()
+    assert exchange(dict(REQUEST, dry_run=True)) == {"state": "would_send"}
+    assert not any(line for line in sessions.lines(one) + sessions.lines(two)), "resolution wrote to an inbox"
+
+
+def test_a_refused_socket_or_a_session_end_is_absent(agent, sessions):
+    """Charter: Target resolution -- refused socket, SessionEnd record."""
+    session = sessions.start()
+    path, record = record_for(agent, session)
+    os.unlink(session.socket)
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(session.socket)  # the path exists, nobody listens: connect is refused
+    try:
+        assert exchange(dict(REQUEST, dry_run=True)) == {"state": "absent"}
+    finally:
+        listener.close()
+    other = sessions.start()
+    path, record = record_for(agent, other)
+    assert exchange(dict(REQUEST, dry_run=True)) == {"state": "would_send"}
+    hook("SessionEnd", path.parent, agent.project(), pid=other.pid, sid=record["session_id"])
+    assert exchange(dict(REQUEST, dry_run=True)) == {"state": "absent"}
+
+
+def test_a_socket_answered_by_another_process_is_not_the_session(agent, sessions):
+    """SO_PEERCRED must name the recorded PID: a socket bound by another process is ignored."""
+    victim, impostor = sessions.start(), sessions.start()
+    _, record = record_for(agent, victim)
+    os.unlink(victim.socket)
+    os.rename(impostor.socket, victim.socket)
+    assert exchange(dict(REQUEST, dry_run=True)) == {"state": "absent"}
+    assert not any(sessions.lines(impostor))
+
+
+def _stat_as(monkeypatch, match, **changes):
+    real = os.fstat
+
+    def fstat(fd):
+        info = real(fd)
+        if match(info):
+            values = list(info)
+            for index, key in ((stat.ST_UID, "uid"), (stat.ST_MODE, "mode"), (stat.ST_NLINK, "nlink")):
+                if key in changes:
+                    values[index] = changes[key]
+            return os.stat_result(values)
+        return info
+
+    monkeypatch.setattr(cs.os, "fstat", fstat)
+
+
+@pytest.mark.parametrize("damage", [
+    "foreign_record", "group_readable_record", "linked_record", "group_writable_directory", "linked_directory",
+    "socket_outside_cc_socks", "socket_named_for_another_pid", "socket_in_shared_directory", "socket_symlink",
+    "relative_socket", "other_project", "cwd_elsewhere", "transcript_elsewhere", "wrong_pid_field",
+])
+def test_an_unsound_record_is_ignored(agent, sessions, short_root, monkeypatch, capsys, damage):
+    """Charter: Record integrity -- foreign owner, group- or world-writable place, socket elsewhere."""
+    session = sessions.start()
+    path, record = record_for(agent, session)
+    assert exchange(dict(REQUEST, dry_run=True)) == {"state": "would_send"}
+    elsewhere = short_root / "elsewhere"
+    if damage == "foreign_record":
+        _stat_as(monkeypatch, lambda info: stat.S_ISREG(info.st_mode), uid=os.getuid() + 1)
+    elif damage == "group_readable_record":
+        path.chmod(0o640)
+    elif damage == "linked_record":
+        target = path.with_name("real")
+        path.rename(target)
+        path.symlink_to(target.name)
+    elif damage == "group_writable_directory":
+        path.parent.parent.chmod(0o770)
+    elif damage == "linked_directory":
+        sessions_dir = path.parent
+        moved = sessions_dir.with_name("moved")
+        sessions_dir.rename(moved)
+        sessions_dir.symlink_to(moved)
+    elif damage == "socket_outside_cc_socks":
+        elsewhere.mkdir(mode=0o700)
+        os.rename(session.socket, elsewhere / os.path.basename(session.socket))
+        _rewrite(path, dict(record, socket=str(elsewhere / os.path.basename(session.socket))))
+    elif damage == "socket_named_for_another_pid":
+        moved = os.path.join(os.path.dirname(session.socket), "%d.sock" % (session.pid + 1))
+        os.rename(session.socket, moved)
+        _rewrite(path, dict(record, socket=moved))
+    elif damage == "socket_in_shared_directory":
+        os.chmod(os.path.dirname(session.socket), 0o750)
+    elif damage == "socket_symlink":
+        real = session.socket + ".real"
+        os.rename(session.socket, real)
+        os.symlink(real, session.socket)
+    elif damage == "relative_socket":
+        _rewrite(path, dict(record, socket=os.path.relpath(session.socket)))
+    elif damage == "other_project":
+        _rewrite(path, dict(record, project=agent.project("Hold_agent")))
+    elif damage == "cwd_elsewhere":
+        _rewrite(path, dict(record, cwd=str(agent.home)))
+    elif damage == "transcript_elsewhere":
+        _rewrite(path, dict(record, transcript_path="/tmp/x.jsonl"))
+    elif damage == "wrong_pid_field":
+        _rewrite(path, dict(record, pid=record["pid"] + 1))
+    capsys.readouterr()
+    assert exchange(dict(REQUEST, dry_run=True)) == {"state": "absent"}
+    assert exchange(REQUEST) == {"state": "absent"}
+    assert not any(sessions.lines(session))
+    assert "ignored claude record" in capsys.readouterr().err
+
+
+def test_the_group_shared_attention_directory_is_never_trusted(agent, sessions, monkeypatch):
+    """A record Coordinator could write (it is in the agent's group) names no target."""
+    session = sessions.start()
+    attention = agent.home / ".sucoder" / "attention"
+    attention.mkdir(parents=True)
+    path, record = record_for(agent, session)
+    (attention / ("%d.json" % session.pid)).write_text(path.read_text())
+    path.unlink()
+    monkeypatch.setenv("SUCODER_ATTENTION_DIR", str(attention))
+    assert exchange(dict(REQUEST, dry_run=True)) == {"state": "absent"}
+
+
+def test_too_many_records_is_unavailable_not_a_guess(agent, sessions):
+    session = sessions.start()
+    path, record = record_for(agent, session)
+    for pid in range(1, cs.MAX_RECORDS + 1):
+        _rewrite(path.with_name("%d.json" % (10_000_000 + pid)), dict(record, pid=10_000_000 + pid))
+    assert exchange(dict(REQUEST, dry_run=True)) == {"state": "unavailable"}
+
+
+# ----------------------------------------------------------------- send
+
+def test_dry_run_confirms_one_claude_session_and_submits_nothing(agent, sessions):
+    """Charter: Dry run."""
+    session = sessions.start()
+    record_for(agent, session)
+    assert exchange(dict(REQUEST, dry_run=True)) == {"state": "would_send"}
+    time.sleep(0.3)
+    assert not any(sessions.lines(session)) and not list(agent.receipts.iterdir())
+
+
+def test_one_tagged_send_writes_one_line_and_records_a_receipt_with_the_version(agent, sessions, capsys,
+                                                                               monkeypatch):
+    """Charter: One tagged send (unit form), Version tracking, Token handling."""
+    monkeypatch.setenv("CLAUDE_CODE_MESSAGING_TOKEN", TOKEN)
+    session = sessions.start()
+    path, record = record_for(agent, session, version="2.1.334")
+    capsys.readouterr()
+    response = exchange(REQUEST)
+    assert set(response) == {"state", "id"} and response["state"] == "accepted"
+    msg_id = response["id"]
+    receipt = json.loads((agent.receipts / (msg_id + ".json")).read_text())
+    binding = receipt["local_claude"]
+    assert binding["version"] == "2.1.334" and binding["status"] == "accepted"
+    assert binding["sender_pid"] == os.getpid() and binding["sender_start"] == process_start(os.getpid())
+    assert binding["pid"] == session.pid and binding["session_id"] == record["session_id"]
+    assert "local_codex" not in receipt and receipt["local_broker_uid"] == os.getuid()
+    assert receipt["frame"].startswith("[message %s from " % msg_id)
+    inbox = [line for line in sessions.lines(session) if line]
+    assert len(inbox) == 1
+    line = json.loads(inbox[0])
+    assert set(line) == {"type", "session_id", "message", "from"}
+    assert line["message"] == {"role": "user", "content": receipt["frame"]}
+    assert line["from"].startswith("uds:" + str(sessions.socks) + "/sucoder-")
+    assert not os.path.exists(line["from"][4:]), "the status socket outlived the send"
+    log = capsys.readouterr().err
+    assert "sucoder-local-message: send accepted (claude 2.1.334) for local:" + PROJECT in log
+    for artifact in (inbox[0], json.dumps(receipt), log, json.dumps(response), path.read_text()):
+        assert TOKEN not in artifact and '"auth"' not in artifact
+
+
+@pytest.mark.parametrize("mode, state, code", [("hold", "held", 4), ("refuse", "refused", 3)])
+def test_a_holding_or_refusing_session_still_gets_the_line_and_its_receipt_is_reported(
+        agent, sessions, capsys, mode, state, code, monkeypatch):
+    """Charter: Inbound policy -- sent anyway; held exits 4 with no resend, refused exits 3."""
+    session = sessions.start(mode)
+    record_for(agent, session)
+    response = exchange(REQUEST)
+    assert response["state"] == state and (response.get("reason") == "inbound_policy") == (mode == "refuse")
+    receipt = json.loads((agent.receipts / (response["id"] + ".json")).read_text())
+    assert receipt["local_claude"]["status"] == state
+    assert len([line for line in sessions.lines(session) if line]) == 1
+    assert "send %s (claude" % state in capsys.readouterr().err
+    # The client: exit 4 never resends, exit 3 names the refusal.
+    monkeypatch.setattr(broker, "_broker_channel", _canned(response))
+    with pytest.raises(typer.Exit) as err:
+        broker.send_delegated(PROJECT, "text", 0, False)
+    assert err.value.exit_code == code
+    out = capsys.readouterr()
+    assert ("do not resend" in out.out) if mode == "hold" else ("crossSessionInbound" in out.err)
+
+
+def test_a_receipt_from_another_address_is_not_the_sessions(agent, sessions):
+    session = sessions.start("accept")
+    _, record = record_for(agent, session)
+    [live] = cs.live_sessions(agent.home, agent.user, agent.project())
+    status = cs._StatusSocket(live["socket"])
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.connect(status.path)
+            conn.sendall(json.dumps({"type": "control", "action": "peer_message_status", "status": "held",
+                                     "from": "uds:/elsewhere/1.sock"}).encode() + b"\n")
+        # Sent by this process, not the session's: ignored either way.
+        assert status.wait(live, time.monotonic() + 0.5) is None
+    finally:
+        status.close()
+    assert not os.path.exists(status.path)
+
+
+@pytest.mark.parametrize("mode", ["hang", "talk"])
+def test_an_acknowledgement_lost_after_the_write_is_unknown_and_never_resent(agent, sessions, monkeypatch, mode):
+    """Charter: Uncertain delivery."""
+    monkeypatch.setattr(cs, "CLOSE_TIMEOUT", 0.5)
+    session = sessions.start(mode)
+    record_for(agent, session)
+    response = exchange(REQUEST)
+    assert response["state"] == "unknown" and broker.replies.valid_message_id(response["id"])
+    time.sleep(0.6 if mode == "hang" else 0.2)
+    assert len([line for line in sessions.lines(session) if line]) <= 1
+    assert not list(agent.receipts.iterdir())
+
+
+def test_a_session_gone_before_the_write_is_absent_and_nothing_is_written(agent, sessions, monkeypatch):
+    session = sessions.start()
+    record_for(agent, session)
+    resolve = cs.live_sessions
+
+    def then_gone(*args, **kwargs):
+        found = resolve(*args, **kwargs)
+        session.proc.kill()
+        session.proc.wait()
+        return found
+
+    monkeypatch.setattr(cs, "live_sessions", then_gone)
+    assert exchange(REQUEST) == {"state": "absent"}
+
+
+def test_a_codex_conversation_beside_a_claude_session_is_ambiguous(agent, sessions, monkeypatch):
+    session = sessions.start()
+    record_for(agent, session)
+    monkeypatch.setattr(local_messages, "_candidates", lambda *a: [{"run": "r", "thread": "t"}])
+    monkeypatch.setattr(local_messages, "_deliver", lambda *a: pytest.fail("delivered to one of two"))
+    assert exchange(REQUEST) == {"state": "ambiguous"}
+    assert not any(sessions.lines(session))
+
+
+def test_admission_precedes_any_claude_record(agent, sessions, monkeypatch):
+    """Charter: Admission, for Claude targets (unit form; CI runs it with real UIDs)."""
+    session = sessions.start()
+    record_for(agent, session)
+    read = broker._read_frame
+    monkeypatch.setattr(cs, "live_sessions", lambda *a, **k: pytest.fail("looked up a record"))
+    monkeypatch.setattr(broker, "_read_frame", lambda *a: pytest.fail("read a request from an unadmitted caller"))
+    server, client = socket.socketpair()
+    with server, client:
+        broker.serve_connection(server, os.getuid() + 1, PROJECTS)
+        assert read(client, 3) == {"state": "denied"}
+    assert not any(sessions.lines(session))
+
+
+def test_an_unlisted_project_is_refused_before_any_record(agent, sessions, monkeypatch):
+    session = sessions.start()
+    record_for(agent, session)
+    monkeypatch.setattr(cs, "live_sessions", lambda *a, **k: pytest.fail("looked up a record"))
+    assert exchange(REQUEST, projects=frozenset({"Other_agent"})) == {"state": "refused"}
+
+
+# ----------------------------------------------------------------- what is visibly running
+
+def _fake_proc(root, procs):
+    for pid, (cwd, argv) in procs.items():
+        base = root / str(pid)
+        base.mkdir(parents=True)
+        (base / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
+        (base / "cwd").symlink_to(cwd)
+    return root
+
+
+def test_project_harnesses_sees_wrapped_and_exec_style_launches(tmp_path):
+    project = tmp_path / "projects" / PROJECT
+    project.mkdir(parents=True)
+    me = pwd.getpwuid(os.getuid()).pw_name
+    wrapped = "cd %s || exit 1; umask 0007; agy --flag" % project
+    proc = _fake_proc(tmp_path / "proc", {
+        101: (str(tmp_path), ["bash", "-c", wrapped]),
+        102: (str(project), ["/opt/bin/gemini", "x"]),
+        103: (str(tmp_path), ["/usr/bin/codex"]),
+        104: (str(project), ["/usr/bin/python3", "x"]),
+    })
+    assert cs.project_harnesses(str(project), me, os.getuid(), proc_root=str(proc)) == {"agy", "gemini"}
+
+
+def test_an_unsupported_harness_is_named_never_no_loaded_codex(agent, monkeypatch, capsys):
+    """Charter: Unsupported harness."""
+    monkeypatch.setattr(cs, "project_harnesses", lambda *a, **k: {"agy"})
+    response = exchange(REQUEST)
+    assert response == {"state": "unavailable", "reason": "unsupported_harness", "harness": "agy"}
+    assert exchange(dict(REQUEST, dry_run=True)) == response
+    monkeypatch.setattr(broker, "_broker_channel", _canned(response))
+    with pytest.raises(typer.Exit) as err:
+        broker.send_delegated(PROJECT, "text", 0, False)
+    assert err.value.exit_code == 3
+    text = capsys.readouterr().err
+    assert "Antigravity (agy)" in text and "No loaded" not in text and "Codex conversations" not in text
+
+
+def test_a_claude_session_without_hooks_is_absent_for_missing_session_hooks(agent, monkeypatch, capsys):
+    """Charter 0: an operator --settings replaces SuCoder's hooks; the reason names them."""
+    monkeypatch.setattr(cs, "project_harnesses", lambda *a, **k: {"claude"})
+    response = exchange(REQUEST)
+    assert response == {"state": "absent", "reason": "missing_session_hooks"}
+    monkeypatch.setattr(broker, "_broker_channel", _canned(response))
+    with pytest.raises(typer.Exit) as err:
+        broker.send_delegated(PROJECT, "text", 0, False)
+    assert err.value.exit_code == 1
+    assert "session hooks" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("state, code, needle", [
+    ({"state": "absent"}, 1, "No live local session"),
+    ({"state": "ambiguous"}, 1, "Multiple live local sessions"),
+    ({"state": "unavailable"}, 3, "Local messaging unavailable"),
+    ({"state": "unavailable", "reason": "unsupported_harness", "harness": "rm -rf"}, 3, "could not resolve"),
+])
+def test_client_text_is_harness_neutral(state, code, needle, monkeypatch, capsys):
+    monkeypatch.setattr(broker, "_broker_channel", _canned(state))
+    with pytest.raises(typer.Exit) as err:
+        broker.send_delegated(PROJECT, "text", 0, False)
+    assert err.value.exit_code == code
+    text = capsys.readouterr().err
+    assert needle in text and "Codex conversations" not in text
+
+
+def _canned(response):
+    from contextlib import contextmanager
+
+    @contextmanager
+    def channel():
+        left, right = socket.socketpair()
+        with left, right:
+            broker._write_frame(right, response)
+            right.shutdown(socket.SHUT_WR)
+            yield left
+
+    return channel
+
+
+# ----------------------------------------------------------------- replies
+
+ID = "0123abcd"
+WHO = "coordinator@host"
+WHEN = "2026-12-02 12:00 UTC"
+LINE = frame("please review", WHO, WHEN, ID)
+SENT = 1796210000.0
+
+
+def _stamp(offset):
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(SENT + offset)) + ".000Z"
+
+
+def peer(text, pid, start, offset=1, kind="peer"):
+    return {"type": "user", "isMeta": True, "promptSource": "system", "turnOrigin": "peer",
+            "origin": {"kind": kind, "from": "unknown", "verifiedPeerPid": pid, "verifiedPeerProcStart": start},
+            "message": {"role": "user", "content": PREAMBLE + text + SUFFIX}, "timestamp": _stamp(offset)}
+
+
+def said(text, offset=2, end=True):
+    return {"type": "assistant", "timestamp": _stamp(offset),
+            "message": {"role": "assistant", "content": [{"type": "text", "text": text}],
+                        "stop_reason": "end_turn" if end else None}}
+
+
+def jsonl(*entries):
+    return "".join(json.dumps(e) + "\n" for e in entries).encode()
+
+
+def test_strict_peer_reading_takes_only_the_brokers_own_delivery():
+    """Charter: Correlated reply (reader): the peer entry with the broker's PID and start time."""
+    me = {"pid": 4242, "start": "777"}
+    header = frame_header(WHO, WHEN, ID)
+
+    def read(*entries):
+        return reply_probe.read_transcript(jsonl(*entries), "claude", ID, header, SENT, expected_frame=LINE,
+                                           expected_peer=me)
+
+    enqueue = {"type": "queue-operation", "operation": "enqueue", "content": LINE, "timestamp": _stamp(0.5)}
+    tools = {"type": "tools-used", "timestamp": _stamp(1.5)}
+    cost = {"type": "cost-state", "timestamp": _stamp(1.6)}
+    good = read(enqueue, peer(LINE, 4242, "777"), tools, cost, said("REPLY %s: done" % ID))
+    assert good == {"status": "replied", "reply": "done", "source": "transcript"}
+    # Another process (a forged sender), another start time, a typed copy: never the delivery.
+    assert read(peer(LINE, 4243, "777"), said("REPLY %s: forged" % ID))["status"] == "absent"
+    assert read(peer(LINE, 4242, "778"), said("REPLY %s: forged" % ID))["status"] == "absent"
+    typed = {"type": "user", "message": {"role": "user", "content": LINE}, "timestamp": _stamp(1)}
+    assert read(typed, said("REPLY %s: forged" % ID))["status"] == "absent"
+    # The frame must be the whole second line, not a prefix of it.
+    assert read(peer(LINE + " and more", 4242, "777"), said("REPLY %s: x" % ID))["status"] == "absent"
+    # Another peer message after ours closes the window before its reply.
+    other = peer("[message 99999999 from x via sucoder, now] hi", 5, "1", offset=1.5)
+    assert read(peer(LINE, 4242, "777"), other, said("REPLY %s: late" % ID))["status"] == "seen"
+    # An unknown entry after the delivery is drift: unrecognized, never a guess.
+    assert read(peer(LINE, 4242, "777"), {"type": "brand-new", "timestamp": _stamp(1.5)},
+                said("REPLY %s: x" % ID))["status"] == "unrecognized"
+    # Mid-turn delivery is wrapped with another fixed preamble.
+    mid = peer(LINE, 4242, "777")
+    mid["message"]["content"] = "Another Claude session sent a message while you were working:\n" + LINE
+    assert read(mid, said("REPLY %s: done" % ID))["status"] == "replied"
+
+
+def test_peer_entries_leave_the_typed_delivery_reader_as_it_was():
+    header = frame_header(WHO, WHEN, ID)
+    typed = {"type": "user", "message": {"role": "user", "content": LINE}, "timestamp": _stamp(1)}
+    data = jsonl(typed, said("REPLY %s: typed" % ID))
+    assert reply_probe.read_transcript(data, "claude", ID, header, SENT)["status"] == "replied"
+    # A peer message after the typed delivery is another input: the window closes.
+    later = jsonl(typed, peer("[message 99999999 from x via sucoder, now] hi", 5, "1"), said("REPLY %s: x" % ID))
+    assert reply_probe.read_transcript(later, "claude", ID, header, SENT)["status"] == "seen"
+    assert reply_probe.claude_events({"type": "user", "isMeta": True, "message": {"content": "x"}}) == []
+    assert reply_probe.claude_events({"type": "tools-used"}) == [] and reply_probe.claude_events(
+        {"type": "cost-state"}) == []
+
+
+@pytest.fixture
+def claude_receipt(agent):
+    config = agent.home / ".claude"
+    project = agent.project()
+    sid = "00000000-0000-4000-8000-0000000000aa"
+    transcript = config / "projects" / reply_probe.encode_project(project) / (sid + ".jsonl")
+    transcript.parent.mkdir(parents=True)
+    (config / "projects").chmod(0o700)
+    config.chmod(0o775)  # as on vantage: the trusted root is projects/, below it
+    entry = {"id": ID, "sent_epoch": SENT, "sent_at": "x", "frame": LINE, "header": frame_header(WHO, WHEN, ID),
+             "recipient": {"mirror": "local:" + PROJECT}, "account": "coordinator", "local_broker_uid": os.getuid(),
+             "local_claude": {"pid": 77, "proc_start": "1", "session_id": sid, "transcript_path": str(transcript),
+                              "config_dir": str(config), "socket": "/x/cc-socks/77.sock", "cwd": project,
+                              "version": "2.1.334", "sender_pid": 4242, "sender_start": "777", "status": "accepted"}}
+    broker._save_receipt(ID, entry)
+    return SimpleNamespace(transcript=transcript, entry=entry, config=config)
+
+
+def test_peek_reply_returns_exactly_the_tagged_line_of_the_brokers_delivery(claude_receipt, monkeypatch):
+    """Charter: Correlated reply (unit form): ``peek --reply local:ID`` through the broker."""
+    monkeypatch.setattr(local_messages, "broker_answer", lambda *a, **k: pytest.fail("Codex reader used"))
+    query = {"operation": "reply", "id": ID}
+    assert exchange(query) == {"state": "no_reply"}  # no transcript yet: nothing taken in
+    claude_receipt.transcript.write_bytes(jsonl(said("earlier", offset=-100)))
+    assert exchange(query) == {"state": "no_reply"}
+    claude_receipt.transcript.write_bytes(jsonl(said("earlier", offset=-100), peer(LINE, 4242, "777"),
+                                                said("REPLY %s: reviewed\nmore text" % ID)))
+    assert exchange(query) == {"state": "replied", "reply": "reviewed"}
+    assert exchange(query, uid=os.getuid() + 1) == {"state": "denied"}
+    assert exchange(query, projects=frozenset({"Other_agent"})) == {"state": "not_found"}
+
+
+@pytest.mark.parametrize("damage", ["group_writable_projects", "foreign_sender", "linked_transcript",
+                                    "drift", "binding"])
+def test_an_unsafe_or_unproven_claude_reply_never_reaches_the_caller(claude_receipt, damage, capsys):
+    claude_receipt.transcript.write_bytes(jsonl(peer(LINE, 4242, "777"), said("REPLY %s: reviewed" % ID)))
+    expected = {"state": "unavailable"}
+    if damage == "group_writable_projects":
+        (claude_receipt.config / "projects").chmod(0o770)
+    elif damage == "foreign_sender":
+        claude_receipt.transcript.write_bytes(jsonl(peer(LINE, 1, "777"), said("REPLY %s: forged" % ID)))
+        expected = {"state": "no_reply"}
+    elif damage == "linked_transcript":
+        real = claude_receipt.transcript.with_name("real.jsonl")
+        claude_receipt.transcript.rename(real)
+        claude_receipt.transcript.symlink_to(real.name)
+    elif damage == "drift":
+        claude_receipt.transcript.write_bytes(jsonl(peer(LINE, 4242, "777"), {"type": "brand-new"},
+                                                    said("REPLY %s: reviewed" % ID)))
+    else:
+        entry = dict(claude_receipt.entry)
+        entry["local_claude"] = dict(entry["local_claude"], transcript_path="/etc/passwd")
+        broker._save_receipt(ID, entry)
+    assert exchange({"operation": "reply", "id": ID}) == expected
+    if expected["state"] == "unavailable":
+        assert "reply unavailable" in capsys.readouterr().err
+
+
+def test_resume_of_a_claude_receipt_is_an_explicit_unavailable(claude_receipt, monkeypatch):
+    from sucoder import local_resume
+
+    monkeypatch.setattr(local_resume, "resume", lambda *a, **k: pytest.fail("resume tried a Claude receipt"))
+    response = exchange({"operation": "resume", "id": ID, "dry_run": False})
+    assert response["state"] == "unavailable" and response["reason"] == "claude_session"
+
+
+# ----------------------------------------------------------------- versions
+
+def test_the_version_comes_from_the_running_executable(tmp_path):
+    """Charter: Version tracking -- native installer path and npm package layout."""
+    native = tmp_path / "claude" / "versions" / "2.1.334"
+    package = tmp_path / "node_modules" / "@anthropic-ai" / "claude-code"
+    npm = package / "bin" / "claude.exe"
+    for path in (native, npm):
+        path.parent.mkdir(parents=True)
+        shutil.copy2(shutil.which("sleep"), path)
+    (package / "package.json").write_text(json.dumps({"name": "@anthropic-ai/claude-code", "version": "2.1.335"}))
+    found = []
+    for path in (native, npm):
+        proc = subprocess.Popen([str(path), "30"])
+        try:
+            deadline = time.monotonic() + 5
+            while os.readlink("/proc/%d/exe" % proc.pid) != str(path) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            found.append(cs.claude_version(proc.pid))
+        finally:
+            proc.kill()
+            proc.wait()
+    assert found == ["2.1.334", "2.1.335"]
+    assert cs.claude_version(os.getpid()) is None
+
+
+# ----------------------------------------------------------------- launch settings
+
+def _session_settings(argv):
+    assert argv.count("--settings") == 1
+    return json.loads(argv[argv.index("--settings") + 1])
+
+
+@pytest.mark.parametrize("attention, auth", [(False, False), (True, False), (False, True), (True, True)])
+def test_a_project_launch_of_claude_adds_accept_and_the_session_hooks(tmp_path, monkeypatch, attention, auth):
+    """Charter: Inbound policy -- project launches pass ``crossSessionInbound: accept``, independent of attention."""
+    from sucoder.config import AgentLauncher, AttentionConfig, CredentialConfig
+    from sucoder.executor import CommandResult
+    from tests.test_mirror import build_manager
+
+    manager = build_manager(tmp_path)
+    ctx = manager.context_for("sample")
+    manager.ensure_clone(ctx)
+    ctx.settings.agent_launcher = AgentLauncher(command=["claude"])
+    manager.config.attention = AttentionConfig(hooks=attention)
+    if auth:
+        manager.config.credentials["anthropic"] = CredentialConfig(pass_entry="anthropic.com/apikey")
+    monkeypatch.setattr(manager, "_compose_context_prelude", lambda _ctx: "")
+    calls = []
+    monkeypatch.setattr(manager.executor, "run_agent", lambda *a, **kw: (calls.append(list(a[0])), CommandResult(
+        requested_args=list(a[0]), executed_args=list(a[0]), stdout="", stderr="", returncode=0))[1])
+    records = (str(tmp_path / "h/.sucoder-project-state/host/state/claude/s/sessions"), str(tmp_path / "proj"))
+    manager.launch_agent(ctx, sync=False, auth_override="apikey" if auth else None, claude_session_records=records)
+    settings = _session_settings(calls[-1])
+    assert settings["crossSessionInbound"] == "accept"
+    expected = cs.settings(*records)["hooks"]
+    for event in ("SessionStart", "SessionEnd"):
+        assert expected[event][0] in settings["hooks"][event]
+        assert len(settings["hooks"][event]) == (2 if attention else 1)
+    assert ("apiKeyHelper" in settings) == auth
+    command = expected["SessionStart"][0]["hooks"][0]["command"]
+    assert "sucoder.claude_sessions" in command and shlex_words(command)[-3:] == ["hook", *records]
+
+
+def shlex_words(command):
+    import shlex
+
+    return shlex.split(command)
+
+
+@pytest.mark.parametrize("command", [["claude", "--settings", "mine.json"], ["claude", "--settings={}"]])
+def test_operator_settings_get_no_session_hooks(tmp_path, monkeypatch, caplog, command):
+    from sucoder.config import AgentLauncher
+    from sucoder.executor import CommandResult
+    from tests.test_mirror import build_manager
+
+    manager = build_manager(tmp_path)
+    ctx = manager.context_for("sample")
+    manager.ensure_clone(ctx)
+    ctx.settings.agent_launcher = AgentLauncher(command=list(command))
+    monkeypatch.setattr(manager, "_compose_context_prelude", lambda _ctx: "")
+    calls = []
+    monkeypatch.setattr(manager.executor, "run_agent", lambda *a, **kw: (calls.append(list(a[0])), CommandResult(
+        requested_args=list(a[0]), executed_args=list(a[0]), stdout="", stderr="", returncode=0))[1])
+    manager.launch_agent(ctx, sync=False, claude_session_records=("/r/.sucoder-project-state/x/sessions", "/p"))
+    argv = calls[-1]
+    assert "crossSessionInbound" not in " ".join(argv)
+    assert command[-1] in argv and "missing session hooks" in caplog.text
+
+
+def test_a_remote_launch_or_another_harness_gets_no_session_hooks():
+    from sucoder.config import AgentType
+    from sucoder.mirror import MirrorManager
+
+    manager = MirrorManager.__new__(MirrorManager)
+    manager._detected_agent_type = AgentType.CLAUDE
+    manager._claude_session_records = ("/r/.sucoder-project-state/h/state/claude/s/sessions", "/p")
+    assert manager._with_claude_session_hooks(SimpleNamespace(is_remote=True), ["claude"], False) == ["claude"]
+    local = manager._with_claude_session_hooks(SimpleNamespace(is_remote=False), ["claude"], False)
+    assert json.loads(local[2])["crossSessionInbound"] == "accept"
+    for other in (AgentType.AGY, AgentType.CODEX, AgentType.GEMINI):
+        manager._detected_agent_type = other
+        assert manager._with_claude_session_hooks(SimpleNamespace(is_remote=False), ["x"], False) == ["x"]
+
+
+def test_the_project_command_hands_its_claude_launch_the_record_directory(tmp_path, monkeypatch):
+    import yaml
+    from typer.testing import CliRunner
+    from sucoder import cli, project_cli
+
+    account = pwd.getpwuid(os.getuid()).pw_name
+    projects = tmp_path / "projects"
+    cfg = tmp_path / "launcher.yml"
+    cfg.write_text(yaml.safe_dump({"human_user": account, "agent_user": account, "agent_group": account,
+                                   "mirror_root": str(tmp_path / "mirrors"),
+                                   "agent_launcher": {"command": ["claude"], "accepts_inline_prompt": False}}))
+    (tmp_path / "mirrors").mkdir()
+    monkeypatch.setattr(project_cli, "_project_root", lambda user: projects)
+    monkeypatch.setattr(cli, "run_startup_checks", lambda *a, **kw: None)
+    seen = []
+    monkeypatch.setattr(project_cli.MirrorManager, "launch_agent", lambda self, *a, **kw: seen.append(kw) or 0)
+    result = CliRunner().invoke(cli.app, ["--config", str(cfg), "project", "Example"])
+    assert result.exit_code == 0, (result.output, result.exception)
+    root = projects / "Example_agent"
+    expected = cs.record_dir(projects.parent, scope_id("local", account, str(root)))
+    assert seen[0]["claude_session_records"] == (str(expected), str(root))
