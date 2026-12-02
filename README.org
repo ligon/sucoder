@@ -1417,7 +1417,7 @@ and agents should treat 3 as "retry or ask", never as "absent".
 **** Local project messaging from a distinct account
 
 An attention-cache entry does not authorize sending.
-For an already-loaded local Codex project, the operator can opt into the separate Linux local message broker in [[file:examples/local-message-broker/][the sample systemd units]].
+For an already-loaded local Codex project, or a Claude Code session the project launcher started (see [[*Claude Code sessions][Claude Code sessions]] below), the operator can opt into the separate Linux local message broker in [[file:examples/local-message-broker/][the sample systemd units]].
 The listener runs under the system manager and the per-connection service runs as the configured local agent, not as root.
 The socket mode controls reachability, but only the configured peer UID can submit a request.
 The service owns a fixed allowlist of =NAME_agent= projects and does not accept caller-supplied paths, thread IDs, or arbitrary Codex operations.
@@ -1441,7 +1441,7 @@ An actual send prints =sent ID to local:SuCoder_agent= only after Codex acknowle
 This does not mean the recipient read or answered it.
 The broker uses the verified account name in the message header instead of =--from=.
 To preserve the operator approval workflow, send only the text the operator approved.
-An absent or ambiguous conversation exits 1, while an unconfigured route, refusal, or unconfirmed delivery exits 3.
+An absent or ambiguous session exits 1, while an unconfigured route, refusal, or unconfirmed delivery exits 3; a Claude session that holds the message exits 4 (below).
 Do not automatically resend after an unconfirmed delivery.
 The broker retains the message ID and verified caller UID under =/var/lib/sucoder-local-message= for a one-shot reply lookup.
 This service-owned directory is private and does not use the possibly shared =~/.sucoder= directory.
@@ -1468,6 +1468,93 @@ For every unavailable answer, of a reply or a resume, and for every resume refus
 It does not read reply mailboxes, poll, resend, or start a Codex turn.
 Delegated =message --wait= is still unsupported.
 Direct local sends and cluster messaging continue to use their existing routes.
+
+***** Claude Code sessions
+
+The same broker, request and client reach a running Claude Code session of an allowlisted project through Claude Code's per-session inbox socket ([[https://code.claude.com/docs/en/cross-session-messaging.md][cross-session messaging]]), never through pane input ([[https://github.com/ligon/sucoder/issues/167][issue 167]]).
+The broker never starts, resumes or relaunches a Claude session.
+A project's target is the one live session among its loaded Codex conversations and its recorded Claude sessions: none is =absent=, more than one is =ambiguous=, and the dry run reports =would send to local:NAME= for either harness.
+
+What makes a session reachable:
+
+- The session was started by =sucoder project NAME= on this host.
+  Its launch adds three things to the single =--settings= value SuCoder already passes to =claude= (merged with attention hooks and the API-key helper, whether or not =attention.hooks= is on): =crossSessionInbound: accept=, and a =SessionStart= and a =SessionEnd= hook that run =python -I -m sucoder.claude_sessions hook DIR PROJECT=.
+- The =SessionStart= hook writes one private record per session, and =SessionEnd= marks it retired:
+  #+begin_example
+  ~/.sucoder-project-state/<host>/state/claude/<scope>/sessions/<pid>.json
+  #+end_example
+  =<scope>= is the project's managed scope digest, as for Codex.
+  Every directory from =~/.sucoder-project-state= down is the agent's own, mode 0700, and the record is 0600.
+  It holds the Claude process's PID and start time, the session ID, the transcript and inbox socket paths, and the Claude Code version.
+  After =/clear= the next =SessionStart= rewrites it with the new session ID.
+  The record of a session that exited or crashed stays until the next session start in that project prunes it, because its PID is gone; the broker ignores retired and dead records meanwhile.
+- The broker trusts nothing else.
+  It ignores a record that is not the agent's, is group- or world-accessible, sits under a linked or shared directory, names a socket other than =<pid>.sock= or =<pid>-<8 hex>.sock= (the PID's own) in the agent's own 0700 =cc-socks= or =cc-socks-<uid>= directory, or names another project, working directory or transcript path.
+  It then requires the PID to be alive with the recorded start time, and the socket's =SO_PEERCRED= to name that PID and the agent's UID.
+  For that check it connects and closes without writing anything; Claude Code's debug log shows a client that connected and disconnected.
+  A record directory the broker cannot use (unsafe, unreadable, more than 32 records, or liveness checks over their time budget) counts as no Claude session and is logged; a send to the project's Codex conversation goes ahead exactly as before.
+  The group-shared attention directory (=~/.sucoder/attention=) is never consulted: the caller may be in the agent's group.
+- An operator's own =--settings= replaces SuCoder's, so that session has no record.
+  The launch logs that the broker cannot reach it, and a send answers =absent= with the reason "missing session hooks".
+  The same holds for a session started outside =sucoder project=, or by a SuCoder older than this route.
+  When the project's records exist but none is usable (unsafe, not live, retired by =/clear= or an exit in progress, or unreadable), a running Claude session gets the neutral reason "no usable session record" instead, and the broker's journal names each ignored record.
+- A project running another harness, Antigravity (=agy=) for example, is reported as unavailable naming that harness.
+
+Delivery writes one JSON line, ={"type":"user","session_id":ID,"message":{"role":"user","content":FRAME},"from":"uds:REPLY"}=, then waits for the session to close the connection.
+The =session_id= is the record's, so a line meant for a conversation that =/clear= has ended is dropped by Claude Code rather than delivered to the next one.
+=sent ID= means the line was written and the session closed the connection in order; that the model took it in is shown only by the transcript, which =peek --reply= reads.
+Any failure after the first byte, including a session that has not closed the connection within 12 seconds, is reported as unknown (exit 3) and never resent.
+The broker still saves the receipt, marked unknown, and the client names the ID: =peek --reply local:ID= then settles it from the transcript, where only the broker's own peer entry counts as the delivery.
+
+Inbound policy.
+=--settings= outranks user settings, but managed settings, and a stricter =crossSessionInbound= in the project's or the local settings, still win.
+The broker sends anyway.
+For the bounded wait of 2 seconds it listens on a status socket for Claude Code's =peer_message_status= receipt.
+That socket is created beside the session's own socket, in the agent's 0700 =cc-socks= directory, under a short random name, =s-<8 hex>.sock=, which is never a session's =<pid>.sock= or =<pid>-<8 hex>.sock=, and removed when the send ends.
+If it cannot be created (a socket directory whose path leaves no room for the name within the 107-byte limit, or a failed bind), the broker logs =no status socket= with the reason and sends without a reply address: a holding or refusing session then cannot be told apart, and the answer is =sent=.
+Claude Code sends receipts only to an address in its own socket directory (or its default =cc-socks= directories), and only to the process it verified as the sender.
+That directory is the agent's own, so no other account can reach or replace the socket.
+The receipt also has to come from the session's PID.
+
+| Exit | Answer | Meaning |
+|------+--------+---------|
+| 0 | =sent ID=, =would send= | Written and closed in order, and no receipt said otherwise; or a dry run found one session |
+| 1 | absent, ambiguous | No live session (including missing session hooks or no usable session record), or more than one |
+| 3 | refused, unavailable, unknown | Not allowlisted; the session refused the message (its =crossSessionInbound=, the user declined it, or it expired or was dropped), which was not delivered; an unsupported harness; or a delivery that could not be confirmed (=peek --reply local:ID= settles a Claude one) |
+| 4 | =held ID= | The session holds the message for its user's approval. Do not resend: if approved, it is delivered, and =peek --reply local:ID= finds the reply |
+
+Precondition: delivery integrity assumes no other account can run code as the agent.
+The broker trusts what the agent's own processes wrote: the session records, the sessions' sockets and their transcripts.
+Anyone who can make Claude Code or a hook run as the agent can forge all of them.
+On a host where a group the caller belongs to can write the agent's =~/.claude/settings.json=, =~/.claude= itself, a project's =.claude/= directory or =~/.local/bin=, a member of that group can add hooks or replace the =claude= binary and so run code as the agent; on vantage those paths are group-writable and =coordinator= is in the =coder= group.
+Close those paths, or restrict the group, before relying on the route's integrity.
+
+Token handling.
+The broker never sends an auth line and never reads, stores or logs the session's messaging token.
+On Linux the inbox socket is the agent's own 0600 socket in a 0700 directory, and Claude Code documents the auth line as optional there.
+The token is not in the Claude process's environment anyway (Claude Code exports it only to its children), and the hook never reads it.
+A future Claude Code version that requires a token on Linux shows up as the pinned CI test failing at its transcript check, not as an =unavailable= answer: such a version would drop the line and close the connection as it does after a delivery, so the broker could still answer =sent=.
+Such a version needs the operator's decision before it is pinned.
+
+Replies.
+=peek --reply local:ID= reads the receipt's transcript, =<config>/projects/<cwd as dashes>/<session>.jsonl=.
+It reads it only below =<config>/projects=, Claude Code's own 0700 directory, because =~/.claude= itself can be group-writable; the descriptor rules are those of the Codex reader above.
+Only the broker's own delivery counts: the peer entry that Claude Code verified as coming from the broker's process (its PID and start time, recorded in the receipt) and that holds exactly the receipt's frame.
+A typed or pasted copy of the frame does not count.
+The answer is the first =REPLY ID:= line of the session's assistant text after that delivery, before the next input or turn end; an entry the pinned reader does not know is unavailable rather than a guess.
+
+Version tracking.
+Each Claude receipt, and its journal line (=send accepted (claude X.Y.Z) for local:NAME=), records the receiving session's Claude Code version, read from the running executable's path.
+The inbox line, the transcript's peer entries and the status receipts are internal to Claude Code.
+CI pins the tested version (=CLAUDE_CODE_VERSION= in =.github/workflows/ci.yml= and =PINNED= in =tests/claude_fixture.py=), and bumping it is a deliberate step.
+Auto-update can stay on: the version in each receipt shows what was running when something changes.
+
+Limits.
+This route is Linux only.
+It was exercised with idle sessions, =/clear= and =/exit=; mid-turn delivery, =--resume=, =claude -p= workers and sessions in =bypassPermissions= were not exercised.
+A project path whose transcript directory name Claude Code would shorten (over 200 characters) is not supported.
+A delivered message starts a turn in the receiving session and counts toward its usage.
+Resume brings back Codex conversations only: =resume local:ID= with a Claude receipt answers unavailable.
 
 **** Resuming a local project conversation from a distinct account
 
@@ -1570,7 +1657,7 @@ Restrict the group, or the project tree's permissions, if that is not acceptable
 
 Limitations: resume covers only conversations the caller has already messaged through the broker; a receipt the operator has removed answers =not_found=.
 A conversation continued directly in a terminal with =codex resume= is not detected; resuming it as well would give it two writers.
-Claude and Antigravity sessions are not covered.
+Claude sessions are not resumed (a Claude receipt answers unavailable), and Antigravity is not covered.
 
 **** Messaging from the agent account
 

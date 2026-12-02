@@ -1,4 +1,4 @@
-"""Socket-activated send and caller-owned replies for local Codex projects."""
+"""Socket-activated send and caller-owned replies for local Codex and Claude Code projects."""
 
 from __future__ import annotations
 
@@ -13,14 +13,13 @@ import pwd
 import re
 import socket
 import stat
-import struct
 import sys
 import time
 
 import typer
 
-from . import local_messages, replies, reply_probe
-from .codex_remote_client import RemoteError
+from . import claude_sessions, local_messages, replies, reply_probe
+from .codex_remote_client import RemoteError, process_start
 from .codex_state import scope_id
 from .dispatch_protocol import atomic_json
 from .messaging import frame, frame_header, new_message_id, sanitize_reply
@@ -42,8 +41,7 @@ def _project_name(name):
 def _peer_uid(conn):
     if conn.family != socket.AF_UNIX or conn.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM:
         raise ValueError("Expected a local stream socket")
-    creds = struct.Struct("3i")
-    return creds.unpack(conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, creds.size))[1]
+    return claude_sessions.peer_credentials(conn)[1]
 
 
 class _Closed(ValueError):
@@ -133,8 +131,25 @@ def _send(caller_uid, projects, request):
         candidates = local_messages._candidates(scopes, None, None)
     except (OSError, ValueError, KeyError, RemoteError):
         return {"state": "unavailable"}
-    if len(candidates) != 1:
-        return {"state": "ambiguous" if candidates else "absent"}
+    # A Claude session counts only through its private record (issue 167).
+    # Records that cannot be read count as none: a Codex send goes ahead as
+    # it did before Claude sessions were reachable.
+    ignored = []
+
+    def ignore(reason, error=None):
+        ignored.append(reason)
+        _log_outcome("send", "ignored claude record", reason, error, name)
+
+    try:
+        sessions = claude_sessions.live_sessions(agent.pw_dir, agent.pw_name, project, why=ignore)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
+        ignored.append("claude_records_unreadable")
+        _log_outcome("send", "ignored claude records", "claude_records_unreadable", error, name)
+        sessions = []
+    if len(candidates) + len(sessions) != 1:
+        if candidates or sessions:
+            return {"state": "ambiguous"}
+        return _absent(agent, project, name, bool(ignored))
     if request["dry_run"]:
         return {"state": "would_send"}
 
@@ -147,6 +162,8 @@ def _send(caller_uid, projects, request):
     when = datetime.datetime.now().strftime("%Y-%m-%d %H:%M %Z").strip()
     stamp = time.time()
     line = frame(request["text"], who, when, msg_id)
+    if sessions:
+        return _send_claude(sessions[0], msg_id, line, stamp, who, when, caller, caller_uid, name)
     try:
         local_messages._deliver(candidates[0], line)
     except (OSError, ValueError, KeyError, RemoteError):
@@ -165,6 +182,79 @@ def _send(caller_uid, projects, request):
     except OSError:
         return {"state": "accepted_unrecorded", "id": msg_id}
     return {"state": "accepted", "id": msg_id}
+
+
+# Harnesses the broker names when a project runs one it cannot message
+# (a subset of attention.AGENT_COMMANDS), with the client's display names.
+HARNESS_NAMES = {"agy": "Antigravity (agy)", "gemini": "Gemini CLI (gemini)", "aider": "Aider (aider)",
+                 "opencode": "OpenCode (opencode)", "goose": "Goose (goose)", "kimi": "Kimi (kimi)"}
+
+
+def _absent(agent, project, name, had_records=False):
+    """No target: say why when the project visibly runs something else.
+
+    A live Claude launch with no session record at all was started without
+    SuCoder's session hooks (an operator ``--settings`` replaces them).  One
+    whose records were all ignored (unsafe, not live, retired by /clear,
+    unreadable) has no usable record, which says nothing about its hooks.
+    A live launch of another harness is one the broker cannot message.
+    """
+    try:
+        harnesses = claude_sessions.project_harnesses(project, agent.pw_name, os.getuid())
+    except Exception as error:  # noqa: BLE001 -- only a diagnostic: never more than plain absent
+        _log_outcome("send", "absent", "harness_scan_failed", error, name)
+        return {"state": "absent"}
+    if "claude" in harnesses:
+        reason = "no_usable_record" if had_records else "missing_session_hooks"
+        _log_outcome("send", "absent", reason, project=name)
+        return {"state": "absent", "reason": reason}
+    other = sorted(harnesses & set(HARNESS_NAMES))
+    if other:
+        _log_outcome("send", "unavailable", "unsupported_harness:" + other[0], project=name)
+        return {"state": "unavailable", "reason": "unsupported_harness", "harness": other[0]}
+    return {"state": "absent"}
+
+
+def _send_claude(session, msg_id, line, stamp, who, when, caller, caller_uid, name):
+    """One line to the recorded session's inbox socket, and its receipt (issue 167)."""
+    version = claude_sessions.claude_version(session["pid"]) or session.get("version")
+    label = "claude " + (version or "version unknown")
+    try:
+        state, reason = claude_sessions.deliver(
+            session, line, why=lambda why, error=None: _log_outcome("send", "no status socket", why, error, name))
+    except claude_sessions.NotSent as error:
+        _log_outcome("send", "absent", "session_ended (%s)" % label, error, name)
+        return {"state": "absent"}
+    except (OSError, ValueError, claude_sessions.Uncertain) as error:
+        # The line may have reached the session: never resent.  Its receipt
+        # lets peek --reply settle it from the transcript, where only the
+        # peer entry of this process can be the delivery.
+        _log_outcome("send", "unknown", label, error, name)
+        state, reason = "unknown", None
+    response = {"state": state, "id": msg_id}
+    if reason:
+        response["reason"] = reason
+    binding = {key: session[key] for key in ("pid", "proc_start", "session_id", "transcript_path", "config_dir",
+                                             "socket", "cwd")}
+    binding.update(version=version, sender_pid=os.getpid(), sender_start=process_start(os.getpid()),
+                   status=state, status_reason=reason)
+    try:
+        _save_receipt(msg_id, {
+            "id": msg_id, "sent_epoch": stamp, "sent_at": replies.utc_iso(stamp),
+            "frame": line, "header": frame_header(who, when, msg_id),
+            "recipient": {"mirror": "local:" + name}, "account": caller,
+            "local_broker_uid": caller_uid, "local_claude": binding,
+        })
+    except OSError as error:
+        _log_outcome("send", state + " unrecorded", label, error, name)
+        if state == "accepted":
+            response["state"] = "accepted_unrecorded"
+        return response
+    if state == "unknown":
+        response["recorded"] = True  # the client points to peek --reply
+    else:
+        _log_outcome("send", state, label + (", " + reason if reason else ""), project=name)
+    return response
 
 
 def _load_private(directory, filename, limit=MAX_FRAME, strict=False):
@@ -281,16 +371,18 @@ def _reply(caller_uid, projects, request):
             or type(stamp) not in (float, int) or not 0 < stamp < float("inf")):
         _unavailable("reply", "receipt_fields", project=name)
         return {"state": "unavailable"}
+    def why(reason, error=None):
+        if reason.startswith("skip:"):
+            _log_outcome("reply", "skipped unsafe copy", reason[len("skip:"):], error, name)
+        else:
+            _unavailable("reply", reason, error, name)
+
     try:
+        if "local_claude" in entry:
+            return claude_sessions.broker_answer(entry, _project_scope(name)[1], why=why)
         if Path(entry["local_codex"]["run"]).parent.name != _project_scope(name)[0]:
             _unavailable("reply", "scope", project=name)
             return {"state": "unavailable"}
-        def why(reason, error=None):
-            if reason.startswith("skip:"):
-                _log_outcome("reply", "skipped unsafe copy", reason[len("skip:"):], error, name)
-            else:
-                _unavailable("reply", reason, error, name)
-
         return local_messages.broker_answer(entry, why=why)
     except (OSError, KeyError, TypeError, ValueError, OverflowError, RecursionError, reply_probe.Unreadable) as error:
         _unavailable("reply", "lookup", error, name)
@@ -307,6 +399,10 @@ def _resume(caller_uid, projects, request):
     entry, name = _owned_receipt(caller_uid, projects, msg_id)
     if entry is None:
         return name
+    if "local_claude" in entry:
+        # Resume brings back Codex conversations only; a Claude session is never started.
+        _unavailable("resume", "claude_session", project=name)
+        return {"state": "unavailable", "id": msg_id, "project": name, "receipt": None, "reason": "claude_session"}
     from . import local_resume
     return local_resume.resume(entry, name, request["dry_run"], request.get("retry", False))
 
@@ -389,7 +485,7 @@ def peek_delegated_reply(msg_id):
             _write_frame(conn, {"operation": "reply", "id": msg_id})
             response = _read_frame(conn, REPLY_TIMEOUT)
     except (OSError, ValueError, RecursionError) as exc:
-        typer.echo("Local Codex reply lookup unavailable.", err=True)
+        typer.echo("Local reply lookup unavailable.", err=True)
         raise typer.Exit(3) from exc
     state = response.get("state")
     if state == "replied" and isinstance(response.get("reply"), str):
@@ -403,7 +499,7 @@ def peek_delegated_reply(msg_id):
     if state == "not_found":
         typer.echo("Local message receipt not found.", err=True)
         raise typer.Exit(1)
-    typer.echo("Local Codex reply lookup unavailable.", err=True)
+    typer.echo("Local reply lookup unavailable.", err=True)
     raise typer.Exit(3)
 
 
@@ -452,6 +548,7 @@ _UNAVAILABLE_TEXT = {
     "listener": "the local message listener is not operator-owned",
     "unit_template": "the operator has not installed the sucoder-resume@ user unit (see SuCoder README)",
     "login_check": "the project's Codex sign-in could not be checked",
+    "claude_session": "the receipt names a Claude Code session; resume brings back Codex conversations only",
 }
 
 
@@ -524,7 +621,22 @@ def resume_delegated(msg_id, dry_run, as_json=False, retry=False):
         raise typer.Exit(code)
 
 
+_REFUSAL_TEXT = {
+    "inbound_policy": "its crossSessionInbound setting refuses messages from other sessions",
+    "declined": "its user declined the held message",
+    "expired": "the held message expired without approval",
+    "dropped": "the session dropped the message",
+}
+
+
 def send_delegated(project, text, wait, dry_run):
+    """Ask the broker to deliver one message; exit 0 sent, 1 no single session, 3 not sent or unknown, 4 held.
+
+    Exit codes: 0 ``accepted`` (and a dry run's ``would_send``); 1 ``absent``
+    or ``ambiguous``; 2 invalid arguments; 3 refused, unavailable, unknown
+    (never resend automatically); 4 ``held`` by the receiving Claude session
+    for its user's approval (do not resend: it is delivered if approved).
+    """
     if wait != 0:
         raise typer.BadParameter("Delegated local delivery does not yet support --wait.")
     if not _project_name(project) or not _valid_text(text):
@@ -542,10 +654,10 @@ def send_delegated(project, text, wait, dry_run):
             detail = "operator has not enabled the local message broker (see SuCoder README)"
         else:
             detail = str(exc)
-        typer.echo("Local Codex messaging unavailable: " + detail, err=True)
+        typer.echo("Local messaging unavailable: " + detail, err=True)
         raise typer.Exit(3) from exc
 
-    state, msg_id = response.get("state"), response.get("id")
+    state, msg_id, reason = response.get("state"), response.get("id"), response.get("reason")
     if state == "would_send" and dry_run:
         typer.echo("would send to local:" + project)
         return True
@@ -553,21 +665,46 @@ def send_delegated(project, text, wait, dry_run):
         if state in ("accepted", "accepted_unrecorded"):
             typer.echo("sent " + msg_id + " to local:" + project)
             if state == "accepted_unrecorded":
-                typer.echo("Codex accepted the message but the broker could not save its receipt.", err=True)
+                typer.echo("The session accepted the message but the broker could not save its receipt.", err=True)
             return True
-        if state == "unknown":
-            typer.echo("Local Codex delivery unknown for " + msg_id + "; do not resend automatically.", err=True)
+        if state == "held":
+            typer.echo("held " + msg_id + " in local:" + project + ": the Claude session holds it for its user's "
+                       "approval; do not resend.")
+            raise typer.Exit(4)
+        if state == "refused":
+            detail = _REFUSAL_TEXT.get(reason, "it refused the message")
+            typer.echo("Not delivered: the Claude session of local:" + project + " did not take " + msg_id
+                       + " (" + detail + "). Do not resend automatically.", err=True)
             raise typer.Exit(3)
-    if state in ("absent", "ambiguous"):
-        typer.echo(("No loaded" if state == "absent" else "Multiple loaded")
-                   + " local Codex conversations for " + project, err=True)
+        if state == "unknown":
+            hint = (" `sucoder peek --reply local:" + msg_id + "` shows a reply if it arrived."
+                    if response.get("recorded") is True else "")
+            typer.echo("Local delivery unknown for " + msg_id + "; do not resend automatically." + hint, err=True)
+            raise typer.Exit(3)
+    if state == "absent":
+        if reason == "no_usable_record":
+            typer.echo("No usable session record for local:" + project + ": its Claude Code session is starting, "
+                       "clearing or ending, or its record was ignored (the broker's journal says why).", err=True)
+        elif reason == "missing_session_hooks":
+            typer.echo("No reachable local session for local:" + project + ": its Claude Code session runs without "
+                       "SuCoder's session hooks (an operator --settings replaces them). Relaunch it with "
+                       "`sucoder project` and no --settings.", err=True)
+        else:
+            typer.echo("No live local session for local:" + project + " (a loaded Codex conversation or a Claude "
+                       "Code session started by `sucoder project`).", err=True)
+        raise typer.Exit(1)
+    if state == "ambiguous":
+        typer.echo("Multiple live local sessions for local:" + project + "; nothing was sent.", err=True)
         raise typer.Exit(1)
     if state == "refused":
-        typer.echo("Local Codex messaging refused: project is not allowlisted.", err=True)
+        typer.echo("Local messaging refused: project is not allowlisted.", err=True)
+    elif state == "unavailable" and reason == "unsupported_harness" and response.get("harness") in HARNESS_NAMES:
+        typer.echo("Local messaging unavailable: local:" + project + " runs " + HARNESS_NAMES[response["harness"]]
+                   + ", which the local message broker cannot message (only Codex and Claude Code).", err=True)
     elif state in ("invalid", "unavailable") or dry_run:
-        typer.echo("Local Codex messaging unavailable: broker could not resolve the project.", err=True)
+        typer.echo("Local messaging unavailable: broker could not resolve the project.", err=True)
     else:
-        typer.echo("Local Codex delivery could not be confirmed; do not resend automatically.", err=True)
+        typer.echo("Local delivery could not be confirmed; do not resend automatically.", err=True)
     raise typer.Exit(3)
 
 

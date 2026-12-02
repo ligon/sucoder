@@ -16,7 +16,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, Iterator, List, Optional, Sequence
 
-from . import child_python
+from . import child_python, claude_sessions
 from .agent_mode import codex_remote_command, config_override
 from . import codex_remote_client
 from .codex_state import RUN_ID, project_state_root, scope_id
@@ -300,11 +300,17 @@ def _local_project(config: Config, name: str, apply_only: bool, command: Optiona
             attached = _attach_project(manager, launcher, selected[0], scope, root, env, sandbox=sandbox)
             if attached is not None:
                 return attached
+        # A Claude session of the project writes a private record the local
+        # message broker can trust (issue 167); every other harness: None.
+        records = None
+        if agent_type == AgentType.CLAUDE:
+            records = (str(claude_sessions.project_records(projects.parent, config.agent_user, str(root))), str(root))
         return manager.launch_agent(MirrorContext(project_config, settings), sync=False,
                                     command_override=command, model_override=model,
                                     env_override=env, project_private_home=private_home,
                                     codex_state_unattended=resume_run is not None,
-                                    codex_state_require_run=resume_run)
+                                    codex_state_require_run=resume_run,
+                                    claude_session_records=records)
 
 
 def resume_relaunch(argv: Sequence[str]) -> int:
