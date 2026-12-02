@@ -5007,8 +5007,9 @@ def _message_report(*, pane="claude", token="M"):
     entry = SessionEntry(
         job=JobRow(41, f"sucoder-{token}", "p", "a", "q", "RUNNING", "1:00", "n0035"),
         mirror=token, target="t0", session_keys=(f"{token}--t0",), pane=pane,
+        panes=(("%0", pane),) if pane else (),
     )
-    login = LoginSession("ln003.brc", "sucoder-L", "t0", pane="claude")
+    login = LoginSession("ln003.brc", "sucoder-L", "t0", pane="claude", panes=(("%3", "claude"),))
     return Report(groups=[TargetGroup("t0", "p / a / q", [entry])], logins=[login])
 
 
@@ -5055,7 +5056,7 @@ def test_message_types_a_framed_line_into_the_mirrors_job(monkeypatch, capsys):
     assert host == "ln001.brc"
     assert "srun --jobid=41 --overlap" in script
     # Nested inside bash -c, so the quoting is doubled; check the content.
-    assert "tmux -L sucoder-M send-keys -t sucoder-M -l " in script
+    assert "tmux -L sucoder-M send-keys -t %0 -l " in script        # the probed pane, not the session
     assert " from me@lyn via sucoder, " in script and "] ln001 is wedged" in script
     assert "sucoder-L" not in script                      # the login session was not asked for
     assert "sent to M (job 41 on n0035, t0)" in out
@@ -5173,7 +5174,7 @@ def test_peek_shows_the_tail_of_the_pane_through_the_allocation(monkeypatch, cap
     out = capsys.readouterr().out
     assert code == 0, out
     assert len(trips) == 1 and "srun --jobid=41 --overlap" in trips[0][1]
-    assert "capture-pane -p -S -200 -t sucoder-M" in trips[0][1]
+    assert "capture-pane -p -S -200 -t %0" in trips[0][1]          # the agent's pane
     assert "--- M (job 41 on n0035, t0) (claude)" in out
     assert out.rstrip().endswith("b\nc")
 

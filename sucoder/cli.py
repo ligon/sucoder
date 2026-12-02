@@ -5521,11 +5521,12 @@ def message(
     ),
     force: bool = typer.Option(
         False, "--force",
-        help="Also send to a session whose pane could not be probed.  A pane "
-             "that IS a shell is never sent to, forced or not.",
+        help="Also send to an agent pane whose interaction mode could not be "
+             "probed.  It never stands in for a verified pane: a shell, a pane "
+             "that was not probed, or one of several agent panes is never sent to.",
     ),
     dry_run: bool = typer.Option(
-        False, "--dry-run", help="Show who would get it and stop.",
+        False, "--dry-run", help="Show who would get it, and in which pane, and stop.",
     ),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Increase console logging."),
 ) -> None:
@@ -5566,7 +5567,7 @@ def message(
     from . import replies as _replies
     from .messaging import (
         capture_pane_command, extract_reply, frame, frame_header, new_message_id,
-        parse_send_output, send_keys_command,
+        parse_send_output, send_keys_command, stale_sends,
     )
 
     if everyone:
@@ -5647,7 +5648,8 @@ def message(
         ids[id(r)] = msg_id
     lines = {id(r): frame(text, who, when, ids[id(r)]) for r in chosen}
     for r in chosen:
-        typer.echo(f"  {'would send' if dry_run else 'sending'} to {r.label}")
+        typer.echo(f"  {'would send' if dry_run else 'sending'} to {r.label}, "
+                   f"pane {r.pane_id} ({r.pane})")
     if dry_run:
         for r in chosen:
             typer.echo(f"  line: {lines[id(r)]}")
@@ -5662,7 +5664,17 @@ def message(
     delivered = []
     sent_at: List[float] = []                 # per delivered recipient, taken before its trip
     for host, recipients in by_host.items():
-        script = "\n".join(send_keys_command(r, lines[id(r)]) for r in recipients)
+        scripts = []
+        for r in list(recipients):
+            try:
+                scripts.append(send_keys_command(r, lines[id(r)]))
+            except ValueError as exc:   # no verified pane: refused, never guessed at
+                typer.echo(f"! not delivered to {r.label}: {exc}", err=True)
+                failures += 1
+                recipients.remove(r)
+        if not recipients:
+            continue
+        script = "\n".join(scripts)
         control = _control_for_recipient(config, hosts, host, recipients[0], debug_ssh)
         if control is None:
             typer.echo(f"! {host}: no target configuration to reach it with", err=True)
@@ -5679,11 +5691,19 @@ def message(
             unreachable = True
             continue
         sent, failed = parse_send_output(result.stdout)
+        stale = stale_sends(result.stdout)
         for r in recipients:
             if r.session in sent:
                 typer.echo(f"  sent to {r.label}")
                 delivered.append(r)
                 sent_at.append(stamp)
+            elif r.session in stale:
+                failures += 1
+                typer.echo(
+                    f"! not delivered to {r.label}: pane {r.pane_id} ({r.pane}) failed its check "
+                    "at delivery (gone, running something else, or no longer the only agent); "
+                    "nothing was typed", err=True,
+                )
             else:
                 failures += 1
                 detail = result.stderr.strip()
@@ -5765,6 +5785,7 @@ def _recipient_fields(r) -> Dict[str, Any]:
         "label": r.label, "host": r.host, "session": r.session, "socket": r.socket,
         "job_id": r.job_id, "node": r.node, "target": r.target, "pane": r.pane,
         "agent_mode": r.agent_mode, "mirror": r.mirror, "session_keys": list(r.session_keys),
+        "pane_id": r.pane_id,
     }
 
 
@@ -5773,6 +5794,7 @@ def _recipient_from_fields(fields: Dict[str, Any]):
 
     known = {k: fields[k] for k in (
         "label", "host", "session", "socket", "job_id", "node", "target", "pane", "agent_mode", "mirror",
+        "pane_id",
     ) if k in fields and fields[k] is not None}
     return Recipient(session_keys=tuple(fields.get("session_keys") or ()), **known)
 
@@ -7058,7 +7080,7 @@ def _finish_login_probes(
         for sess in found:
             report.logins.append(LoginSession(
                 host=host, name=sess, target=name, pane=statuses[sess].command,
-                agent_mode=statuses[sess].agent_mode,
+                agent_mode=statuses[sess].agent_mode, panes=statuses[sess].panes,
             ))
 
 
@@ -7197,7 +7219,7 @@ def _probe_session_panes(
         for entry, _, _ in entries:
             status = panes.get(entry.job.job_id)
             if status is not None:
-                entry.pane, entry.agent_mode = status
+                entry.pane, entry.agent_mode, entry.panes = status
             entry.wip = wips.get(entry.job.job_id)
 
 
