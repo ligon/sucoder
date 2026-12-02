@@ -1,5 +1,5 @@
-"""``sucoder message`` on Savio: the pane that was checked is the pane typed
-into (Coordinator's report of 2026-12-02).
+"""``sucoder message`` on Savio: the route that answered, and the pane that
+was checked (Coordinator's report of 2026-12-02).
 
 Two boundaries failed together.  The scheduler listing fell back from the
 pinned login node ``ln002.brc`` to the gateway, but the pane probe and the
@@ -73,6 +73,8 @@ class _Control:
 def _kind(command):
     if "send-keys" in command:
         return "send"
+    if "capture-pane" in command:
+        return "capture"
     if "squeue" in command:
         return "squeue"
     if "list-panes" in command:
@@ -102,7 +104,8 @@ def _wire(monkeypatch, *, pinned_answers=True, gateway_answers=True,
         answers = pinned_answers if host == PINNED else gateway_answers
         if not answers:
             return TIMEOUT
-        stdout = {"squeue": SQUEUE, "probe": f"{JOB}\t{probe}\n", "send": send}.get(kind, "")
+        stdout = {"squeue": SQUEUE, "probe": f"{JOB}\t{probe}\n", "send": send,
+                  "capture": "agent screen\n"}.get(kind, "")
         return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
 
     monkeypatch.setattr(cli, "_capture_over_tunnel", capture)
@@ -134,6 +137,66 @@ def _plan(force=False):
         _config(), mirror=TOKEN, target="carleton-htc", everyone=False, force=force,
         logger=logging.getLogger("t"), debug_ssh=False,
     )
+
+
+# -- 1. the route that answered is the route used ------------------------------
+
+def test_the_gateway_that_answered_carries_the_probe_and_the_send(monkeypatch, capsys):
+    trips = _wire(monkeypatch, pinned_answers=False)
+    code = _message()
+    out = capsys.readouterr().out
+    assert code == 0, out
+    assert _route(trips) == [
+        (PINNED, "squeue"),                   # the pinned node, which timed out
+        (GATEWAY, "squeue"), (GATEWAY, "probe"), (GATEWAY, "send"),
+    ]
+    # One connection carried everything after the fallback: the one that
+    # answered the scheduler, not a second one and not the pinned node's.
+    assert len({id(t.control) for t in trips[1:]}) == 1
+    assert f"sent to {LABEL}" in out
+
+
+def test_the_plan_records_the_gateway_as_the_recipient_route(monkeypatch):
+    trips = _wire(monkeypatch, pinned_answers=False)
+    chosen, skipped, _report, hosts = _plan()
+    assert skipped == []
+    [r] = chosen
+    assert r.host == GATEWAY and r.pane_id == "%0"
+    assert hosts[GATEWAY][0] == GATEWAY and hosts[GATEWAY][1].host == GATEWAY
+    assert _route(trips) == [(PINNED, "squeue"), (GATEWAY, "squeue"), (GATEWAY, "probe")]
+
+
+def test_a_peek_reads_over_the_gateway_that_answered(monkeypatch, capsys):
+    trips = _wire(monkeypatch, pinned_answers=False, probe=SAVIO_PANES)
+    ctx = SimpleNamespace(obj={"config": _config(), "target_name": "carleton-htc"}, params={})
+    cli.peek(ctx, mirror=TOKEN, lines=5, reply=None, verbose=False)
+    assert _route(trips) == [
+        (PINNED, "squeue"), (GATEWAY, "squeue"), (GATEWAY, "probe"), (GATEWAY, "capture"),
+    ]
+    assert len({id(t.control) for t in trips[1:]}) == 1
+    assert "capture-pane -p -S -200 -t %0" in trips[-1].command     # the agent's pane, not top's
+    assert "agent screen" in capsys.readouterr().out
+
+
+def test_a_pinned_node_that_answers_keeps_the_route(monkeypatch):
+    """The fallback is for a node that did not answer, not a new default."""
+    trips = _wire(monkeypatch)
+    [r], _, _, hosts = _plan()
+    assert r.host == PINNED and hosts[GATEWAY][0] == PINNED
+    assert {t.host for t in trips} == {PINNED}
+
+
+def test_no_route_is_recorded_when_neither_host_answers(monkeypatch, capsys):
+    """An unverified route is never selected: nothing probed, nothing sent,
+    and the cluster is reported as not inspected."""
+    trips = _wire(monkeypatch, pinned_answers=False, gateway_answers=False)
+    chosen, _, _, hosts = _plan()
+    assert chosen == [] and GATEWAY not in hosts
+    assert _route(trips) == [(PINNED, "squeue"), (GATEWAY, "squeue")]
+    trips.clear()
+    assert _message() == cli.EXIT_UNAVAILABLE
+    assert {t.kind for t in trips} == {"squeue"}
+    assert "Nothing was sent" in capsys.readouterr().err
 
 
 # -- 2. the pane that was checked is the pane typed into -----------------------

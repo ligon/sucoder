@@ -1293,9 +1293,11 @@ sucoder -T carleton-htc message LSMS_Library "..."          # one target, when a
 For a terminal agent stdin is the API and tmux owns it, so the line is
 =tmux send-keys= into the agent's pane --- through =srun --overlap=
 for a job, where the tmux server lives inside the allocation, exactly
-as the pane probe reaches it.  Cluster recipients are the sessions =sucoder
-sessions= shows, enumerated from the scheduler and the login nodes, so
-a job whose record was lost can still be reached.
+as the pane probe reaches it, and over the same host that answered the
+scheduler query (the gateway, when a pinned login node did not).  Cluster
+recipients are the sessions =sucoder sessions= shows, enumerated from the
+scheduler and the login nodes, so a job whose record was lost can still
+be reached.
 
 The text arrives framed, =[message <id> from you@laptop via sucoder,
 <time>] ...=, because it lands with the same authority as you typing; the

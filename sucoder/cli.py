@@ -6543,6 +6543,7 @@ def _collect_sessions(config, *, probed: bool, login_nodes: bool, logger, debug_
             )
         except Exception as exc:  # noqa: BLE001 -- one cluster must not sink the rest
             errors.append(f"{cluster}: could not connect ({exc})")
+            cluster_hosts.pop(cluster, None)
             continue
         stdout = result.stdout
         if fused:
@@ -6564,18 +6565,28 @@ def _collect_sessions(config, *, probed: bool, login_nodes: bool, logger, debug_
                 cluster, host, remote.gateway,
             )
             try:
+                gateway_control = _control_for_host(remote, remote.gateway, debug_ssh)
                 result = _capture_over_tunnel(
-                    _control_for_host(remote, remote.gateway, debug_ssh),
-                    remote.gateway, squeue,
+                    gateway_control, remote.gateway, squeue,
                     logger=logger, config=config, debug=debug_ssh,
                 )
                 stdout = result.stdout
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"{cluster}: could not connect ({exc})")
+                cluster_hosts.pop(cluster, None)
                 continue
+            # The route that answered is the cluster's route from here on:
+            # the pane probe, the recipients and their delivery all read
+            # ``cluster_hosts``, and sending them back to the node that just
+            # failed refused a live Savio session (2026-12-02).
+            if result.returncode == 0:
+                cluster_hosts[cluster] = (remote.gateway, gateway_control)
         if result.returncode != 0:
             detail = result.stderr.strip() or stdout.strip() or "(no output)"
             errors.append(f"{cluster}: squeue failed (exit {result.returncode}): {detail}")
+            # No answer, no route: nothing is probed or sent through a host
+            # that was never shown to reach this cluster.
+            cluster_hosts.pop(cluster, None)
             continue
         jobs, bad = parse_squeue(stdout)
         for line in bad:
