@@ -27,10 +27,11 @@ Four rules shape what is pure here:
 - *Type into the pane that was checked.*  A session name resolves to
   whichever window is active when the keys arrive, which need not be the
   pane the probe saw the agent in (Savio, 2026-12-02: ``claude`` in ``%0``,
-  ``top`` in the active ``%1``).  The plan binds one pane id; the send
-  re-checks that pane on the same server and session and addresses both
-  the text and the Enter to it, and refuses rather than guess when it is
-  missing, changed or one of several.  ``--force`` never stands in for it.
+  ``top`` in the active ``%1``).  The plan binds the one pane running a
+  recognized agent; the send re-checks that pane on the same server and
+  session and addresses both the text and the Enter to it, and refuses
+  rather than guess when it is missing, changed or one of several.
+  ``--force`` never stands in for it.
 - *One line.*  A newline sent literally is an Enter to the pty and would
   submit a half-typed message, so the text is flattened onto one line.
 
@@ -46,7 +47,7 @@ from typing import List, Optional, Sequence, Tuple
 
 from .attention import AGENT_COMMANDS
 from .sessions_report import (
-    _SHELLS, PANE_TABLE_SH, LoginSession, Report, SessionEntry, job_tmux_command,
+    PANE_TABLE_SH, LoginSession, Report, SessionEntry, job_tmux_command,
 )
 from .agent_mode import CODEX_REMOTE_CONTROL, TERMINAL
 from .reply_probe import delivery_text
@@ -257,43 +258,41 @@ def agent_pane(panes: Sequence[Tuple[str, str]]) -> Tuple[Optional[Tuple[str, st
     """The one pane of a session a message may be typed into, as ``(pane
     id, command)``, or ``None`` and why not.
 
-    A pane running anything but a shell is a candidate: the rule
-    ``agent_exited`` already applies to the session as a whole.  When
-    several are, only a recognized agent command (``attention.AGENT_COMMANDS``,
-    the harness executables) counts, so a ``top`` beside the agent does not
-    compete with it.  Two agents, or several programs none of which is an
-    agent, are ambiguous.  Nothing is chosen by position or by which window
-    is active.
+    A pane qualifies only by running a recognized agent
+    (``attention.AGENT_COMMANDS``), its own process or one below it, as the
+    pane table reports (``PANE_TABLE_SH``), and exactly one pane may.  Not
+    "the one pane that is not a shell": when the agent exits its pane falls
+    back to a shell, and a ``top``, ``vim`` or ``less`` elsewhere in the
+    session -- or typed at that shell, in a single-pane session -- would be
+    the only program left (PR 170 review).  Nothing is chosen by position
+    or by which window is active.
     """
     if not panes:
         return None, ("no pane of its session was identified, so nothing is verified "
                       "to type into")
-    live = [(pane_id, command) for pane_id, command in panes
-            if command and command not in _SHELLS]
-    if len(live) > 1:
-        agents = [(pane_id, command) for pane_id, command in live if command in AGENT_COMMANDS]
-        if len(agents) != 1:
-            shown = ", ".join(f"{pane_id} ({command})" for pane_id, command in (agents or live))
-            what = ("several agent panes" if agents
-                    else "several panes run programs and none is a recognized agent")
-            return None, f"{what}: {shown}; which one to type into is ambiguous"
-        live = agents
-    if not live:
-        return None, "no pane of its session runs an agent"
-    return live[0], ""
+    agents = [(pane_id, command) for pane_id, command in panes if command in AGENT_COMMANDS]
+    if len(agents) > 1:
+        shown = ", ".join(f"{pane_id} ({command})" for pane_id, command in agents)
+        return None, f"several agent panes: {shown}; which one to type into is ambiguous"
+    if not agents:
+        shown = ", ".join(f"{pane_id} ({command or '?'})" for pane_id, command in panes)
+        return None, f"no pane of its session runs a recognized agent: {shown}"
+    return agents[0], ""
 
 
 def _pane_still_bound(recipient: Recipient) -> str:
     """Shell that succeeds only while *recipient*'s pane is still the one
-    the plan bound: present in the same session on the same server, running
-    the same command, and the only pane running that command or any other
-    recognized agent.  Run in the same remote shell as the send, so a pane
-    that exited, changed or gained a rival since the plan is not typed into.
+    the plan bound, by the plan's own rule (:func:`agent_pane`): present in
+    the same session on the same server, running the same recognized agent,
+    and the only pane running any.  Run in the same remote shell as the
+    send, so a pane that exited, changed or gained a rival since the plan
+    is not typed into.  ``send_keys_command`` has already refused a bound
+    command that is not a recognized agent.
     """
     table = (f"bash -c {shlex.quote(PANE_TABLE_SH)} _ "
              f"{shlex.quote(recipient.session)} {shlex.quote(recipient.socket)}")
     row = shlex.quote(f"{recipient.pane_id} {recipient.pane}")
-    rivals = " ".join(f"-e {shlex.quote(c)}" for c in sorted(AGENT_COMMANDS | {recipient.pane}))
+    rivals = " ".join(f"-e {shlex.quote(c)}" for c in sorted(AGENT_COMMANDS))
     return (
         f"rows=$({table}); "
         f"printf '%s\\n' \"$rows\" | grep -qxF -e {row} && "
@@ -315,13 +314,16 @@ def send_keys_command(recipient: Recipient, line: str) -> str:
     ``STALE`` (the pane failed its check; nothing typed) or ``FAILED`` with
     the session name so a batch of sends reports per recipient.
 
-    A recipient with no bound pane is refused here, whatever planned it.
+    A recipient with no bound agent pane is refused here, whatever planned it.
     """
     if recipient.agent_mode == CODEX_REMOTE_CONTROL:
         raise ValueError("Remote-control services cannot receive terminal messages.")
     if not recipient.pane_id or not recipient.pane:
         raise ValueError("no verified pane to type into; a session name is not a destination, "
                          "because its active window decides where the keys land")
+    if recipient.pane not in AGENT_COMMANDS:
+        raise ValueError(f"pane {recipient.pane_id} runs {recipient.pane}, not a recognized "
+                         "agent; nothing is typed into it")
     sock = f"-L {shlex.quote(recipient.socket)} " if recipient.socket else ""
     sess = shlex.quote(recipient.session)
     pane = shlex.quote(recipient.pane_id)

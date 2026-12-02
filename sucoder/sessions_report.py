@@ -38,6 +38,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from .agent_mode import CODEX_REMOTE_CONTROL, MODE_PROBE_SH, TERMINAL
+from .attention import AGENT_COMMANDS
 
 JOB_NAME_PREFIX = "sucoder-"
 
@@ -98,8 +99,32 @@ PANE_PROBE_SH = (
 )
 
 
-# Every pane of one session, one row each: ``<pane id> <command>``, the
-# command resolved as ``PANE_PROBE_SH`` resolves it.
+# The recognized agent (``attention.AGENT_COMMANDS``) running in one pane,
+# by ``comm``: the pane's own process or any process below it, nearest
+# first; nothing when there is none.  Reads ``ps -e -o pid= -o ppid= -o
+# comm=`` on stdin, with ``root`` the pane pid and ``agents`` the names.
+#
+# This is what makes a pane an agent's, positively.  Excluding shells is
+# not enough: once the agent exits its pane falls back to ``exec bash -l``,
+# and whatever else the session holds -- ``top``, ``vim``, ``less`` --
+# would be the only program left (PR 170 review).  Nor is the shell's
+# child: a managed Codex is its runner (``python3``) there, with ``codex``
+# below it (``codex_state.runner_command``).
+_PANE_AGENT_AWK = (
+    'BEGIN { n = split(agents, A, " "); for (i = 1; i <= n; i++) want[A[i]] = 1 } '
+    '{ c = $3; for (i = 4; i <= NF; i++) c = c " " $i; name[$1] = c; kids[$2] = kids[$2] " " $1 } '
+    'END { q = root; seen[root] = 1; '
+    'while (q != "") { m = split(q, L, " "); q = ""; '
+    'for (i = 1; i <= m; i++) if ((L[i] in name) && (name[L[i]] in want)) { print name[L[i]]; exit } '
+    'for (i = 1; i <= m; i++) { k = split(kids[L[i]], K, " "); '
+    'for (j = 1; j <= k; j++) if (!(K[j] in seen)) { seen[K[j]] = 1; q = q " " K[j] } } } }'
+)
+
+
+# Every pane of one session, one row each: ``<pane id> <command>``.  The
+# command is the recognized agent running in the pane (``_PANE_AGENT_AWK``)
+# when there is one, else the command resolved as ``PANE_PROBE_SH``
+# resolves it, so a row names an agent only when one was found.
 #
 # The probe above answers "is anybody home" for the whole session, across
 # its windows, but a delivery has to name ONE pane.  Typing at the session
@@ -114,11 +139,15 @@ PANE_PROBE_SH = (
 PANE_TABLE_SH = (
     'sess="$1"; sock="$2"; '
     'if [ -n "$sock" ]; then set -- -L "$sock"; else set --; fi; '
+    'procs=$(ps -e -o pid= -o ppid= -o comm= 2>/dev/null); '
     'tmux "$@" list-panes -s -t "=$sess" '
     '-F "#{pane_id} #{pane_pid} #{pane_current_command}" 2>/dev/null | '
     'while read -r id p cmd; do '
     + _PANE_RESOLVE_SH +
-    'printf "%s %s\\n" "$id" "$r"; '
+    'a=$(printf "%s\\n" "$procs" | awk -v root="$p" -v agents='
+    + shlex.quote(" ".join(sorted(AGENT_COMMANDS))) + ' '
+    + shlex.quote(_PANE_AGENT_AWK) + '); '
+    'printf "%s %s\\n" "$id" "${a:-$r}"; '
     'done'
 )
 

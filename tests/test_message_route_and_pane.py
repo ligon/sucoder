@@ -23,7 +23,9 @@ import pytest
 import typer
 
 from sucoder import cli
-from sucoder.messaging import Recipient, parse_send_output, send_keys_command, stale_sends
+from sucoder.messaging import (
+    Recipient, agent_pane, parse_send_output, send_keys_command, stale_sends,
+)
 from sucoder.sessions_report import SESSION_PANE_PROBE_SH, parse_pane_status
 from tests.test_cli import _install_sessions_fakes
 
@@ -227,7 +229,12 @@ def test_the_text_and_the_enter_both_address_the_checked_pane(monkeypatch, capsy
 
 @pytest.mark.parametrize("probe, why", [
     ("claude\tterminal\t%0 claude\t%1 claude\t", "several agent panes: %0 (claude), %1 (claude)"),
-    ("python3\tterminal\t%0 python3\t%1 top\t", "none is a recognized agent"),
+    ("python3\tterminal\t%0 python3\t%1 top\t",
+     "no pane of its session runs a recognized agent: %0 (python3), %1 (top)"),
+    # The Savio layout after Claude ended: its pane back at the shell, and
+    # `top` the only program left (PR 170 review).
+    ("top\tterminal\t%0 bash\t%1 top\t",
+     "no pane of its session runs a recognized agent: %0 (bash), %1 (top)"),
     ("claude\tterminal\t", "no pane of its session was identified"),
 ])
 @pytest.mark.parametrize("force", [False, True])
@@ -249,6 +256,33 @@ def test_an_unprobed_pane_is_not_forced(monkeypatch, capsys):
     assert "send" not in {t.kind for t in trips}
 
 
+# -- the rule, pure ---------------------------------------------------------------
+
+@pytest.mark.parametrize("panes", [
+    [("%0", "bash"), ("%1", "top")],                   # the agent exited; top is left
+    [("%0", "top")],                                   # top typed at the shell an agent left
+    [("%0", "bash"), ("%1", "htop")],
+    [("%0", "bash"), ("%1", "vim")],
+    [("%0", "less")],
+    [("%0", "python3")],                               # a runner with no agent below it
+    [("%0", "bash")],
+])
+def test_only_a_recognized_agent_pane_is_bound(panes):
+    """Not "the one pane that is not a shell": that is the pane a human
+    left `top` or `vim` in, whether it is the session's sole pane or not."""
+    bound, why = agent_pane(panes)
+    assert bound is None and "runs a recognized agent" in why
+
+
+@pytest.mark.parametrize("panes, bound", [
+    ([("%0", "claude"), ("%1", "top")], ("%0", "claude")),
+    ([("%0", "top"), ("%1", "codex")], ("%1", "codex")),
+    ([("%0", "codex")], ("%0", "codex")),               # a managed Codex, named below its runner
+])
+def test_the_one_recognized_agent_pane_is_bound(panes, bound):
+    assert agent_pane(panes) == (bound, "")
+
+
 def test_a_stale_pane_at_delivery_is_reported_and_not_typed_into(monkeypatch, capsys):
     _wire(monkeypatch, probe=SAVIO_PANES, send=f"STALE\t{SESSION}\n")
     assert _message() == 1
@@ -260,14 +294,19 @@ def test_a_stale_pane_at_delivery_is_reported_and_not_typed_into(monkeypatch, ca
 # -- the same, against a disposable tmux server ----------------------------------
 #
 # A private socket in this test's own temporary directory; nothing else
-# shares it.  Two windows, as on Savio: a fake `claude` in window 0 and a
-# fake `top` in window 1, each appending what it reads to its own file.
+# shares it.  Each window runs a fake program named for its role, which
+# appends what it reads to its own file.  As on Savio, `savio_panes` holds a
+# fake `claude` in window 0 and a fake `top` in window 1.
 
 _tmux = pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux not installed")
 
+# The fakes.  Not `exec cat`: the pane shell's child must stay named for its
+# role.  `python3` stands for the managed-Codex runner, with `codex` below it.
+_ROLES = ("claude", "top", "codex", "htop", "vim", "less")
+
 
 @pytest.fixture
-def savio_panes(tmp_path):
+def tmux_scene(tmp_path):
     from tempfile import TemporaryDirectory
     # A Unix socket path must stay short, so not under pytest's tmp_path.
     sockets = TemporaryDirectory(prefix="sucoder-pane-", dir="/tmp")
@@ -275,12 +314,14 @@ def savio_panes(tmp_path):
     env["TMUX_TMPDIR"] = sockets.name
     bindir = tmp_path / "bin"
     bindir.mkdir()
-    for name in ("claude", "top", "codex"):
+    for name in _ROLES:
         program = bindir / name
-        # Not `exec cat`: the pane shell's child must stay named for the role.
         program.write_text(f"#!/bin/sh\ncat >> {tmp_path / name}.out\n")
         program.chmod(0o755)
         (tmp_path / f"{name}.out").write_text("")
+    runner = bindir / "python3"
+    runner.write_text(f"#!/bin/sh\n{bindir / 'codex'}\n")
+    runner.chmod(0o755)
     sock = "sucoder-LSMS_Library"
 
     def tmux(*args, check=True):
@@ -295,19 +336,33 @@ def savio_panes(tmp_path):
 
     def program(name):
         # The window command's shape (`bash -lc '<agent>; exec bash -l'`):
-        # the pane's process is a shell and the agent is its child.
+        # the pane's process is a shell and the agent is its child.  A
+        # "shell" window is that shell after its agent exited.
+        if name == "shell":
+            return "bash --norc --noprofile"
         return f"bash -c '{bindir / name}; exec bash'"
 
-    tmux("new-session", "-d", "-s", SESSION, "-x", "80", "-y", "24", program("claude"))
-    tmux("new-window", "-t", SESSION, program("top"))
+    def start(*windows):
+        tmux("new-session", "-d", "-s", SESSION, "-x", "80", "-y", "24", program(windows[0]))
+        for name in windows[1:]:
+            tmux("new-window", "-t", SESSION, program(name))
+        want = ["codex" if w == "python3" else "bash" if w == "shell" else w for w in windows]
+        _settle(lambda: [c for _, c in _table(scene)] == want)
+        return _table(scene)
+
     scene = SimpleNamespace(tmux=tmux, run=run, received=received, program=program,
-                            sock=sock, tmp_path=tmp_path)
+                            start=start, sock=sock, env=env, tmp_path=tmp_path)
     try:
-        _settle(lambda: len(_table(scene)) == 2 and all(c for _, c in _table(scene)))
         yield scene
     finally:
         tmux("kill-server", check=False)
         sockets.cleanup()
+
+
+@pytest.fixture
+def savio_panes(tmux_scene):
+    tmux_scene.start("claude", "top")
+    return tmux_scene
 
 
 def _settle(ready, seconds=5.0):
@@ -406,3 +461,73 @@ def test_a_recipient_without_a_verified_pane_cannot_be_sent_to():
         send_keys_command(Recipient("x", "h", SESSION, socket="s"), "hello")
     with pytest.raises(ValueError, match="no verified pane"):
         send_keys_command(Recipient("x", "h", SESSION, socket="s", pane_id="%0"), "hello")
+    with pytest.raises(ValueError, match="not a recognized agent"):
+        send_keys_command(Recipient("x", "h", SESSION, socket="s", pane_id="%1", pane="top"), "hello")
+
+
+def _plan_from(scene, force=False):
+    """`plan_recipients` over what the real probe reports for the scene."""
+    from sucoder.messaging import plan_recipients
+    from sucoder.sessions_report import JobRow, Report, SessionEntry, TargetGroup
+    status = parse_pane_status(scene.run(
+        f"bash -c {_q(SESSION_PANE_PROBE_SH)} _ {SESSION} {scene.sock}").stdout)
+    entry = SessionEntry(
+        job=JobRow(JOB, SESSION, "p", "a", "q", "RUNNING", "1:00", "n0074.savio4"),
+        mirror=TOKEN, target="carleton-htc", pane=status.command,
+        agent_mode=status.agent_mode, panes=status.panes,
+    )
+    return plan_recipients(
+        Report(groups=[TargetGroup("carleton-htc", "p / a / q", [entry])]), mirror=TOKEN,
+        cluster_hosts={GATEWAY: (GATEWAY, None)}, target_cluster={"carleton-htc": GATEWAY},
+        confined_targets={"carleton-htc"}, force=force,
+    )
+
+
+@_tmux
+@pytest.mark.parametrize("force", [False, True])
+def test_top_beside_an_exited_agent_is_never_typed_into(tmux_scene, force):
+    """The review's reproduction: `%0` back at its shell, `top` in `%1`.
+    The session-level probe says `top`, so `agent_exited` does not fire;
+    the plan still binds nothing, and a recipient aimed at `%1` by hand is
+    refused, whether it names `top` or claims an agent."""
+    [(shell, _), (other, _)] = tmux_scene.start("shell", "top")
+    chosen, skipped = _plan_from(tmux_scene, force=force)
+    assert chosen == [] and f"{shell} (bash), {other} (top)" in skipped[0]
+    with pytest.raises(ValueError, match="not a recognized agent"):
+        send_keys_command(_recipient(tmux_scene, other, pane="top"), "hello agent")
+    out = _deliver(tmux_scene, _recipient(tmux_scene, other, pane="claude"), "hello agent")
+    assert stale_sends(out) == [SESSION]
+    assert tmux_scene.received("top") == ""
+
+
+@_tmux
+@pytest.mark.parametrize("program", ["top", "htop", "vim", "less"])
+def test_a_lone_program_beside_a_shell_is_not_bound(tmux_scene, program):
+    tmux_scene.start("shell", program)
+    chosen, skipped = _plan_from(tmux_scene)
+    assert chosen == [] and "runs a recognized agent" in skipped[0]
+
+
+@_tmux
+def test_top_alone_in_a_single_pane_session_is_not_bound(tmux_scene):
+    """Decided: a sole pane gets no allowance.  Its shell outlives the agent
+    (`exec bash -l`), so a sole `top` is what a human ran there after it."""
+    tmux_scene.start("top")
+    chosen, skipped = _plan_from(tmux_scene)
+    assert chosen == []
+    assert "runs a recognized agent" in skipped[0] and "(top)" in skipped[0]
+
+
+@_tmux
+def test_a_managed_codex_is_found_below_its_runner(tmux_scene):
+    """The shell's child is the runner (`python3`); the table names the
+    `codex` below it, so the pane is bound beside a `top`."""
+    [(agent, command), (other, _)] = tmux_scene.start("python3", "top")
+    assert command == "codex"
+    [r], _ = _plan_from(tmux_scene)
+    assert (r.pane_id, r.pane, r.socket) == (agent, "codex", tmux_scene.sock)
+    tmux_scene.tmux("select-window", "-t", f"={SESSION}:1")
+    from dataclasses import replace
+    out = _deliver(tmux_scene, replace(r, job_id=None), "hello codex")    # here, not via srun
+    assert parse_send_output(out) == ([SESSION], [])
+    assert tmux_scene.received("codex") == "hello codex\n" and tmux_scene.received("top") == ""

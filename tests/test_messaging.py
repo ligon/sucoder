@@ -108,15 +108,25 @@ def test_the_text_is_sent_literally_not_as_key_names():
     assert "send-keys -t %0 -l 'press C-c; then $HOME '\"'\"'quoted'\"'\"''" in script
 
 
+def _fake_agent(directory):
+    """A program named for a recognized agent that runs `cat`: a delivery
+    goes only to a pane running a recognized agent (or one below it)."""
+    program = directory / "claude"
+    program.write_text("#!/bin/sh\ncat\n")       # not `exec cat`: keep the name
+    program.chmod(0o755)
+    return str(program)
+
+
 @pytest.mark.skipif(subprocess.run(["which", "tmux"], capture_output=True).returncode != 0,
                     reason="tmux not installed")
 def test_the_command_types_into_a_real_tmux_session(tmp_path):
-    """Run it for real: a detached tmux on a private socket, running `cat`,
-    receives the line and echoes it back into the pane."""
+    """Run it for real: a detached tmux on a private socket, running `cat`
+    under a fake agent, receives the line and echoes it back into the pane."""
     sock = f"sucoder-test-{tmp_path.name}"
-    subprocess.run(["tmux", "-L", sock, "new-session", "-d", "-s", "sucoder-M", "cat"], check=True)
+    subprocess.run(["tmux", "-L", sock, "new-session", "-d", "-s", "sucoder-M", _fake_agent(tmp_path)],
+                   check=True)
     try:
-        r = Recipient("x", "local", "sucoder-M", socket=sock, pane_id="%0", pane="cat")
+        r = Recipient("x", "local", "sucoder-M", socket=sock, pane_id="%0", pane="claude")
         out = subprocess.run(["bash", "-c", send_keys_command(r, "ping from the test")],
                              capture_output=True, text=True)
         assert parse_send_output(out.stdout) == (["sucoder-M"], [])
@@ -372,7 +382,7 @@ def two_tmps(tmp_path):
 
     def start(where):
         d = step if where == "step" else host
-        subprocess.run(["tmux", "new-session", "-d", "-s", "sucoder-M", "cat"],
+        subprocess.run(["tmux", "new-session", "-d", "-s", "sucoder-M", _fake_agent(bindir)],
                        check=True, env={**env, "TMUX_TMPDIR": str(d)})
         servers.append(d)
 
@@ -392,7 +402,7 @@ def two_tmps(tmp_path):
 def test_a_host_side_session_is_reached_through_the_node(two_tmps):
     start, run = two_tmps
     start("host")
-    r = Recipient("x", "ln001", "sucoder-M", job_id=7, node="n1", pane_id="%0", pane="cat")
+    r = Recipient("x", "ln001", "sucoder-M", job_id=7, node="n1", pane_id="%0", pane="claude")
     out, routes = run(send_keys_command(r, "hello host"))
     assert parse_send_output(out.stdout) == (["sucoder-M"], [])
     assert routes == ["srun", "ssh"]
@@ -405,7 +415,7 @@ def test_a_host_side_session_is_reached_through_the_node(two_tmps):
 def test_a_step_side_session_never_leaves_the_step(two_tmps):
     start, run = two_tmps
     start("step")
-    r = Recipient("x", "ln001", "sucoder-M", job_id=7, node="n1", pane_id="%0", pane="cat")
+    r = Recipient("x", "ln001", "sucoder-M", job_id=7, node="n1", pane_id="%0", pane="claude")
     out, routes = run(send_keys_command(r, "hello step"))
     assert parse_send_output(out.stdout) == (["sucoder-M"], [])
     assert routes == ["srun"]
@@ -413,7 +423,7 @@ def test_a_step_side_session_never_leaves_the_step(two_tmps):
 
 def test_a_session_visible_nowhere_fails_once(two_tmps):
     start, run = two_tmps
-    r = Recipient("x", "ln001", "sucoder-M", job_id=7, node="n1", pane_id="%0", pane="cat")
+    r = Recipient("x", "ln001", "sucoder-M", job_id=7, node="n1", pane_id="%0", pane="claude")
     out, routes = run(send_keys_command(r, "hello"))
     assert parse_send_output(out.stdout) == ([], ["sucoder-M"])
     assert routes == ["srun", "ssh"]
