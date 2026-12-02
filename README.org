@@ -1458,7 +1458,9 @@ A missing, foreign, or revoked receipt all exit 1.
 An owned receipt without a tagged answer exits 4, and an unavailable lookup exits 3.
 The broker returns at most one sanitized line and does not expose a transcript path or other transcript content.
 It reads replies only from transcript copies no other account can write: every directory from the run's or the durable root's own directory down belongs to the agent and is opened without following links, and group or other write is accepted only below a directory that grants no group or other access at all, as the launcher's run directories do, so a Codex umask of 002 is harmless there.
-A copy that fails these checks is ignored, the operator's log names it, and the answer comes from the safe copies; with none, the lookup is unavailable.
+That seal trusts what was written before it, so the run, home and sessions directories must never have been loosened; the runner creates them owner-only.
+A copy under the run's own directory, live or archived, that fails these checks makes the lookup unavailable: the runner copies its bytes into the durable replica, so the replica cannot vouch for them either.
+An unsafe durable replica alone is skipped and logged, and the run's own copies answer.
 For every unavailable answer, of a reply or a resume, and for every resume refusal (=not_logged_in=, =pending_work=, =uncertain=, =missing=, =busy=, =no_user_manager=, =failed=, =stopped=), the broker logs a short fixed-vocabulary reason, the project and the error's class and message to its service's journal (=journalctl -u 'sucoder-local-message@*'), never a frame, reply text or conversation UUID; the caller's answer stays as opaque as before.
 It does not read reply mailboxes, poll, resend, or start a Codex turn.
 Delegated =message --wait= is still unsupported.
@@ -1542,7 +1544,7 @@ Operator setup, beyond the broker above:
   Its remote-control and launch modes do not matter: resume relaunches every run headless, in server mode with no client, unattended, and with the runner as the helper's own child.
 - The user unit template [[file:examples/local-message-broker/sucoder-resume@.service][sucoder-resume@.service]], installed root-owned as =/etc/systemd/user/sucoder-resume@.service=, followed by =systemctl --user daemon-reload= as the agent.
   Adapt its Python path, configuration path, =--codex= path and resource limits; keep =KillMode=mixed= and the start limit, and leave =PrivateTmp= off, because the owned server socket lives in =/tmp=.
-  Keep =TimeoutStopSec= above 90 seconds plus the runner's checkpoint timeout (30 seconds for a project launch): the time a stop may take, below.
+  Keep =TimeoutStopSec= above 130 seconds plus the runner's checkpoint timeout, the longest a stop may take (below): 160 seconds for a project launch's 30-second timeout, which the template's 180 seconds covers.
   Never enable it: only a broker resume request starts an instance.
 - The broker's =--codex= option in [[file:examples/local-message-broker/sucoder-local-message@.service][the broker service]], naming the Codex binary for the login check; without it the broker uses =codex= on the service's =PATH=.
 
@@ -1552,9 +1554,10 @@ The unit runs =python -I -m sucoder.local_resume run=, which repeats the broker'
 It then waits for the owned server, checks for pending work again, loads the conversation over its socket and stays alive while the server runs.
 Stopping the unit sends SIGTERM to that helper, which forwards it to the launch and waits for the runner's final checkpoint and every process of the launch to exit.
 The wait is bounded by the runner's own =--checkpoint-timeout= plus 60 seconds.
-During startup the helper first waits, at most 30 seconds, until the runner has recorded its Codex child in =owner.json=: the runner installs its SIGTERM forwarder only then, and killed earlier it would leave an =owner.json= that no later launch reuses.
-A requested stop that ends in order exits 0.
-A stop that needs SIGKILL, and any end nobody asked for, including an unrequested SIGTERM such as =pkill codex=, fail the unit, so the broker reports =failed= rather than =stopped=.
+Before forwarding, the helper may wait: during startup at most 30 seconds, until the runner has recorded its Codex child in =owner.json= (the runner installs its SIGTERM forwarder only then, and killed earlier it would leave an =owner.json= that no later launch reuses), and during a conversation load at most 70 seconds, until the load ends.
+A requested stop exits 0 only when the launch stopped in order; one that needed SIGKILL fails the unit.
+An end nobody asked for returns the launch's own exit code: an unrequested SIGTERM such as =pkill codex= exits 143 and fails the unit, so the broker reports =failed=; an unrequested exit 0, even one whose leftover processes needed SIGKILL, ends it cleanly, and the broker reports =stopped=.
+Both answers exit 3 with reason =retry=.
 The broker keeps resume receipts and the unit's target under =/var/lib/sucoder-local-message/resume/=, apart from the message receipts, and allocates no message ID that still has a resume receipt.
 
 Operator trust assumption: the caller may be in the agent's group.
