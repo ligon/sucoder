@@ -169,13 +169,13 @@ def sessions(short_root):
 
 
 def hook(event, directory, project, *, pid, sock=None, sid="00000000-0000-4000-8000-00000000000a",
-         config=None, cwd=None, extra_env=None):
+         config=None, cwd=None, extra_env=None, reason="other"):
     """Run the real hook command, as Claude Code does: ``sh -c`` with the event on stdin."""
     cwd = cwd or project
     config = config or str(Path(directory).parents[5] / ".claude")
     payload = {"session_id": sid, "hook_event_name": event, "cwd": cwd,
                "transcript_path": os.path.join(config, "projects", reply_probe.encode_project(cwd), sid + ".jsonl")}
-    payload["source" if event == "SessionStart" else "reason"] = "startup" if event == "SessionStart" else "other"
+    payload["source" if event == "SessionStart" else "reason"] = "startup" if event == "SessionStart" else reason
     env = {"PATH": "/usr/bin:/bin", "CLAUDE_PID": str(pid), "CLAUDE_CODE_MESSAGING_TOKEN": TOKEN,
            **({"CLAUDE_CODE_MESSAGING_SOCKET": sock} if sock else {}), **(extra_env or {})}
     command = cs.settings(directory, project)["hooks"][event][0]["hooks"][0]["command"]
@@ -239,8 +239,14 @@ def test_the_hook_writes_a_private_record_and_session_end_retires_only_its_own(a
     directory, project = path.parent, agent.project()
     # A SessionEnd of another conversation (an earlier one, before /clear) keeps it.
     hook("SessionEnd", directory, project, pid=session.pid, sid="00000000-0000-4000-8000-000000000002")
-    assert path.exists()
+    assert "retired" not in json.loads(path.read_text())
     hook("SessionEnd", directory, project, pid=session.pid, sid="00000000-0000-4000-8000-000000000001")
+    assert json.loads(path.read_text())["retired"] is True
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    # Once the process is gone, the next session start in the project prunes the retired record.
+    session.proc.kill()
+    session.proc.wait()
+    record_for(agent, sessions.start())
     assert not path.exists()
 
 
@@ -699,16 +705,90 @@ def test_the_harness_scan_is_only_a_diagnostic(agent, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("mode", ["hang", "talk"])
-def test_an_acknowledgement_lost_after_the_write_is_unknown_and_never_resent(agent, sessions, monkeypatch, mode):
-    """Charter: Uncertain delivery."""
+def test_an_acknowledgement_lost_after_the_write_is_unknown_and_never_resent(agent, sessions, monkeypatch, capsys,
+                                                                             mode):
+    """Charter: Uncertain delivery -- unknown, never resent, and for Claude a receipt marked unknown."""
     monkeypatch.setattr(cs, "CLOSE_TIMEOUT", 0.5)
     session = sessions.start(mode)
     record_for(agent, session)
     response = exchange(REQUEST)
     assert response["state"] == "unknown" and broker.replies.valid_message_id(response["id"])
+    assert response["recorded"] is True
     time.sleep(0.6 if mode == "hang" else 0.2)
-    assert len([line for line in sessions.lines(session) if line]) <= 1
+    assert len([line for line in sessions.lines(session) if line]) == 1
+    receipt = json.loads((agent.receipts / (response["id"] + ".json")).read_text())
+    assert receipt["local_claude"]["status"] == "unknown" and receipt["frame"].startswith(
+        "[message %s " % response["id"])
+    assert "send unknown (claude" in capsys.readouterr().err
+    # The client names the ID and the lookup that can settle it, and exits 3.
+    monkeypatch.setattr(broker, "_broker_channel", _canned(response))
+    with pytest.raises(typer.Exit) as err:
+        broker.send_delegated(PROJECT, "text", 0, False)
+    assert err.value.exit_code == 3
+    text = capsys.readouterr().err
+    assert "do not resend" in text and "peek --reply local:" + response["id"] in text
+
+
+def test_an_unknown_claude_delivery_is_settled_by_peek_from_the_transcript(agent, sessions, monkeypatch):
+    """The receipt of an unknown send answers from the transcript: only this broker's peer entry is a delivery."""
+    monkeypatch.setattr(cs, "CLOSE_TIMEOUT", 0.3)
+    session = sessions.start("hang")
+    _, record = record_for(agent, session)
+    response = exchange(REQUEST)
+    assert response["state"] == "unknown"
+    msg_id = response["id"]
+    entry = json.loads((agent.receipts / (msg_id + ".json")).read_text())
+    binding, line = entry["local_claude"], entry["frame"]
+    transcript = Path(record["transcript_path"])
+    transcript.parent.mkdir(parents=True)
+    transcript.parent.parent.chmod(0o700)
+    query = {"operation": "reply", "id": msg_id}
+    assert exchange(query) == {"state": "no_reply"}  # no transcript yet
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(entry["sent_epoch"] + 1))
+
+    def delivered(pid, start):
+        return {"type": "user", "isMeta": True, "timestamp": stamp,
+                "origin": {"kind": "peer", "from": "unknown", "verifiedPeerPid": pid, "verifiedPeerProcStart": start},
+                "message": {"role": "user", "content": PREAMBLE + line + SUFFIX}}
+
+    answer = {"type": "assistant", "timestamp": stamp, "message": {
+        "role": "assistant", "content": [{"type": "text", "text": "REPLY %s: settled" % msg_id}],
+        "stop_reason": "end_turn"}}
+    # A peer entry of another process (another broker, or a forger): not this delivery.
+    transcript.write_bytes(jsonl(delivered(binding["sender_pid"] + 1, binding["sender_start"]), answer))
+    assert exchange(query) == {"state": "no_reply"}
+    transcript.write_bytes(jsonl(delivered(binding["sender_pid"], binding["sender_start"])))
+    assert exchange(query) == {"state": "no_reply"}  # delivered, no reply yet
+    transcript.write_bytes(jsonl(delivered(binding["sender_pid"], binding["sender_start"]), answer))
+    assert exchange(query) == {"state": "replied", "reply": "settled"}
+
+
+def test_a_codex_unknown_is_unchanged(agent, monkeypatch, capsys):
+    """Codex unchanged: an uncertain Codex delivery saves no receipt and the client offers no lookup."""
+    monkeypatch.setattr(local_messages, "_candidates", lambda *a: [{"run": "r", "thread": "t", "cwd": "c"}])
+
+    def lost(*args):
+        raise broker.RemoteError("the reply was lost after sending")
+
+    monkeypatch.setattr(local_messages, "_deliver", lost)
+    response = exchange(REQUEST)
+    assert set(response) == {"state", "id"} and response["state"] == "unknown"
     assert not list(agent.receipts.iterdir())
+    monkeypatch.setattr(broker, "_broker_channel", _canned(response))
+    with pytest.raises(typer.Exit):
+        broker.send_delegated(PROJECT, "text", 0, False)
+    text = capsys.readouterr().err
+    assert "Local delivery unknown for " + response["id"] in text and "peek --reply" not in text
+
+
+def test_the_timeouts_fit_inside_the_broker_units_runtime():
+    """RuntimeMaxSec=25s: the worst case of one Claude send leaves 3 s for Codex discovery and the receipt."""
+    unit = (Path(__file__).resolve().parents[1] / "examples" / "local-message-broker"
+            / "sucoder-local-message@.service").read_text()
+    assert "RuntimeMaxSec=25s" in unit
+    worst = (broker.ADMISSION_TIMEOUT + cs.RESOLVE_BUDGET + cs.CONNECT_TIMEOUT
+             + cs.CONNECT_TIMEOUT + cs.CLOSE_TIMEOUT + cs.STATUS_WAIT)
+    assert worst <= 22 and cs.CLOSE_TIMEOUT >= 12
 
 
 def test_a_session_gone_before_the_write_is_absent_and_nothing_is_written(agent, sessions, monkeypatch):
@@ -793,6 +873,50 @@ def test_an_unsupported_harness_is_named_never_no_loaded_codex(agent, monkeypatc
     assert err.value.exit_code == 3
     text = capsys.readouterr().err
     assert "Antigravity (agy)" in text and "No loaded" not in text and "Codex conversations" not in text
+
+
+@pytest.mark.parametrize("reason", ["clear", "prompt_input_exit"])
+def test_session_end_retires_the_record_until_the_next_session_start(agent, sessions, monkeypatch, capsys, reason):
+    """Between SessionEnd and the next SessionStart (or the exit) the record is retired, not missing."""
+    session = sessions.start()
+    path, record = record_for(agent, session)
+    hook("SessionEnd", path.parent, agent.project(), pid=session.pid, sock=session.socket,
+         sid=record["session_id"], reason=reason)
+    assert json.loads(path.read_text())["retired"] is True
+    capsys.readouterr()
+    assert exchange(dict(REQUEST, dry_run=True)) == {"state": "absent"}
+    assert "ignored claude record (record_retired)" in capsys.readouterr().err
+    monkeypatch.setattr(cs, "project_harnesses", lambda *a, **k: {"claude"})
+    assert exchange(dict(REQUEST, dry_run=True)) == {"state": "absent", "reason": "no_usable_record"}
+    hook("SessionStart", path.parent, agent.project(), pid=session.pid, sock=session.socket,
+         sid="00000000-0000-4000-8000-000000000bbb")
+    assert "retired" not in json.loads(path.read_text())
+    assert exchange(dict(REQUEST, dry_run=True)) == {"state": "would_send"}
+
+
+@pytest.mark.parametrize("damage", ["not_live", "unsafe_directory", "unreadable"])
+def test_ignored_records_give_the_neutral_reason_not_missing_hooks(agent, sessions, monkeypatch, capsys, damage):
+    session = sessions.start()
+    path, _ = record_for(agent, session)
+    if damage == "not_live":
+        session.proc.kill()
+        session.proc.wait()
+    elif damage == "unsafe_directory":
+        path.parent.chmod(0o750)
+    else:
+        monkeypatch.setattr(cs, "RESOLVE_BUDGET", -1)
+    monkeypatch.setattr(cs, "project_harnesses", lambda *a, **k: {"claude"})
+    try:
+        response = exchange(dict(REQUEST, dry_run=True))
+    finally:
+        path.parent.chmod(0o700)
+    assert response == {"state": "absent", "reason": "no_usable_record"}
+    monkeypatch.setattr(broker, "_broker_channel", _canned(response))
+    with pytest.raises(typer.Exit) as err:
+        broker.send_delegated(PROJECT, "text", 0, False)
+    assert err.value.exit_code == 1
+    text = capsys.readouterr().err
+    assert "No usable session record" in text and "session hooks" not in text
 
 
 def test_a_claude_session_without_hooks_is_absent_for_missing_session_hooks(agent, monkeypatch, capsys):

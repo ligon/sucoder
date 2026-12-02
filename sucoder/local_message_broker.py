@@ -13,7 +13,6 @@ import pwd
 import re
 import socket
 import stat
-import struct
 import sys
 import time
 
@@ -42,8 +41,7 @@ def _project_name(name):
 def _peer_uid(conn):
     if conn.family != socket.AF_UNIX or conn.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM:
         raise ValueError("Expected a local stream socket")
-    creds = struct.Struct("3i")
-    return creds.unpack(conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, creds.size))[1]
+    return claude_sessions.peer_credentials(conn)[1]
 
 
 class _Closed(ValueError):
@@ -136,17 +134,22 @@ def _send(caller_uid, projects, request):
     # A Claude session counts only through its private record (issue 167).
     # Records that cannot be read count as none: a Codex send goes ahead as
     # it did before Claude sessions were reachable.
+    ignored = []
+
+    def ignore(reason, error=None):
+        ignored.append(reason)
+        _log_outcome("send", "ignored claude record", reason, error, name)
+
     try:
-        sessions = claude_sessions.live_sessions(
-            agent.pw_dir, agent.pw_name, project,
-            why=lambda reason, error=None: _log_outcome("send", "ignored claude record", reason, error, name))
+        sessions = claude_sessions.live_sessions(agent.pw_dir, agent.pw_name, project, why=ignore)
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
+        ignored.append("claude_records_unreadable")
         _log_outcome("send", "ignored claude records", "claude_records_unreadable", error, name)
         sessions = []
     if len(candidates) + len(sessions) != 1:
         if candidates or sessions:
             return {"state": "ambiguous"}
-        return _absent(agent, project, name)
+        return _absent(agent, project, name, bool(ignored))
     if request["dry_run"]:
         return {"state": "would_send"}
 
@@ -181,16 +184,20 @@ def _send(caller_uid, projects, request):
     return {"state": "accepted", "id": msg_id}
 
 
-# Harnesses the broker can name when a project runs one it cannot message.
-UNSUPPORTED_HARNESSES = frozenset({"agy", "gemini", "aider", "opencode", "goose", "kimi"})
+# Harnesses the broker names when a project runs one it cannot message
+# (a subset of attention.AGENT_COMMANDS), with the client's display names.
+HARNESS_NAMES = {"agy": "Antigravity (agy)", "gemini": "Gemini CLI (gemini)", "aider": "Aider (aider)",
+                 "opencode": "OpenCode (opencode)", "goose": "Goose (goose)", "kimi": "Kimi (kimi)"}
 
 
-def _absent(agent, project, name):
+def _absent(agent, project, name, had_records=False):
     """No target: say why when the project visibly runs something else.
 
-    A live Claude launch without a session record was started without
-    SuCoder's session hooks (an operator ``--settings`` replaces them); a
-    live launch of another harness is one the broker cannot message.
+    A live Claude launch with no session record at all was started without
+    SuCoder's session hooks (an operator ``--settings`` replaces them).  One
+    whose records were all ignored (unsafe, not live, retired by /clear,
+    unreadable) has no usable record, which says nothing about its hooks.
+    A live launch of another harness is one the broker cannot message.
     """
     try:
         harnesses = claude_sessions.project_harnesses(project, agent.pw_name, os.getuid())
@@ -198,9 +205,10 @@ def _absent(agent, project, name):
         _log_outcome("send", "absent", "harness_scan_failed", error, name)
         return {"state": "absent"}
     if "claude" in harnesses:
-        _log_outcome("send", "absent", "missing_session_hooks", project=name)
-        return {"state": "absent", "reason": "missing_session_hooks"}
-    other = sorted(harnesses & UNSUPPORTED_HARNESSES)
+        reason = "no_usable_record" if had_records else "missing_session_hooks"
+        _log_outcome("send", "absent", reason, project=name)
+        return {"state": "absent", "reason": reason}
+    other = sorted(harnesses & set(HARNESS_NAMES))
     if other:
         _log_outcome("send", "unavailable", "unsupported_harness:" + other[0], project=name)
         return {"state": "unavailable", "reason": "unsupported_harness", "harness": other[0]}
@@ -218,8 +226,11 @@ def _send_claude(session, msg_id, line, stamp, who, when, caller, caller_uid, na
         _log_outcome("send", "absent", "session_ended (%s)" % label, error, name)
         return {"state": "absent"}
     except (OSError, ValueError, claude_sessions.Uncertain) as error:
+        # The line may have reached the session: never resent.  Its receipt
+        # lets peek --reply settle it from the transcript, where only the
+        # peer entry of this process can be the delivery.
         _log_outcome("send", "unknown", label, error, name)
-        return {"state": "unknown", "id": msg_id}
+        state, reason = "unknown", None
     response = {"state": state, "id": msg_id}
     if reason:
         response["reason"] = reason
@@ -239,7 +250,10 @@ def _send_claude(session, msg_id, line, stamp, who, when, caller, caller_uid, na
         if state == "accepted":
             response["state"] = "accepted_unrecorded"
         return response
-    _log_outcome("send", state, label + (", " + reason if reason else ""), project=name)
+    if state == "unknown":
+        response["recorded"] = True  # the client points to peek --reply
+    else:
+        _log_outcome("send", state, label + (", " + reason if reason else ""), project=name)
     return response
 
 
@@ -607,9 +621,6 @@ def resume_delegated(msg_id, dry_run, as_json=False, retry=False):
         raise typer.Exit(code)
 
 
-# Display names for an unsupported harness the broker names (attention.AGENT_COMMANDS).
-_HARNESS_NAMES = {"agy": "Antigravity (agy)", "gemini": "Gemini CLI (gemini)", "aider": "Aider (aider)",
-                  "opencode": "OpenCode (opencode)", "goose": "Goose (goose)", "kimi": "Kimi (kimi)"}
 _REFUSAL_TEXT = {
     "inbound_policy": "its crossSessionInbound setting refuses messages from other sessions",
     "declined": "its user declined the held message",
@@ -666,10 +677,15 @@ def send_delegated(project, text, wait, dry_run):
                        + " (" + detail + "). Do not resend automatically.", err=True)
             raise typer.Exit(3)
         if state == "unknown":
-            typer.echo("Local delivery unknown for " + msg_id + "; do not resend automatically.", err=True)
+            hint = (" `sucoder peek --reply local:" + msg_id + "` shows a reply if it arrived."
+                    if response.get("recorded") is True else "")
+            typer.echo("Local delivery unknown for " + msg_id + "; do not resend automatically." + hint, err=True)
             raise typer.Exit(3)
     if state == "absent":
-        if reason == "missing_session_hooks":
+        if reason == "no_usable_record":
+            typer.echo("No usable session record for local:" + project + ": its Claude Code session is starting, "
+                       "clearing or ending, or its record was ignored (the broker's journal says why).", err=True)
+        elif reason == "missing_session_hooks":
             typer.echo("No reachable local session for local:" + project + ": its Claude Code session runs without "
                        "SuCoder's session hooks (an operator --settings replaces them). Relaunch it with "
                        "`sucoder project` and no --settings.", err=True)
@@ -682,8 +698,8 @@ def send_delegated(project, text, wait, dry_run):
         raise typer.Exit(1)
     if state == "refused":
         typer.echo("Local messaging refused: project is not allowlisted.", err=True)
-    elif state == "unavailable" and reason == "unsupported_harness" and response.get("harness") in _HARNESS_NAMES:
-        typer.echo("Local messaging unavailable: local:" + project + " runs " + _HARNESS_NAMES[response["harness"]]
+    elif state == "unavailable" and reason == "unsupported_harness" and response.get("harness") in HARNESS_NAMES:
+        typer.echo("Local messaging unavailable: local:" + project + " runs " + HARNESS_NAMES[response["harness"]]
                    + ", which the local message broker cannot message (only Codex and Claude Code).", err=True)
     elif state in ("invalid", "unavailable") or dry_run:
         typer.echo("Local messaging unavailable: broker could not resolve the project.", err=True)

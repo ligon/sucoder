@@ -53,10 +53,25 @@ RECORD_LIMIT = 16 * 1024
 HOOK_INPUT_LIMIT = 64 * 1024
 MAX_RECORDS = 32
 SOCKET_PATH_MAX = 107          # sun_path holds 108 bytes with the terminating NUL
+# One broker connection must finish inside the service's RuntimeMaxSec=25s:
+#
+#   reading the request (broker ADMISSION_TIMEOUT)              3 s
+#   Claude resolution: RESOLVE_BUDGET + one CONNECT_TIMEOUT     3 + 1 s
+#   delivery: CONNECT_TIMEOUT + CLOSE_TIMEOUT + STATUS_WAIT     1 + 12 + 2 s
+#                                                              ------
+#                                                               22 s
+#
+# which leaves 3 s for Codex discovery of the one project scope, the
+# receipt's write and fsync, and the answer.  The close is the long pole:
+# an idle 2.1.334 closed within 0.33 s, but on vantage at load 17-19 (2
+# CPUs) a session closed in 0.6-1.8 s once settled, 3.3-3.7 s soon after
+# start and over 5 s one second after its record appeared, while the line
+# was delivered.  A close later than CLOSE_TIMEOUT is unknown, with a
+# receipt that ``peek --reply`` settles from the transcript.
 CONNECT_TIMEOUT = 1.0          # a Unix socket connects at once or is refused
-RESOLVE_BUDGET = 8.0           # all liveness checks of one send, well inside the broker's 25 s
-CLOSE_TIMEOUT = 5.0            # 2.1.334 closes within 0.33 s of the sender's half-close
-STATUS_WAIT = 2.0              # its status receipts came within 0.03 s of the write
+RESOLVE_BUDGET = 3.0           # all liveness checks of one send (checked before each)
+CLOSE_TIMEOUT = 12.0           # the session's orderly close after the sender's half-close
+STATUS_WAIT = 2.0              # status receipts came within 0.03 s of the read
 STATUS_LIMIT = 64 * 1024
 PACKAGE_LIMIT = 64 * 1024
 STATUS_BIND_ATTEMPTS = 4
@@ -253,16 +268,12 @@ def _socket_problem(path, pid, uid):
     return None
 
 
-def encode_project(cwd):
-    return reply_probe.encode_project(cwd)
-
-
 def _transcript_problem(record):
     sid, path, config, cwd = (record.get(k) for k in ("session_id", "transcript_path", "config_dir", "cwd"))
     if not (isinstance(sid, str) and _SESSION.fullmatch(sid) and isinstance(path, str) and isinstance(config, str)
             and isinstance(cwd, str) and os.path.isabs(config) and os.path.isabs(cwd)):
         return "fields"
-    if os.path.normpath(config) != config or path != os.path.join(config, "projects", encode_project(cwd),
+    if os.path.normpath(config) != config or path != os.path.join(config, "projects", reply_probe.encode_project(cwd),
                                                                   sid + ".jsonl"):
         return "transcript_path"
     return None
@@ -347,6 +358,9 @@ def live_sessions(home, user, project, why=None):
             if record is None:
                 note("unsound_record")
                 continue
+            if record.get("retired") is True:
+                note("record_retired")  # its SessionEnd ran: ending, or between /clear and the next start
+                continue
             problem = validate(record, int(match.group(1)), project, uid)
             if problem:
                 note("record_" + problem)
@@ -354,7 +368,8 @@ def live_sessions(home, user, project, why=None):
             if time.monotonic() > deadline:
                 raise OSError("Claude session liveness checks exceeded their budget")
             if process_start(record["pid"]) != record["proc_start"] or not _owner_answers(record, uid):
-                continue  # ended: a dead or reused PID, or a socket nobody (or another process) answers
+                note("record_not_live")  # ended: a dead or reused PID, or a socket nobody (or another) answers
+                continue
             sessions.append({key: record.get(key) for key in (
                 "pid", "proc_start", "session_id", "transcript_path", "config_dir", "socket", "cwd", "version")})
     finally:
@@ -413,7 +428,11 @@ def _hook_record(event, directory, project):
         if kind == "SessionEnd":
             current = _load_record(fd, name)
             if current is not None and current.get("session_id") == sid:
-                os.unlink(name, dir_fd=fd)
+                # Retired, not removed: after /clear the process goes on and
+                # its next SessionStart rewrites the record; after an exit it
+                # is pruned once its PID is gone.  Either way the broker can
+                # tell an ending session from one that never had the hooks.
+                atomic_json("/proc/self/fd/%d/%s" % (fd, name), dict(current, retired=True))
             return
         if kind != "SessionStart":
             return
@@ -441,7 +460,7 @@ def _hook_record(event, directory, project):
 
 
 def _prune(fd, keep):
-    """Remove the records of sessions that ended without a SessionEnd (a crash)."""
+    """Remove the records of sessions whose process is gone: retired at their end, or crashed."""
     for name in os.listdir(fd)[:4 * MAX_RECORDS]:
         match = _RECORD.fullmatch(name)
         if not match or name == keep:
