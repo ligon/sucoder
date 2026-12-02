@@ -251,18 +251,24 @@ class DisposableClaude:
         self.tmux("send-keys", "-t", "fx:" + name, "Enter", check=False)
 
     def pids(self):
-        """PIDs of the claude processes started here, by their CLAUDE_CONFIG_DIR."""
-        marker = ("CLAUDE_CONFIG_DIR=" + str(self.config)).encode()
+        """PIDs of the claude processes started here, by command line alone.
+
+        A process counts only if its argv passes ``--settings`` with one of
+        this fixture's own settings files.  No process's environment is ever
+        read: a real session's children carry its messaging token there.
+        """
+        prefix = os.fsencode(str(self.root) + os.sep + "settings-")
         found = []
         for name in os.listdir("/proc"):
             if not name.isdigit():
                 continue
             try:
-                with open("/proc/%s/environ" % name, "rb") as handle:
-                    if marker in handle.read().split(b"\0"):
-                        found.append(int(name))
+                with open("/proc/%s/cmdline" % name, "rb") as handle:
+                    argv = handle.read(65536).split(b"\0")
             except OSError:
                 continue
+            if any(arg == b"--settings" and value.startswith(prefix) for arg, value in zip(argv, argv[1:])):
+                found.append(int(name))
         return found
 
     def stop(self):

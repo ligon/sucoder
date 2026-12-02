@@ -149,6 +149,9 @@ def test_live_claude_session_through_the_broker(claude_binary, tmp_path, monkeyp
             fixture.start(name, projects[name], _session_settings(home, me.pw_name, projects[name], policy))
         for name in CASES:
             assert fx.wait_for(lambda: _records(home, me.pw_name, projects[name]), 60), fixture.pane(name)
+        # The fixture finds its own sessions by command line, so stop() is not vacuous.
+        assert sorted(fixture.pids()) == sorted(r["pid"] for n in CASES for r in _records(
+            home, me.pw_name, projects[n]).values())
         talk = projects["Talk_agent"]
         [(record_path, record)] = _records(home, me.pw_name, talk).items()
         assert record["version"] == fx.PINNED
@@ -332,6 +335,8 @@ def test_root_claude_messaging_through_the_shipped_broker_units(claude_binary):
                                                                   CASES.get(name)))
         for name in names:
             assert fx.wait_for(lambda: _records(whome, worker.pw_name, projects[name]), 90), dump()
+        assert sorted(fixture.pids()) == sorted(r["pid"] for n in names for r in _records(
+            whome, worker.pw_name, projects[n]).values())
         [(record_path, record)] = _records(whome, worker.pw_name, projects["Talk_agent"]).items()
         assert record["version"] == fx.PINNED, record
         assert stat_mode(record_path) == 0o600 and stat_mode(record_path.parent) == 0o700
