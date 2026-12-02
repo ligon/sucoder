@@ -5145,7 +5145,8 @@ def test_message_without_wait_never_reads_a_pane(monkeypatch):
     assert code == 0 and not any("capture-pane" in c for _, c in trips)
 
 
-def _run_peek(monkeypatch, report, *, mirror, lines=40, pane="rows\n", target=None):
+def _run_peek(monkeypatch, report, *, mirror, lines=40, pane="rows\n", target=None,
+              active="%0 bash"):
     import logging as _logging
     harness = _SnapshotsHarness(times=("12-00:00:00",))
     monkeypatch.setattr(cli, "setup_logger", lambda *a, **k: _logging.getLogger("t"))
@@ -5156,7 +5157,9 @@ def _run_peek(monkeypatch, report, *, mirror, lines=40, pane="rows\n", target=No
 
     def _fake(ctl, host, command, **kw):
         trips.append((host, command))
-        return SimpleNamespace(returncode=0, stdout=pane, stderr="")
+        # A read with no agent pane bound names the active pane it took first.
+        named = f"{active}\n" if "display-message" in command else ""
+        return SimpleNamespace(returncode=0, stdout=named + pane, stderr="")
     monkeypatch.setattr(cli, "_capture_over_tunnel", _fake)
     monkeypatch.setattr(cli, "_control_for_host", lambda remote, host, debug, **kw: control)
     ctx = SimpleNamespace(obj={"config": harness.config, "target_name": target}, params={})

@@ -159,16 +159,31 @@ REPLY_PREFIX = "REPLY"
 # it can only be pulled, and this line is what the pull looks for.
 
 
-def capture_pane_command(recipient: Recipient, lines: int = 200) -> str:
+def capture_pane_command(recipient: Recipient, lines: int = 200, name_pane: bool = False) -> str:
     """The shell that prints the last *lines* rows of the recipient's pane,
     scrollback included, through the same route ``send_keys_command`` types
-    into."""
+    into.
+
+    The pane the message went to, when the plan bound one.  Reading is
+    harmless, so an unbound recipient (a peek of a session with no single
+    agent pane) still reads the session's active pane; with *name_pane*,
+    the pane read is resolved first and named on a first line, as a pane
+    table row (``%N command``), so the reader can say which pane it shows.
+    """
     sock = f"-L {shlex.quote(recipient.socket)} " if recipient.socket else ""
-    # The pane the message went to, when the plan bound one; reading is
-    # harmless, so an unbound recipient (a peek of an ambiguous session)
-    # still reads the session's active pane as before.
-    where = shlex.quote(recipient.pane_id or recipient.session)
-    tmux = f"tmux {sock}capture-pane -p -S -{int(lines)} -t {where}"
+    if recipient.pane_id or not name_pane:
+        where = shlex.quote(recipient.pane_id or recipient.session)
+        tmux = f"tmux {sock}capture-pane -p -S -{int(lines)} -t {where}"
+    else:
+        sess = shlex.quote(recipient.session)
+        table = f"bash -c {shlex.quote(PANE_TABLE_SH)} _ {sess} {shlex.quote(recipient.socket)}"
+        script = (
+            f"p=$(tmux {sock}display-message -p -t {sess} '#{{pane_id}}') || exit 1; "
+            f"row=$({table} | grep -m 1 \"^$p \"); "
+            f"printf '%s\\n' \"${{row:-$p}}\"; "
+            f"tmux {sock}capture-pane -p -S -{int(lines)} -t \"$p\""
+        )
+        tmux = f"bash -c {shlex.quote(script)}"
     if recipient.job_id is not None:
         tmux = _in_job(recipient, tmux)
     return tmux
@@ -419,7 +434,8 @@ def plan_recipients(
     in the probe's pane table; a session where none is found is passed over,
     and *force* -- which admits a pane whose interaction mode was not
     probed -- does not change that.  A read (*for_reading*) takes the bound
-    pane when there is one and the session otherwise.
+    pane when there is one, and otherwise the session, with no command
+    claimed for it (``capture_pane_command`` names the pane it reads).
     """
     from .config import sanitize_session_token
 
@@ -483,7 +499,7 @@ def plan_recipients(
                     label=label, host=host, session=session,
                     socket=socket if confined else "", job_id=entry.job.job_id,
                     node=entry.job.node or None,
-                    target=group.name, pane=bound[1] if bound else entry.pane,
+                    target=group.name, pane=bound[1] if bound else None,
                     agent_mode=entry.agent_mode,
                     mirror=entry.mirror, session_keys=tuple(entry.session_keys),
                     pane_id=bound[0] if bound else None,
@@ -516,7 +532,7 @@ def plan_recipients(
             label, sess.pane, sess.agent_exited, sess.agent_mode, sess.panes,
             lambda bound: Recipient(
                 label=label, host=sess.host, session=sess.name, socket="",
-                job_id=None, target=sess.target, pane=bound[1] if bound else sess.pane,
+                job_id=None, target=sess.target, pane=bound[1] if bound else None,
                 agent_mode=sess.agent_mode, pane_id=bound[0] if bound else None,
             ),
         )

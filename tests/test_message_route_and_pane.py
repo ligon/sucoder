@@ -25,7 +25,7 @@ import typer
 from sucoder import cli
 from sucoder import messaging
 from sucoder.messaging import (
-    Recipient, agent_pane, parse_send_output, send_keys_command,
+    Recipient, agent_pane, capture_pane_command, parse_send_output, send_keys_command,
     stale_sends, unsubmitted_sends,
 )
 from sucoder.sessions_report import SESSION_PANE_PROBE_SH, parse_pane_status
@@ -302,6 +302,27 @@ def test_text_typed_but_not_submitted_says_so_and_is_not_retried(monkeypatch, ca
     assert [t.kind for t in trips].count("send") == 1
 
 
+def test_a_peek_without_one_agent_pane_names_the_pane_it_read(monkeypatch, capsys):
+    """Two agent panes: no pane is bound, so the session's active pane is
+    read -- and labelled with that pane's command, not the session's."""
+    trips = _wire(monkeypatch, probe="claude\tterminal\t%0 claude\t%1 top\t%2 claude\t")
+    real = cli._capture_over_tunnel
+
+    def capture(control, host, command, **kw):
+        result = real(control, host, command, **kw)
+        if "capture-pane" in command and "display-message" in command:
+            result.stdout = "%1 top\nload average\n"
+        return result
+
+    monkeypatch.setattr(cli, "_capture_over_tunnel", capture)
+    ctx = SimpleNamespace(obj={"config": _config(), "target_name": "carleton-htc"}, params={})
+    cli.peek(ctx, mirror=TOKEN, lines=5, reply=None, verbose=False)
+    out = capsys.readouterr().out
+    assert f"--- {LABEL}, active pane %1 (top)" in out and "(claude)" not in out
+    assert out.rstrip().endswith("load average")
+    assert [t.kind for t in trips][-1] == "capture"
+
+
 # -- the same, against a disposable tmux server ----------------------------------
 #
 # A private socket in this test's own temporary directory; nothing else
@@ -563,3 +584,13 @@ def test_a_rival_between_the_text_and_the_enter_leaves_it_unsubmitted(tmux_scene
     time.sleep(0.5)
     assert tmux_scene.received("claude") == ""          # typed, never submitted
     assert "hello agent" in tmux_scene.tmux("capture-pane", "-p", "-t", agent).stdout
+
+
+@_tmux
+def test_an_unbound_read_names_the_pane_it_captured(tmux_scene):
+    """Two agents, `top` active: the read takes the active pane and says so."""
+    tmux_scene.start("claude", "claude", "top")
+    unbound = Recipient(label="LSMS", host="local", session=SESSION, socket=tmux_scene.sock)
+    out = tmux_scene.run(capture_pane_command(unbound, lines=5, name_pane=True)).stdout
+    named = out.splitlines()[0]
+    assert named.startswith("%") and named.endswith(" top")

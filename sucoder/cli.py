@@ -6340,7 +6340,7 @@ def peek(
             continue
         try:
             got = _capture_over_tunnel(
-                control, r.host, capture_pane_command(r, lines=max(lines, 200)),
+                control, r.host, capture_pane_command(r, lines=max(lines, 200), name_pane=True),
                 logger=logger, config=config, debug=debug_ssh, timeout=90,
             )
         except Exception as exc:  # noqa: BLE001
@@ -6351,10 +6351,19 @@ def peek(
             typer.echo(f"! {r.label}: pane read failed: {got.stderr.strip() or '(no output)'}", err=True)
             failures += 1
             continue
-        typer.echo(f"--- {r.label}" + (f" ({r.pane})" if r.pane else ""))
+        screen = got.stdout or ""
+        if r.pane_id:
+            typer.echo(f"--- {r.label}" + (f" ({r.pane})" if r.pane else ""))
+        else:
+            # No single agent pane: the session's active pane was read, and
+            # the capture named it on its first line.
+            named, _, screen = screen.partition("\n")
+            pane_id, _, command = named.strip().partition(" ")
+            typer.echo(f"--- {r.label}, active pane {pane_id or '?'}"
+                       + (f" ({command})" if command else ""))
         if r.agent_mode == CODEX_REMOTE_CONTROL:
             typer.echo("Remote-control service log; read and steer chats in the connected Codex client.")
-        typer.echo(pane_tail(got.stdout or "", lines))
+        typer.echo(pane_tail(screen, lines))
     if failures:
         raise typer.Exit(code=1)
 
