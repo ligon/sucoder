@@ -622,9 +622,15 @@ def broker_answer(entry, project, why=None):
 
     The transcript is read only under ``<config>/projects``, Claude's own
     owner-only directory (``~/.claude`` itself is group-writable on some
-    hosts), with the issue 166 descriptor rules.  Only the broker's own
+    hosts), with the issue 166 descriptor rules and the issue 165 read
+    budget (``local_messages._open_broker_rollout`` and
+    ``_broker_rollout_window``).  There is one transcript and no replica,
+    so an unsafe one makes the lookup unavailable.  Only the broker's own
     delivery counts: the peer entry Claude Code verified as the broker's
-    process, holding exactly the receipt's frame (``expected_peer``).
+    process, holding exactly the receipt's frame (``expected_peer``).  When
+    the transcript is larger than the budget, the window of its newest bytes
+    answers only if it holds that delivery entry itself, and the reply is
+    searched only after it; otherwise the lookup is unavailable.
     """
     from . import local_messages, reply_probe
     from .messaging import sanitize_reply
@@ -637,19 +643,24 @@ def broker_answer(entry, project, why=None):
     binding = _binding(entry, project)
     root = Path(binding["config_dir"]) / "projects"
     try:
-        data = local_messages._read_broker_rollout(root, Path(binding["transcript_path"]),
-                                                   local_messages.BROKER_ROLLOUT_BYTES)
+        with local_messages._open_broker_rollout(root, Path(binding["transcript_path"])) as (stream, size):
+            _, data, clipped = local_messages._broker_rollout_window(
+                stream, size, local_messages.BROKER_ROLLOUT_BYTES)
     except FileNotFoundError:
         # The session has written no transcript yet: nothing was taken in.
         return {"state": "no_reply"}
     except local_messages.UnsafeRollout as error:
-        return unavailable("unsafe_transcript", error)
+        return unavailable("unsafe_copy:claude", error)
     except (OSError, ValueError, reply_probe.Unreadable) as error:
-        return unavailable("transcript_read", error)
+        return unavailable("rollout_read:claude", error)
     result = reply_probe.read_transcript(data, "claude", entry["id"], entry["header"], entry["sent_epoch"],
                                          expected_frame=entry["frame"],
                                          expected_peer={"pid": binding["sender_pid"], "start": binding["sender_start"]})
     state = result["status"]
+    if clipped and state not in ("replied", "seen"):
+        # The window does not hold the broker's delivery entry: nothing in it
+        # can be placed after that delivery.
+        return unavailable("clipped_window:claude")
     if state == "replied":
         text = sanitize_reply(result["reply"], max_lines=1)
         return {"state": "replied", "reply": text} if text else {"state": "no_reply"}

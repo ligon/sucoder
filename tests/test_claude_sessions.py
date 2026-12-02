@@ -742,6 +742,37 @@ def test_peek_reply_returns_exactly_the_tagged_line_of_the_brokers_delivery(clau
     assert exchange(query, projects=frozenset({"Other_agent"})) == {"state": "not_found"}
 
 
+def _padding(count, offset, size=900):
+    """Known entries that matter to nobody, *size* bytes of text each."""
+    return [{"type": "system", "content": "p" * size, "timestamp": _stamp(offset)} for _ in range(count)]
+
+
+@pytest.mark.parametrize("inside", [True, False])
+def test_a_clipped_transcript_answers_only_when_the_window_holds_the_delivery(claude_receipt, monkeypatch,
+                                                                              capsys, inside):
+    """A transcript over the read budget is read as its newest bytes (PR 165)."""
+    monkeypatch.setattr(local_messages, "BROKER_ROLLOUT_BYTES", 32 * 1024)
+    monkeypatch.setattr(local_messages, "BROKER_ROLLOUT_METADATA_BYTES", 4 * 1024)
+    old = _padding(80, -100)  # about 72 KiB from before the send
+    delivery = [peer(LINE, 4242, "777", offset=1)]
+    if inside:
+        entries = old + delivery + _padding(3, 1.5) + [said("REPLY %s: reviewed" % ID)]
+    else:
+        entries = old + delivery + _padding(80, 1.5) + [said("REPLY %s: reviewed" % ID)]
+    claude_receipt.transcript.write_bytes(jsonl(*entries))
+    assert claude_receipt.transcript.stat().st_size > local_messages.BROKER_ROLLOUT_BYTES
+    capsys.readouterr()
+    response = exchange({"operation": "reply", "id": ID})
+    if inside:
+        assert response == {"state": "replied", "reply": "reviewed"}
+    else:
+        assert response == {"state": "unavailable"}
+        assert "reply unavailable (clipped_window:claude)" in capsys.readouterr().err
+    # The same transcript within the budget answers either way.
+    monkeypatch.setattr(local_messages, "BROKER_ROLLOUT_BYTES", 8 * 1024 * 1024)
+    assert exchange({"operation": "reply", "id": ID}) == {"state": "replied", "reply": "reviewed"}
+
+
 @pytest.mark.parametrize("damage", ["group_writable_projects", "foreign_sender", "linked_transcript",
                                     "drift", "binding"])
 def test_an_unsafe_or_unproven_claude_reply_never_reaches_the_caller(claude_receipt, damage, capsys):
@@ -765,7 +796,9 @@ def test_an_unsafe_or_unproven_claude_reply_never_reaches_the_caller(claude_rece
         broker._save_receipt(ID, entry)
     assert exchange({"operation": "reply", "id": ID}) == expected
     if expected["state"] == "unavailable":
-        assert "reply unavailable" in capsys.readouterr().err
+        reason = {"group_writable_projects": "unsafe_copy:claude", "linked_transcript": "unsafe_copy:claude",
+                  "drift": "transcript_shape:after_delivery", "binding": "lookup"}[damage]
+        assert "reply unavailable (%s)" % reason in capsys.readouterr().err
 
 
 def test_resume_of_a_claude_receipt_is_an_explicit_unavailable(claude_receipt, monkeypatch):
