@@ -195,6 +195,77 @@ def test_only_reads_recorded_rollout_and_can_read_durable_replica(receipt):
     assert exchange() == UNAVAILABLE
 
 
+@pytest.fixture
+def clipped_budget(monkeypatch):
+    # Exercise the real byte allocation with small fixtures.
+    monkeypatch.setattr(local_messages, "BROKER_ROLLOUT_BYTES", 8192)
+    monkeypatch.setattr(local_messages, "BROKER_ROLLOUT_METADATA_BYTES", 512)
+    return 8192
+
+
+def old_history():
+    return lines(x_assistant("prior private turn " + "x" * 600, at=-120)) * 20
+
+
+def test_large_live_and_durable_rollouts_share_the_same_budget(receipt, clipped_budget, monkeypatch):
+    delivery = lines(x_user(FRAME), x_assistant("REPLY " + ID + ": recent reply"))
+    receipt.rollout.write_bytes(data() + old_history() + delivery)
+    receipt.replica.write_bytes(receipt.rollout.read_bytes())
+    assert receipt.rollout.stat().st_size > clipped_budget
+
+    read = local_messages._broker_rollout_window
+    budgets = []
+
+    def observe_read(stream, size, limit):
+        result = read(stream, size, limit)
+        assert result[2] is True
+        budgets.append(limit)
+        return result
+
+    monkeypatch.setattr(local_messages, "_broker_rollout_window", observe_read)
+    assert exchange() == {"state": "replied", "reply": "recent reply"}
+    assert len(budgets) == 2 and sum(budgets) == clipped_budget
+
+    receipt.replica.write_bytes(data() + old_history()
+                                + lines(x_user(FRAME), x_assistant("REPLY " + ID + ": conflict")))
+    assert exchange() == UNAVAILABLE
+
+
+def test_smaller_replica_does_not_displace_full_coverage(receipt, clipped_budget):
+    delivery = lines(x_user(FRAME), x_assistant("REPLY " + ID + ": full coverage"))
+    receipt.rollout.write_bytes(data() + delivery + lines(x_assistant("x" * 195, at=60)) * 9)
+    receipt.replica.write_bytes(data(x_assistant("unrelated activity", at=60)))
+    assert receipt.rollout.stat().st_size > clipped_budget // 2
+    assert receipt.rollout.stat().st_size + receipt.replica.stat().st_size <= clipped_budget
+    assert exchange() == {"state": "replied", "reply": "full coverage"}
+
+
+def test_clipped_window_does_not_reopen_a_reply_after_new_input(receipt, clipped_budget):
+    receipt.rollout.write_bytes(data() + old_history() + lines(
+        x_user(FRAME), x_user("new input"), x_assistant("REPLY " + ID + ": unrelated reply")
+    ))
+    assert exchange() == NO_REPLY
+
+
+def test_clipped_window_cannot_use_a_late_repeat_of_the_original_frame(receipt, clipped_budget):
+    answer = x_assistant("REPLY " + ID + ": repeated frame")
+    receipt.rollout.write_bytes(data(x_user(FRAME), x_task_complete())
+                                + lines(x_assistant("later " + "x" * 600, at=120)) * 20
+                                + lines(x_user(FRAME, at=180), answer))
+    assert exchange() == UNAVAILABLE
+
+
+@pytest.mark.parametrize("bad_replica", ["wrong thread", "missing frame"])
+def test_clipped_replica_without_proven_coverage_refuses_reply(receipt, clipped_budget, bad_replica):
+    tag = x_assistant("REPLY " + ID + ": recent reply")
+    receipt.rollout.write_bytes(data() + old_history() + lines(x_user(FRAME), tag))
+    if bad_replica == "wrong thread":
+        receipt.replica.write_bytes(data(thread=OTHER_THREAD) + old_history() + lines(x_user(FRAME), tag))
+    else:
+        receipt.replica.write_bytes(data() + old_history() + lines(x_user(HEADER + " wrong body"), tag))
+    assert exchange() == UNAVAILABLE
+
+
 @pytest.mark.parametrize("unsafe", ["oversize", "symlink", "parent-symlink", "writable", "fifo"])
 def test_refuses_unsafe_or_unbounded_rollout_reads(receipt, tmp_path, monkeypatch, unsafe):
     if unsafe == "fifo":

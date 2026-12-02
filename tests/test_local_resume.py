@@ -24,8 +24,9 @@ import typer
 
 from sucoder import cli, codex_remote_client, local_message_broker as broker, local_messages, local_resume
 from sucoder.codex_state import scope_id
-from tests.test_reply_probe import HEADER, ID, SENT, x_assistant, x_user
+from tests.test_reply_probe import HEADER, ID, SENT, lines, x_assistant, x_task_complete, x_user
 from tests.test_local_broker_replies import FRAME as REPLY_FRAME, data as reply_data, receipt  # noqa: F401  (fixture)
+from tests.test_local_broker_replies import clipped_budget, old_history  # noqa: F401  (clipped_budget: fixture)
 from tests.test_session_relay import run as cli_runner  # noqa: F401  (pytest fixture)
 
 
@@ -1518,6 +1519,41 @@ def test_a_writable_rollout_with_a_second_link_is_refused_even_when_sealed(recei
     assert exchange({"operation": "reply", "id": ID}) == {"state": "replied", "reply": "answer"}
 
 
+def test_a_skipped_replica_takes_no_share_of_the_window_and_window_refusals_are_named(
+        receipt, clipped_budget, monkeypatch):
+    """With the bounded reader (PR 165): an unsafe replica is skipped before the budget is
+    divided, and the recent window's own refusals log reasons of their own."""
+    receipt.rollout.write_bytes(reply_data() + old_history()
+                                + lines(x_user(REPLY_FRAME), x_assistant("REPLY " + ID + ": live")))
+    seal_run(receipt)
+    receipt.replica.write_bytes(receipt.rollout.read_bytes())
+    receipt.replica.chmod(0o664)  # its durable tree is not sealed, so group write is refused
+    read, limits, reasons = local_messages._broker_rollout_window, [], []
+
+    def observe(stream, size, limit):
+        limits.append(limit)
+        return read(stream, size, limit)
+
+    def why(reason, error=None):
+        reasons.append(reason)
+
+    monkeypatch.setattr(local_messages, "_broker_rollout_window", observe)
+    assert local_messages.broker_answer(receipt.record, why=why) == {"state": "replied", "reply": "live"}
+    assert limits == [clipped_budget] and reasons == ["skip:replica"]
+    # A late repeat of the frame: the window cannot show where the send began.
+    receipt.rollout.write_bytes(reply_data(x_user(REPLY_FRAME), x_task_complete())
+                                + lines(x_assistant("later " + "x" * 600, at=120)) * 20
+                                + lines(x_user(REPLY_FRAME, at=180), x_assistant("REPLY " + ID + ": late")))
+    del reasons[:]
+    assert local_messages.broker_answer(receipt.record, why=why) == {"state": "unavailable"}
+    assert reasons == ["skip:replica", "clipped_window:sessions"]
+    # No tail fits beside the metadata: the copy cannot be read within the budget.
+    monkeypatch.setattr(local_messages, "BROKER_ROLLOUT_METADATA_BYTES", clipped_budget)
+    del reasons[:]
+    assert local_messages.broker_answer(receipt.record, why=why) == {"state": "unavailable"}
+    assert reasons == ["skip:replica", "rollout_read:sessions"]
+
+
 # ----------------------------------------------------------------- installed Codex, FakeModel
 
 
@@ -2258,7 +2294,8 @@ if entry:
             except OSError as error:
                 print("   missing", type(error).__name__, mask(part))
         try:
-            data = lm._read_broker_rollout(root, path, lm.BROKER_ROLLOUT_BYTES)
+            with lm._open_broker_rollout(root, path) as (stream, size):
+                _, data, clipped = lm._broker_rollout_window(stream, size, min(size, lm.BROKER_ROLLOUT_BYTES))
         except Exception as error:
             print("   read failed:", type(error).__name__, mask(error))
             continue
@@ -2269,7 +2306,8 @@ if entry:
                 kinds.append("%s:%s" % (record.get("type"), (record.get("payload") or {}).get("type")))
             except ValueError:
                 kinds.append("<unparseable>")
-        print("   read %d bytes; last records: %s" % (len(data), " ".join(kinds[-30:])))
+        print("   read %d of %d bytes%s; last records: %s" % (
+            len(data), size, " (recent window)" if clipped else "", " ".join(kinds[-30:])))
         result = reply_probe.read_transcript(data, "codex", entry["id"], entry["header"], entry["sent_epoch"],
                                              expected_frame=entry["frame"])
         print("   transcript status:", result.get("status"))
