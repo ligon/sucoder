@@ -1311,8 +1311,11 @@ session name, which resolves to whichever window is active; a =top= in
 another window does not compete with it.  At delivery the pane is checked
 again, on the same server and in the same session, and a pane that is
 gone, now runs something else, or is one of several agent panes is not
-typed into.  A session whose panes could not be probed, or that holds two
-agents, is skipped; =--force= admits only an agent pane whose interaction
+typed into.  A pane is the agent's only if a recognized agent runs in it,
+as its own process or below it (so a managed Codex, under its runner,
+counts); a session whose panes could not be probed, with no such pane
+(say =top= beside the shell an exited agent left), or with two, is
+skipped.  =--force= admits only an agent pane whose interaction
 mode was not probed, and never stands in for a verified pane.  The
 message is one line: a newline sent literally is an Enter, and would
 submit half of it.
