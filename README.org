@@ -1507,7 +1507,8 @@ Inbound policy.
 =--settings= outranks user settings, but managed settings, and a stricter =crossSessionInbound= in the project's or the local settings, still win.
 The broker sends anyway.
 For the bounded wait of 2 seconds it listens on a status socket for Claude Code's =peer_message_status= receipt.
-That socket is created beside the session's own socket, in the agent's 0700 =cc-socks= directory, under a random =sucoder-*.sock= name, and removed when the send ends.
+That socket is created beside the session's own socket, in the agent's 0700 =cc-socks= directory, under a short random name, =s-<8 hex>.sock=, which is never a session's =<pid>.sock=, and removed when the send ends.
+If it cannot be created (a socket directory whose path leaves no room for the name within the 107-byte limit, or a failed bind), the broker logs =no status socket= with the reason and sends without a reply address: a holding or refusing session then cannot be told apart, and the answer is =sent=.
 Claude Code sends receipts only to an address in its own socket directory (or its default =cc-socks= directories), and only to the process it verified as the sender.
 That directory is the agent's own, so no other account can reach or replace the socket.
 The receipt also has to come from the session's PID.
@@ -1518,6 +1519,12 @@ The receipt also has to come from the session's PID.
 | 1 | absent, ambiguous | No live session (including missing session hooks), or more than one |
 | 3 | refused, unavailable, unconfirmed | Not allowlisted; the session refused the message (its =crossSessionInbound=, the user declined it, or it expired or was dropped), which was not delivered; an unsupported harness; or a delivery that could not be confirmed |
 | 4 | =held ID= | The session holds the message for its user's approval. Do not resend: if approved, it is delivered, and =peek --reply local:ID= finds the reply |
+
+Precondition: delivery integrity assumes no other account can run code as the agent.
+The broker trusts what the agent's own processes wrote: the session records, the sessions' sockets and their transcripts.
+Anyone who can make Claude Code or a hook run as the agent can forge all of them.
+On a host where a group the caller belongs to can write the agent's =~/.claude/settings.json=, =~/.claude= itself, a project's =.claude/= directory or =~/.local/bin=, a member of that group can add hooks or replace the =claude= binary and so run code as the agent; on vantage those paths are group-writable and =coordinator= is in the =coder= group.
+Close those paths, or restrict the group, before relying on the route's integrity.
 
 Token handling.
 The broker never sends an auth line and never reads, stores or logs the session's messaging token.
