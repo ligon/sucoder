@@ -3839,6 +3839,7 @@ class MirrorManager:
         replace_job: Optional[int] = None,
         detached: bool = False,
         codex_state_require_run: Optional[str] = None,
+        claude_session_records: Optional[Tuple[str, str]] = None,
     ) -> int:
         """Launch the configured agent command within the mirror working tree.
 
@@ -3874,7 +3875,12 @@ class MirrorManager:
         successor is ready).  Without an attempt record the new job is
         recorded normally.  Only ``_launch_confined`` adopts by scheduler
         name, so the authorization has no effect on other paths.
+
+        ``claude_session_records`` is a local SuCoder project launch's
+        ``(record directory, project path)`` for a Claude session's private
+        record and inbound policy (issue 167; ``_with_claude_session_hooks``).
         """
+        self._claude_session_records = claude_session_records
         sync = self._launch_sync(ctx, sync, task_name)
         if self.executor.dry_run:
             self.logger.info("DRY-RUN: launch %s with sync=%s; no process started and remote state is unverified.",
@@ -4006,6 +4012,7 @@ class MirrorManager:
             import uuid
             self._claude_session_id = str(uuid.uuid4())
             command = self._insert_after_executable(command, ["--session-id", self._claude_session_id])
+        operator_settings = any(t == "--settings" or t.startswith("--settings=") for t in command)
         command = self._with_attention_hooks(ctx, command)
         # When attention hooks are off, auth's apiKeyHelper has not been carried
         # into a --settings yet; add one.  When hooks are on, it was merged above.
@@ -4014,6 +4021,7 @@ class MirrorManager:
         ):
             merged = json.dumps({"apiKeyHelper": self._auth_helper_path}, separators=(",", ":"))
             command = self._insert_after_executable(command, ["--settings", merged])
+        command = self._with_claude_session_hooks(ctx, command, operator_settings)
         # Managed Codex state (docs/codex-local-state.org): decided here, applied
         # at two points below -- the sqlite_home placeholder at the argv stage,
         # before nvm/installer wrapping, and the staged runner outermost.
@@ -5821,6 +5829,37 @@ class MirrorManager:
             return command
         self._attention_env_key = key
         return self._insert_after_executable(command, codex_overrides())
+
+    def _with_claude_session_hooks(self, ctx: MirrorContext, command: List[str],
+                                   operator_settings: bool) -> List[str]:
+        """Make a local SuCoder project launch of Claude reachable by the local message broker.
+
+        Issue 167: ``crossSessionInbound: accept`` and the SessionStart and
+        SessionEnd hooks that write and retire the session's private record
+        (``claude_sessions``) join the one ``--settings`` value SuCoder
+        already builds (attention hooks, apiKeyHelper), whether or not
+        attention hooks are on.  An operator's own ``--settings`` replaces
+        them all: that session has no record, and the broker reports it
+        absent for missing session hooks.
+        """
+        records = getattr(self, "_claude_session_records", None)
+        if records is None or ctx.is_remote or self._detected_agent_type != AgentType.CLAUDE:
+            return command
+        if operator_settings:
+            self.logger.warning(
+                "Command already passes --settings; the local message broker cannot reach this "
+                "Claude session (missing session hooks)."
+            )
+            return command
+        from .claude_sessions import merge_settings, settings as session_settings
+
+        extra = session_settings(*records)
+        for index, token in enumerate(command[:-1]):
+            if token == "--settings":
+                # Not the operator's (checked above): SuCoder's own JSON value.
+                merged = merge_settings(json.loads(command[index + 1]), extra)
+                return [*command[:index + 1], json.dumps(merged, separators=(",", ":")), *command[index + 2:]]
+        return self._insert_after_executable(command, ["--settings", json.dumps(extra, separators=(",", ":"))])
 
     @staticmethod
     def _insert_after_executable(command: Sequence[str], tokens: Sequence[str]) -> List[str]:
