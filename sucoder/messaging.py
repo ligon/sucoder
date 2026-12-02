@@ -12,7 +12,7 @@ already reaches it (or by direct ssh to the node when an unconfined
 session's server is not visible from the step; see
 ``sessions_report.job_tmux_command``).
 
-Three rules shape what is pure here:
+Four rules shape what is pure here:
 
 - *Say who it is from.*  Injected text carries the same authority as the
   human typing, so every message is framed with its sender and the time.
@@ -22,8 +22,16 @@ Three rules shape what is pure here:
   so after the agent exits the pane is a login shell, and ``send-keys``
   followed by Enter there *runs the message as a command*.  A recipient
   whose pane is a shell is refused, always; one whose pane could not be
-  probed is refused unless forced, because unknown is not evidence of an
-  agent either.
+  probed is refused too, because unknown is not evidence of an agent
+  either.
+- *Type into the pane that was checked.*  A session name resolves to
+  whichever window is active when the keys arrive, which need not be the
+  pane the probe saw the agent in (Savio, 2026-12-02: ``claude`` in ``%0``,
+  ``top`` in the active ``%1``).  The plan binds the one pane running a
+  recognized agent; the send re-checks that pane on the same server and
+  session and addresses both the text and the Enter to it, and refuses
+  rather than guess when it is missing, changed or one of several.
+  ``--force`` never stands in for it.
 - *One line.*  A newline sent literally is an Enter to the pty and would
   submit a half-typed message, so the text is flattened onto one line.
 
@@ -35,9 +43,12 @@ from __future__ import annotations
 import re
 import shlex
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import List, Optional, Sequence, Tuple
 
-from .sessions_report import LoginSession, Report, SessionEntry, job_tmux_command
+from .attention import AGENT_COMMANDS
+from .sessions_report import (
+    PANE_TABLE_SH, LoginSession, Report, SessionEntry, job_tmux_command,
+)
 from .agent_mode import CODEX_REMOTE_CONTROL, TERMINAL
 from .reply_probe import delivery_text
 
@@ -46,6 +57,12 @@ from .reply_probe import delivery_text
 # before it has drained the burst, and the Enter is then lost or lands
 # early; a short pause costs nothing.
 _SUBMIT_DELAY = "0.3"
+
+# Exit statuses of a send whose pane failed its check (``_pane_still_bound``):
+# before anything was typed, and after the text but before the Enter, when
+# the line is left unsubmitted in the pane.  75 is ``job_tmux_command``'s.
+_STALE_PANE_RC = 76
+_UNSUBMITTED_RC = 77
 
 
 def new_message_id() -> str:
@@ -142,13 +159,31 @@ REPLY_PREFIX = "REPLY"
 # it can only be pulled, and this line is what the pull looks for.
 
 
-def capture_pane_command(recipient: Recipient, lines: int = 200) -> str:
+def capture_pane_command(recipient: Recipient, lines: int = 200, name_pane: bool = False) -> str:
     """The shell that prints the last *lines* rows of the recipient's pane,
     scrollback included, through the same route ``send_keys_command`` types
-    into."""
+    into.
+
+    The pane the message went to, when the plan bound one.  Reading is
+    harmless, so an unbound recipient (a peek of a session with no single
+    agent pane) still reads the session's active pane; with *name_pane*,
+    the pane read is resolved first and named on a first line, as a pane
+    table row (``%N command``), so the reader can say which pane it shows.
+    """
     sock = f"-L {shlex.quote(recipient.socket)} " if recipient.socket else ""
-    sess = shlex.quote(recipient.session)
-    tmux = f"tmux {sock}capture-pane -p -S -{int(lines)} -t {sess}"
+    if recipient.pane_id or not name_pane:
+        where = shlex.quote(recipient.pane_id or recipient.session)
+        tmux = f"tmux {sock}capture-pane -p -S -{int(lines)} -t {where}"
+    else:
+        sess = shlex.quote(recipient.session)
+        table = f"bash -c {shlex.quote(PANE_TABLE_SH)} _ {sess} {shlex.quote(recipient.socket)}"
+        script = (
+            f"p=$(tmux {sock}display-message -p -t {sess} '#{{pane_id}}') || exit 1; "
+            f"row=$({table} | grep -m 1 \"^$p \"); "
+            f"printf '%s\\n' \"${{row:-$p}}\"; "
+            f"tmux {sock}capture-pane -p -S -{int(lines)} -t \"$p\""
+        )
+        tmux = f"bash -c {shlex.quote(script)}"
     if recipient.job_id is not None:
         tmux = _in_job(recipient, tmux)
     return tmux
@@ -233,30 +268,102 @@ class Recipient:
     agent_mode: str = TERMINAL
     mirror: Optional[str] = None   # configured mirror name, when the report knows it
     session_keys: Tuple[str, ...] = ()   # <mirror>--<target> records naming the job
+    pane_id: Optional[str] = None  # the one pane (``%N``) verified to type into
+
+
+def agent_pane(panes: Sequence[Tuple[str, str]]) -> Tuple[Optional[Tuple[str, str]], str]:
+    """The one pane of a session a message may be typed into, as ``(pane
+    id, command)``, or ``None`` and why not.
+
+    A pane qualifies only by running a recognized agent
+    (``attention.AGENT_COMMANDS``), its own process or one below it, as the
+    pane table reports (``PANE_TABLE_SH``), and exactly one pane may.  Not
+    "the one pane that is not a shell": when the agent exits its pane falls
+    back to a shell, and a ``top``, ``vim`` or ``less`` elsewhere in the
+    session -- or typed at that shell, in a single-pane session -- would be
+    the only program left (PR 170 review).  Nothing is chosen by position
+    or by which window is active.
+    """
+    if not panes:
+        return None, ("no pane of its session was identified, so nothing is verified "
+                      "to type into")
+    agents = [(pane_id, command) for pane_id, command in panes if command in AGENT_COMMANDS]
+    if len(agents) > 1:
+        shown = ", ".join(f"{pane_id} ({command})" for pane_id, command in agents)
+        return None, f"several agent panes: {shown}; which one to type into is ambiguous"
+    if not agents:
+        shown = ", ".join(f"{pane_id} ({command or '?'})" for pane_id, command in panes)
+        return None, f"no pane of its session runs a recognized agent: {shown}"
+    return agents[0], ""
+
+
+def _pane_still_bound(recipient: Recipient) -> str:
+    """Shell that succeeds only while *recipient*'s pane is still the one
+    the plan bound, by the plan's own rule (:func:`agent_pane`): present in
+    the same session on the same server, running the same recognized agent,
+    and the only pane running any.  Run in the same remote shell as the
+    send, so a pane that exited, changed or gained a rival since the plan
+    is not typed into.  ``send_keys_command`` has already refused a bound
+    command that is not a recognized agent.
+    """
+    table = (f"bash -c {shlex.quote(PANE_TABLE_SH)} _ "
+             f"{shlex.quote(recipient.session)} {shlex.quote(recipient.socket)}")
+    row = shlex.quote(f"{recipient.pane_id} {recipient.pane}")
+    rivals = " ".join(f"-e {shlex.quote(c)}" for c in sorted(AGENT_COMMANDS))
+    return (
+        f"rows=$({table}); "
+        f"printf '%s\\n' \"$rows\" | grep -qxF -e {row} && "
+        f"[ \"$(printf '%s\\n' \"$rows\" | cut -d' ' -f2- | grep -cxF {rivals})\" = 1 ]"
+    )
 
 
 def send_keys_command(recipient: Recipient, line: str) -> str:
     """The shell that types *line* into *recipient*'s pane and submits it.
 
     ``send-keys -l`` sends the text literally, so nothing in it is read as
-    a key name.  For a job the whole thing runs under ``srun --overlap`` in
+    a key name.  Both the text and the Enter address the pane id the plan
+    bound (``-t %N``), never the session name, whose active window decides
+    where keys land; the pane is re-checked before each (``_pane_still_bound``).
+    For a job the whole thing runs under ``srun --overlap`` in
     the allocation, with the node-local ``TMPDIR`` and cwd neutralised the
     way the pane probe does, falling back to the node itself for a
-    host-side tmux server (``job_tmux_command``).  Prints ``SENT`` or ``FAILED`` with the
-    session name so a batch of sends reports per recipient.
+    host-side tmux server (``job_tmux_command``).  Prints ``SENT``,
+    ``STALE`` (the pane failed its check; nothing typed), ``UNSUBMITTED``
+    (it failed the check before the Enter, so the text sits unsubmitted in
+    the pane) or ``FAILED`` with the session name so a batch of sends
+    reports per recipient.  Nothing here retries.
+
+    A recipient with no bound agent pane is refused here, whatever planned it.
     """
     if recipient.agent_mode == CODEX_REMOTE_CONTROL:
         raise ValueError("Remote-control services cannot receive terminal messages.")
+    if not recipient.pane_id or not recipient.pane:
+        raise ValueError("no verified pane to type into; a session name is not a destination, "
+                         "because its active window decides where the keys land")
+    if recipient.pane not in AGENT_COMMANDS:
+        raise ValueError(f"pane {recipient.pane_id} runs {recipient.pane}, not a recognized "
+                         "agent; nothing is typed into it")
     sock = f"-L {shlex.quote(recipient.socket)} " if recipient.socket else ""
     sess = shlex.quote(recipient.session)
-    tmux = (
-        f"tmux {sock}send-keys -t {sess} -l {shlex.quote(line)} && "
-        f"sleep {_SUBMIT_DELAY} && tmux {sock}send-keys -t {sess} Enter"
+    pane = shlex.quote(recipient.pane_id)
+    # bash, explicitly: the node fallback runs it through ssh, under
+    # whatever login shell the account has.
+    script = (
+        f"bound() {{ {_pane_still_bound(recipient)}; }}; "
+        f"bound || exit {_STALE_PANE_RC}; "
+        f"tmux {sock}send-keys -t {pane} -l {shlex.quote(line)} || exit 1; "
+        f"sleep {_SUBMIT_DELAY}; "
+        f"bound || exit {_UNSUBMITTED_RC}; "
+        f"tmux {sock}send-keys -t {pane} Enter"
     )
+    tmux = f"bash -c {shlex.quote(script)}"
     if recipient.job_id is not None:
         tmux = _in_job(recipient, tmux)
     return (
-        f"if {tmux} 2>/dev/null; then printf 'SENT\\t%s\\n' {sess}; "
+        f"{tmux} 2>/dev/null; rc=$?; "
+        f"if [ \"$rc\" = 0 ]; then printf 'SENT\\t%s\\n' {sess}; "
+        f"elif [ \"$rc\" = {_STALE_PANE_RC} ]; then printf 'STALE\\t%s\\n' {sess}; "
+        f"elif [ \"$rc\" = {_UNSUBMITTED_RC} ]; then printf 'UNSUBMITTED\\t%s\\n' {sess}; "
         f"else printf 'FAILED\\t%s\\n' {sess}; fi"
     )
 
@@ -271,15 +378,33 @@ def _in_job(recipient: Recipient, tmux: str) -> str:
 
 
 def parse_send_output(text: str) -> Tuple[List[str], List[str]]:
-    """``(sent, failed)`` session names from a batch of sends."""
+    """``(sent, failed)`` session names from a batch of sends; a ``STALE``
+    or ``UNSUBMITTED`` one (see :func:`stale_sends`) is a failure."""
     sent, failed = [], []
     for raw in text.splitlines():
         kind, _, name = raw.partition("\t")
         if kind == "SENT":
             sent.append(name.strip())
-        elif kind == "FAILED":
+        elif kind in ("FAILED", "STALE", "UNSUBMITTED"):
             failed.append(name.strip())
     return sent, failed
+
+
+def _sends_marked(text: str, kind: str) -> List[str]:
+    return [name.strip() for mark, _, name in (raw.partition("\t") for raw in text.splitlines())
+            if mark == kind]
+
+
+def stale_sends(text: str) -> List[str]:
+    """Session names whose bound pane failed its check, so nothing was typed."""
+    return _sends_marked(text, "STALE")
+
+
+def unsubmitted_sends(text: str) -> List[str]:
+    """Session names whose text was typed but whose pane failed its check
+    before the Enter: the line sits in the agent's input, unsubmitted, and
+    sending again would join two frames into one submission."""
+    return _sends_marked(text, "UNSUBMITTED")
 
 
 def _session_names(mirror_or_token: str) -> Tuple[str, str]:
@@ -304,6 +429,13 @@ def plan_recipients(
     *mirror* selects by configured mirror name (or by the sanitized token a
     job or session carries, for one no config names); *target* narrows to
     one target; *everyone* takes every live session the report found.
+
+    A recipient carries the one pane (``pane_id``) :func:`agent_pane` found
+    in the probe's pane table; a session where none is found is passed over,
+    and *force* -- which admits a pane whose interaction mode was not
+    probed -- does not change that.  A read (*for_reading*) takes the bound
+    pane when there is one, and otherwise the session, with no command
+    claimed for it (``capture_pane_command`` names the pane it reads).
     """
     from .config import sanitize_session_token
 
@@ -312,9 +444,11 @@ def plan_recipients(
     chosen: List[Recipient] = []
     skipped: List[str] = []
 
-    def consider(label: str, pane: Optional[str], exited: bool, mode: str, make) -> None:
+    def consider(label: str, pane: Optional[str], exited: bool, mode: str,
+                 panes: Sequence[Tuple[str, str]], make) -> None:
+        bound, unbound = agent_pane(panes)
         if for_reading:
-            chosen.append(make())
+            chosen.append(make(bound))
             return
         if mode == CODEX_REMOTE_CONTROL:
             skipped.append(f"{label}: remote-control service; send instructions through "
@@ -327,10 +461,15 @@ def plan_recipients(
             skipped.append(f"{label}: agent exited; its pane is a shell, and a message "
                            "typed there would run as a command")
             return
-        if pane is None and not force:
-            skipped.append(f"{label}: pane not probed, so it may be a shell; --force sends anyway")
+        if pane is None:
+            skipped.append(f"{label}: pane not probed, so it may be a shell and no pane is "
+                           "verified to type into; --force does not stand in for that")
             return
-        chosen.append(make())
+        if bound is None:
+            skipped.append(f"{label}: {unbound}; nothing is sent to a pane that is not "
+                           "verified, forced or not")
+            return
+        chosen.append(make(bound))
 
     def entry_selected(entry: SessionEntry, group_target: Optional[str]) -> bool:
         if not everyone:
@@ -355,13 +494,15 @@ def plan_recipients(
             confined = group.name in confined_targets
             label = f"{name} (job {entry.job.job_id} on {entry.job.node or '?'}, {group.name})"
             consider(
-                label, entry.pane, entry.agent_exited, entry.agent_mode,
-                lambda: Recipient(
+                label, entry.pane, entry.agent_exited, entry.agent_mode, entry.panes,
+                lambda bound: Recipient(
                     label=label, host=host, session=session,
                     socket=socket if confined else "", job_id=entry.job.job_id,
                     node=entry.job.node or None,
-                    target=group.name, pane=entry.pane, agent_mode=entry.agent_mode,
+                    target=group.name, pane=bound[1] if bound else None,
+                    agent_mode=entry.agent_mode,
                     mirror=entry.mirror, session_keys=tuple(entry.session_keys),
+                    pane_id=bound[0] if bound else None,
                 ),
             )
     for entry in report.unmatched:
@@ -388,10 +529,11 @@ def plan_recipients(
             continue
         label = f"{sess.token} (login session on {sess.host}, {sess.target})"
         consider(
-            label, sess.pane, sess.agent_exited, sess.agent_mode,
-            lambda: Recipient(
+            label, sess.pane, sess.agent_exited, sess.agent_mode, sess.panes,
+            lambda bound: Recipient(
                 label=label, host=sess.host, session=sess.name, socket="",
-                job_id=None, target=sess.target, pane=sess.pane, agent_mode=sess.agent_mode,
+                job_id=None, target=sess.target, pane=bound[1] if bound else None,
+                agent_mode=sess.agent_mode, pane_id=bound[0] if bound else None,
             ),
         )
     return chosen, skipped

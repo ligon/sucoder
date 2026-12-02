@@ -23,11 +23,16 @@ from sucoder.sessions_report import (
 )
 
 
+def _panes(pane, pane_id="%0"):
+    """The pane table a probe that saw *pane* reports: one pane, by id."""
+    return ((pane_id, pane),) if pane else ()
+
+
 def _job(job_id, token, node="n1", pane="claude"):
     return SessionEntry(
         job=JobRow(job_id, f"sucoder-{token}", "p", "a", "q", "RUNNING", "1:00", node),
         mirror=token, target="carleton-htc", session_keys=(f"{token}--carleton-htc",),
-        pane=pane,
+        pane=pane, panes=_panes(pane),
     )
 
 
@@ -71,40 +76,57 @@ def test_incomplete_frame_is_not_a_delivery(ending):
 
 # -- the command that types it --------------------------------------------------
 
+# The text and the Enter address the pane the plan bound (``-t %0``), not
+# the session, whose active window decides where keys land (Savio,
+# 2026-12-02; tests/test_message_route_and_pane.py).
+
 def test_a_job_is_reached_through_its_allocation_on_its_own_socket():
-    r = Recipient("x", "ln001.brc", "sucoder-M", socket="sucoder-M", job_id=42)
+    r = Recipient("x", "ln001.brc", "sucoder-M", socket="sucoder-M", job_id=42,
+                  pane_id="%0", pane="claude")
     cmd = send_keys_command(r, "hello")
     assert "srun --jobid=42 --overlap --quiet --chdir=/tmp" in cmd
     assert "TMPDIR=/tmp" in cmd
-    assert "tmux -L sucoder-M send-keys -t sucoder-M -l hello" in cmd
-    assert "send-keys -t sucoder-M Enter" in cmd
+    assert "tmux -L sucoder-M send-keys -t %0 -l hello" in cmd
+    assert "send-keys -t %0 Enter" in cmd
     assert "printf 'SENT\\t%s\\n' sucoder-M" in cmd
 
 
 def test_a_login_session_is_reached_on_the_default_server_without_srun():
-    r = Recipient("x", "ln001.brc", "sucoder-M")
+    r = Recipient("x", "ln001.brc", "sucoder-M", pane_id="%0", pane="claude")
     cmd = send_keys_command(r, "hello")
-    assert "srun" not in cmd and " -L " not in cmd
-    assert cmd.startswith("if tmux send-keys -t sucoder-M -l hello")
+    assert "srun" not in cmd and "tmux -L" not in cmd
+    assert "tmux send-keys -t %0 -l hello" in cmd
 
 
 def test_the_text_is_sent_literally_not_as_key_names():
-    r = Recipient("x", "h", "s")
+    import shlex
+    r = Recipient("x", "h", "s", pane_id="%0", pane="claude")
     cmd = send_keys_command(r, "press C-c; then $HOME 'quoted'")
+    script = shlex.split(cmd)[2]          # bash -c <script>
     # -l keeps tmux from reading C-c as a key; the shell quoting keeps the
     # rest from being expanded on the way there.
-    assert "send-keys -t s -l 'press C-c; then $HOME '\"'\"'quoted'\"'\"''" in cmd
+    assert "send-keys -t %0 -l 'press C-c; then $HOME '\"'\"'quoted'\"'\"''" in script
+
+
+def _fake_agent(directory):
+    """A program named for a recognized agent that runs `cat`: a delivery
+    goes only to a pane running a recognized agent (or one below it)."""
+    program = directory / "claude"
+    program.write_text("#!/bin/sh\ncat\n")       # not `exec cat`: keep the name
+    program.chmod(0o755)
+    return str(program)
 
 
 @pytest.mark.skipif(subprocess.run(["which", "tmux"], capture_output=True).returncode != 0,
                     reason="tmux not installed")
 def test_the_command_types_into_a_real_tmux_session(tmp_path):
-    """Run it for real: a detached tmux on a private socket, running `cat`,
-    receives the line and echoes it back into the pane."""
+    """Run it for real: a detached tmux on a private socket, running `cat`
+    under a fake agent, receives the line and echoes it back into the pane."""
     sock = f"sucoder-test-{tmp_path.name}"
-    subprocess.run(["tmux", "-L", sock, "new-session", "-d", "-s", "sucoder-M", "cat"], check=True)
+    subprocess.run(["tmux", "-L", sock, "new-session", "-d", "-s", "sucoder-M", _fake_agent(tmp_path)],
+                   check=True)
     try:
-        r = Recipient("x", "local", "sucoder-M", socket=sock)
+        r = Recipient("x", "local", "sucoder-M", socket=sock, pane_id="%0", pane="claude")
         out = subprocess.run(["bash", "-c", send_keys_command(r, "ping from the test")],
                              capture_output=True, text=True)
         assert parse_send_output(out.stdout) == (["sucoder-M"], [])
@@ -134,7 +156,7 @@ def test_one_mirror_selects_its_job_and_frames_it_as_confined():
 def test_an_unconfined_target_uses_the_default_tmux_server():
     report = Report(groups=[TargetGroup("savio-node", "p", [
         SessionEntry(job=JobRow(3, "sucoder-M", "p", "a", "q", "RUNNING", "1:00", "n2"),
-                     mirror="M", target="savio-node", pane="claude"),
+                     mirror="M", target="savio-node", pane="claude", panes=_panes("claude")),
     ])])
     [r], _ = plan_recipients(report, mirror="M", **PLAN)
     assert r.socket == "" and r.job_id == 3 and r.node == "n2"
@@ -154,16 +176,18 @@ def test_a_shell_pane_is_never_typed_into_even_when_forced():
                        "and a message typed there would run as a command"]
 
 
-def test_an_unprobed_pane_is_refused_unless_forced():
+def test_an_unprobed_pane_is_refused_forced_or_not():
+    """``--force`` once admitted a pane the probe never saw.  Nothing
+    verifies such a pane, so it is no destination, forced or not."""
     chosen, skipped = plan_recipients(_report(_job(1, "M", pane=None)), mirror="M", **PLAN)
-    assert chosen == [] and "--force sends anyway" in skipped[0]
+    assert chosen == [] and "pane not probed" in skipped[0]
     chosen, skipped = plan_recipients(_report(_job(1, "M", pane=None)), mirror="M", force=True, **PLAN)
-    assert len(chosen) == 1 and skipped == []
+    assert chosen == [] and "--force does not stand in for that" in skipped[0]
 
 
 def test_everyone_takes_every_live_session_jobs_and_logins_alike():
-    logins = [LoginSession("ln003.brc", "sucoder-L", "savio-login", pane="claude"),
-              LoginSession("ln003.brc", "sucoder-Z", "savio-login", pane="bash")]
+    logins = [LoginSession("ln003.brc", "sucoder-L", "savio-login", pane="claude", panes=_panes("claude")),
+              LoginSession("ln003.brc", "sucoder-Z", "savio-login", pane="bash", panes=_panes("bash"))]
     chosen, skipped = plan_recipients(
         _report(_job(1, "M"), _job(2, "N", pane="bash"), logins=logins), everyone=True, **PLAN,
     )
@@ -203,8 +227,8 @@ def test_a_session_seen_via_the_gateway_and_its_own_node_is_one_recipient():
     """The gateway is a round-robin alias for the login nodes, so one tmux
     session can be reported under both names.  Two sends would be two
     deliveries."""
-    logins = [LoginSession("hpc.brc", "sucoder-L", "savio", pane="claude"),
-              LoginSession("ln003.brc", "sucoder-L", "savio", pane="claude")]
+    logins = [LoginSession("hpc.brc", "sucoder-L", "savio", pane="claude", panes=_panes("claude")),
+              LoginSession("ln003.brc", "sucoder-L", "savio", pane="claude", panes=_panes("claude"))]
     chosen, skipped = plan_recipients(
         _report(logins=logins), mirror="L", gateway_hosts={"hpc.brc"}, **PLAN,
     )
@@ -358,7 +382,7 @@ def two_tmps(tmp_path):
 
     def start(where):
         d = step if where == "step" else host
-        subprocess.run(["tmux", "new-session", "-d", "-s", "sucoder-M", "cat"],
+        subprocess.run(["tmux", "new-session", "-d", "-s", "sucoder-M", _fake_agent(bindir)],
                        check=True, env={**env, "TMUX_TMPDIR": str(d)})
         servers.append(d)
 
@@ -378,7 +402,7 @@ def two_tmps(tmp_path):
 def test_a_host_side_session_is_reached_through_the_node(two_tmps):
     start, run = two_tmps
     start("host")
-    r = Recipient("x", "ln001", "sucoder-M", job_id=7, node="n1")
+    r = Recipient("x", "ln001", "sucoder-M", job_id=7, node="n1", pane_id="%0", pane="claude")
     out, routes = run(send_keys_command(r, "hello host"))
     assert parse_send_output(out.stdout) == (["sucoder-M"], [])
     assert routes == ["srun", "ssh"]
@@ -391,7 +415,7 @@ def test_a_host_side_session_is_reached_through_the_node(two_tmps):
 def test_a_step_side_session_never_leaves_the_step(two_tmps):
     start, run = two_tmps
     start("step")
-    r = Recipient("x", "ln001", "sucoder-M", job_id=7, node="n1")
+    r = Recipient("x", "ln001", "sucoder-M", job_id=7, node="n1", pane_id="%0", pane="claude")
     out, routes = run(send_keys_command(r, "hello step"))
     assert parse_send_output(out.stdout) == (["sucoder-M"], [])
     assert routes == ["srun"]
@@ -399,7 +423,7 @@ def test_a_step_side_session_never_leaves_the_step(two_tmps):
 
 def test_a_session_visible_nowhere_fails_once(two_tmps):
     start, run = two_tmps
-    r = Recipient("x", "ln001", "sucoder-M", job_id=7, node="n1")
+    r = Recipient("x", "ln001", "sucoder-M", job_id=7, node="n1", pane_id="%0", pane="claude")
     out, routes = run(send_keys_command(r, "hello"))
     assert parse_send_output(out.stdout) == ([], ["sucoder-M"])
     assert routes == ["srun", "ssh"]

@@ -32,11 +32,13 @@ Everything here is pure: the caller does the SSH and passes text in.
 
 from __future__ import annotations
 
+import re
 import shlex
 from dataclasses import dataclass, field
 from typing import Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from .agent_mode import CODEX_REMOTE_CONTROL, MODE_PROBE_SH, TERMINAL
+from .attention import AGENT_COMMANDS
 
 JOB_NAME_PREFIX = "sucoder-"
 
@@ -70,6 +72,18 @@ SQUEUE_FORMAT = "%i|%j|%P|%a|%q|%T|%L|%N"
 #
 # Takes ``<session> [socket]``; an empty socket means the default tmux
 # server (unconfined launches do not use a dedicated one).
+#
+# The per-pane half -- pane pid ``$p`` and tmux's ``$cmd`` in, the resolved
+# command out in ``$r`` -- is shared with ``PANE_TABLE_SH`` below, so the
+# pane a delivery verifies resolves exactly as the probe resolved it.
+_PANE_RESOLVE_SH = (
+    'kids=$(ps -o comm= --ppid "$p" 2>/dev/null); '
+    'c=$(printf "%s\n" "$kids" | '
+    'grep -vxE "bash|sh|zsh|dash|ksh|fish|-bash" | head -n 1); '
+    '[ -z "$c" ] && c=$(printf "%s\n" "$kids" | head -n 1); '
+    'r="${c:-$cmd}"; '
+)
+
 PANE_PROBE_SH = (
     'sess="$1"; sock="$2"; '
     'if [ -n "$sock" ]; then set -- -L "$sock"; else set --; fi; '
@@ -77,15 +91,64 @@ PANE_PROBE_SH = (
     '-F "#{pane_pid} #{pane_current_command}" 2>/dev/null | '
     '{ first=""; pick=""; '
     'while read -r p cmd; do '
-    'kids=$(ps -o comm= --ppid "$p" 2>/dev/null); '
-    'c=$(printf "%s\n" "$kids" | '
-    'grep -vxE "bash|sh|zsh|dash|ksh|fish|-bash" | head -n 1); '
-    '[ -z "$c" ] && c=$(printf "%s\n" "$kids" | head -n 1); '
-    'r="${c:-$cmd}"; '
+    + _PANE_RESOLVE_SH +
     '[ -z "$first" ] && first="$r"; '
     'case "$r" in bash|sh|zsh|dash|ksh|fish|-bash) ;; '
     '*) [ -z "$pick" ] && pick="$r" ;; esac; '
     'done; echo "${pick:-$first}"; }'
+)
+
+
+# The recognized agent (``attention.AGENT_COMMANDS``) running in one pane,
+# by ``comm``: the pane's own process or any process below it, nearest
+# first; nothing when there is none.  Reads ``ps -e -o pid= -o ppid= -o
+# comm=`` on stdin, with ``root`` the pane pid and ``agents`` the names.
+#
+# This is what makes a pane an agent's, positively.  Excluding shells is
+# not enough: once the agent exits its pane falls back to ``exec bash -l``,
+# and whatever else the session holds -- ``top``, ``vim``, ``less`` --
+# would be the only program left (PR 170 review).  Nor is the shell's
+# child: a managed Codex is its runner (``python3``) there, with ``codex``
+# below it (``codex_state.runner_command``).
+_PANE_AGENT_AWK = (
+    'BEGIN { n = split(agents, A, " "); for (i = 1; i <= n; i++) want[A[i]] = 1 } '
+    '{ c = $3; for (i = 4; i <= NF; i++) c = c " " $i; name[$1] = c; kids[$2] = kids[$2] " " $1 } '
+    'END { q = root; seen[root] = 1; '
+    'while (q != "") { m = split(q, L, " "); q = ""; '
+    'for (i = 1; i <= m; i++) if ((L[i] in name) && (name[L[i]] in want)) { print name[L[i]]; exit } '
+    'for (i = 1; i <= m; i++) { k = split(kids[L[i]], K, " "); '
+    'for (j = 1; j <= k; j++) if (!(K[j] in seen)) { seen[K[j]] = 1; q = q " " K[j] } } } }'
+)
+
+
+# Every pane of one session, one row each: ``<pane id> <command>``.  The
+# command is the recognized agent running in the pane (``_PANE_AGENT_AWK``)
+# when there is one, else the command resolved as ``PANE_PROBE_SH``
+# resolves it, so a row names an agent only when one was found.
+#
+# The probe above answers "is anybody home" for the whole session, across
+# its windows, but a delivery has to name ONE pane.  Typing at the session
+# name lands in whichever window is active when the keys arrive: observed on
+# Savio 2026-12-02, a named socket held ``claude`` in ``0.0`` (``%0``) and
+# ``top`` in ``1.0`` (``%1``), and a session-level lookup saw ``top``.  A
+# pane id (``%N``) is unique on its server and never re-targets, so it is
+# what the plan records and what both halves of a send address.  The session
+# is matched exactly (``=``) so a vanished ``sucoder-M`` cannot resolve to a
+# ``sucoder-M2`` by prefix.  Takes ``<session> [socket]``, like the probe;
+# prints nothing when tmux does not answer.
+PANE_TABLE_SH = (
+    'sess="$1"; sock="$2"; '
+    'if [ -n "$sock" ]; then set -- -L "$sock"; else set --; fi; '
+    'procs=$(ps -e -o pid= -o ppid= -o comm= 2>/dev/null); '
+    'tmux "$@" list-panes -s -t "=$sess" '
+    '-F "#{pane_id} #{pane_pid} #{pane_current_command}" 2>/dev/null | '
+    'while read -r id p cmd; do '
+    + _PANE_RESOLVE_SH +
+    'a=$(printf "%s\\n" "$procs" | awk -v root="$p" -v agents='
+    + shlex.quote(" ".join(sorted(AGENT_COMMANDS))) + ' '
+    + shlex.quote(_PANE_AGENT_AWK) + '); '
+    'printf "%s %s\\n" "$id" "${a:-$r}"; '
+    'done'
 )
 
 
@@ -108,10 +171,15 @@ LOGIN_SESSION_SH = (
 # answer what one round trip answers.  The loop runs remote-side; the
 # ``sucoder-`` filter deliberately stays local, in `parse_login_sessions`,
 # so the prefix rule lives in exactly one place.
+#
+# The pane table (``PANE_TABLE_SH``) follows the mode, one tab-separated
+# field per pane, so a reader that wants only the command and the mode is
+# unaffected (``parse_pane_status``).
 SESSION_PANE_PROBE_SH = (
     'pane=$(bash -c ' + shlex.quote(PANE_PROBE_SH) + ' _ "$1" "$2"); '
     'mode=$(bash -c ' + shlex.quote(MODE_PROBE_SH) + ' _ "$1" "$2") || mode=unknown; '
-    'printf "%s\\t%s\\n" "$pane" "$mode"'
+    'panes=$(bash -c ' + shlex.quote(PANE_TABLE_SH) + ' _ "$1" "$2" | tr "\\n" "\\t"); '
+    'printf "%s\\t%s\\t%s\\n" "$pane" "$mode" "$panes"'
 )
 
 LOGIN_SESSION_PANES_SH = (
@@ -226,6 +294,7 @@ class LoginSession:
     target: str
     pane: Optional[str] = None     # command running in the pane
     agent_mode: str = TERMINAL     # service metadata is independent of liveness
+    panes: Tuple[Tuple[str, str], ...] = ()   # (pane id, command) per pane, as probed
 
     @property
     def token(self) -> str:
@@ -258,15 +327,29 @@ def parse_tmux_sessions(text: str) -> List[str]:
 class PaneStatus(NamedTuple):
     command: Optional[str]
     agent_mode: str
+    panes: Tuple[Tuple[str, str], ...] = ()   # (pane id, command), PANE_TABLE_SH
+
+
+_PANE_ID = re.compile(r"%[0-9]+")
 
 
 def parse_pane_status(text: str) -> PaneStatus:
-    """Accept legacy command-only probes and the extended command/mode pair."""
-    command, sep, mode = text.partition("\t")
+    """Accept legacy command-only probes, the extended command/mode pair,
+    and the pane table that follows it (``<pane id> <command>`` per field).
+
+    A field that does not start with a pane id is not a pane: it is dropped
+    rather than guessed at, so a garbled table identifies nothing."""
+    command, sep, rest = text.partition("\t")
+    mode, _, table = rest.partition("\t")
     mode = mode.strip() if sep else TERMINAL
     if mode not in {TERMINAL, CODEX_REMOTE_CONTROL}:
         mode = "unknown"
-    return PaneStatus(command.strip() or None, mode)
+    panes = []
+    for cell in table.split("\t"):
+        pane_id, _, pane_command = cell.strip().partition(" ")
+        if _PANE_ID.fullmatch(pane_id):
+            panes.append((pane_id, pane_command.strip()))
+    return PaneStatus(command.strip() or None, mode, tuple(panes))
 
 
 def parse_login_session_status(text: str) -> Tuple[List[str], Dict[str, PaneStatus]]:
@@ -328,6 +411,7 @@ class SessionEntry:
     pane: Optional[str] = None         # command running in the tmux pane
     wip: Optional[str] = None          # age of the last WIP snapshot
     agent_mode: str = TERMINAL
+    panes: Tuple[Tuple[str, str], ...] = ()   # (pane id, command) per pane, as probed
 
     @property
     def orphaned(self) -> bool:

@@ -1286,16 +1286,18 @@ An unqualified name with no local match falls back to cluster discovery. Use =-T
 #+begin_src shell
 sucoder message LSMS_Library "ln001's Lustre client is wedged; read from dtn, stop repairing"
 sucoder message --all "ln001 is wedged; stop repairing"     # every live session, every cluster
-sucoder message LSMS_Library --dry-run "..."                # who would get it, and the exact line
+sucoder message LSMS_Library --dry-run "..."                # who would get it, in which pane, and the exact line
 sucoder -T carleton-htc message LSMS_Library "..."          # one target, when a mirror runs on two
 #+end_src
 
 For a terminal agent stdin is the API and tmux owns it, so the line is
-=tmux send-keys= into the session's pane --- through =srun --overlap=
+=tmux send-keys= into the agent's pane --- through =srun --overlap=
 for a job, where the tmux server lives inside the allocation, exactly
-as the pane probe reaches it.  Cluster recipients are the sessions =sucoder
-sessions= shows, enumerated from the scheduler and the login nodes, so
-a job whose record was lost can still be reached.
+as the pane probe reaches it, and over the same host that answered the
+scheduler query (the gateway, when a pinned login node did not).  Cluster
+recipients are the sessions =sucoder sessions= shows, enumerated from the
+scheduler and the login nodes, so a job whose record was lost can still
+be reached.
 
 The text arrives framed, =[message <id> from you@laptop via sucoder,
 <time>] ...=, because it lands with the same authority as you typing; the
@@ -1303,9 +1305,20 @@ system prompt's bulletin convention tells the agent to treat it as a
 peer's report to check, not an instruction from the human.  A session
 whose pane is a bare shell --- an agent that has exited, leaving the
 =exec bash -l= behind --- is never sent to, since Enter there runs the
-text as a command; one whose pane could not be probed is skipped unless
-=--force=.  The message is one line: a newline sent literally is an
-Enter, and would submit half of it.
+text as a command.  The probe names the agent's pane by its tmux id
+(=%0=), and both the text and the Enter go to that pane, never to the
+session name, which resolves to whichever window is active; a =top= in
+another window does not compete with it.  At delivery the pane is checked
+again, on the same server and in the same session, and a pane that is
+gone, now runs something else, or is one of several agent panes is not
+typed into.  A pane is the agent's only if a recognized agent runs in it,
+as its own process or below it (so a managed Codex, under its runner,
+counts); a session whose panes could not be probed, with no such pane
+(say =top= beside the shell an exited agent left), or with two, is
+skipped.  =--force= admits only an agent pane whose interaction
+mode was not probed, and never stands in for a verified pane.  The
+message is one line: a newline sent literally is an Enter, and would
+submit half of it.
 
 A reply cannot be pushed back --- a cluster has no route to a laptop
 behind NAT --- so it is pulled.  The default system prompt asks an agent
