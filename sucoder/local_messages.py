@@ -171,6 +171,11 @@ def _read_broker_rollout(root, path, limit):
     Above such a directory they are. A file accepted only because of that seal
     must have one link: making another needs a path to it, which the seal
     denies, but a link made before sealing would be an unsealed second path.
+
+    The seal speaks only for the present: it trusts what was written before
+    it. The run, home and sessions directories must never have been
+    loosened; the runner creates them owner-only, and a tree loosened once
+    and tightened again by a later launch would be read as if it never was.
     """
     if root.anchor != "/" or root == Path("/") or ".." in path.parts or not path.is_relative_to(root):
         raise ValueError("Invalid saved rollout path")
@@ -217,8 +222,15 @@ def broker_answer(entry, why=None):
     """One tagged reply from the recorded thread, never mailbox or pane data.
 
     ``why(reason, error=None)``, when given, hears a fixed-vocabulary reason
-    for each unavailable answer, for the operator's log; the answer itself
-    stays as opaque as before.
+    for each unavailable answer, and ``skip:<copy>`` for a skipped unsafe
+    replica, for the operator's log; the answer itself stays as opaque as
+    before.
+
+    An unsafe copy under the run's own root, live or archived, fails the
+    lookup: the runner's replicator copies those bytes into the durable
+    replica by path, so a line another account could plant there would reach
+    the caller through a safe-looking replica. Only an unsafe replica, outside
+    the run root, is skipped while the run's own copies answer.
     """
     def unavailable(reason, error=None):
         if why is not None:
@@ -242,14 +254,14 @@ def broker_answer(entry, why=None):
         except FileNotFoundError:  # the live rollout can move to the archive
             continue
         except UnsafeRollout as error:
-            # Another account could have written this copy: answer only from safe ones.
+            if kind != "replica":
+                # Its bytes may also be in the replica: no copy can be trusted.
+                return unavailable("unsafe_copy:" + kind, error)
             if why is not None:
-                why("unsafe_copy:" + kind, error)
+                why("skip:" + kind, error)
             continue
         except (OSError, ValueError, reply_probe.Unreadable) as error:
-            if why is not None:
-                why("rollout_read:" + kind, error)
-            raise
+            return unavailable("rollout_read:" + kind, error)
         remaining -= len(data)
         newline = data.find(b"\n")
         if newline <= 0:

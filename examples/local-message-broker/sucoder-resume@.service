@@ -23,11 +23,14 @@ Type=exec
 ExecStart=/opt/sucoder/venv/bin/python -I -m sucoder.local_resume run --config /etc/sucoder/resume.yaml --codex /usr/local/bin/codex %i
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 # SIGTERM goes to the helper, which forwards it to the launch once the runner
-# can take it (at most 30 s during startup) and waits for the runner's final
-# checkpoint and every process of the launch to exit: the runner's checkpoint
-# timeout (30 s for a project) plus 60 s. TimeoutStopSec must exceed that sum;
-# raise it with the checkpoint timeout. A requested, orderly stop exits 0;
-# anything else, including an unrequested SIGTERM, is a failure.
+# can take it (at most 30 s during startup) or once a conversation load in
+# progress ends (at most 70 s), then waits for the runner's final checkpoint
+# and every process of the launch to exit: the runner's checkpoint timeout
+# (30 s for a project) plus 60 s. TimeoutStopSec must exceed the worst case,
+# the checkpoint timeout plus 130 s (160 s for a project); 180 s covers it.
+# Raise it with the checkpoint timeout. A requested stop exits 0 only when the
+# launch stopped in order; a stop that needed SIGKILL, or an unrequested
+# SIGTERM such as `pkill codex`, fails the unit.
 KillMode=mixed
 TimeoutStopSec=180
 Restart=no

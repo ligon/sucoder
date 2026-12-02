@@ -55,11 +55,15 @@ SYSTEMCTL_TIMEOUT = 5
 OWNER_BYTES = 1024 * 1024
 READY_TIMEOUT = 180
 # A stop may take the runner's own --checkpoint-timeout (the bound on its final
-# capture once Codex exits) plus this margin, after waiting at most
-# SAFE_STOP_WAIT for the runner's SIGTERM forwarder during startup. The unit's
-# TimeoutStopSec must exceed all three.
+# capture once Codex exits) plus STOP_MARGIN, once the helper forwards it. It
+# forwards after at most SAFE_STOP_WAIT for the runner's SIGTERM forwarder
+# during startup, or after a load in progress ends: two listings and
+# thread/resume, 2 * LIST_TIMEOUT + UNIT_LOAD_TIMEOUT = 70 s. The worst case,
+# and the unit's minimum TimeoutStopSec, is that 70 s plus the checkpoint
+# timeout plus STOP_MARGIN: 160 s for a project launch's 30 s timeout.
 STOP_MARGIN = 60
 SAFE_STOP_WAIT = 30
+UNIT_LOAD_TIMEOUT = 60
 DEFAULT_CHECKPOINT_TIMEOUT = 30  # CodexStateConfig.checkpoint_timeout_seconds, a project launch's value
 _INSTANCE = re.compile(r"([A-Za-z0-9][A-Za-z0-9_.-]*_agent)\.([0-9a-f]{16})")
 _RUNNING = ("active", "activating", "reloading")
@@ -476,7 +480,9 @@ def resume(entry, project, dry_run, retry=False):
     except (KeyError, TypeError, ValueError) as error:
         return answer("unavailable", "receipt", error=error)
     if existing is not None and (existing.get("project") != project or existing.get("instance") != instance):
-        # A resume receipt left from another binding of a reused ID.
+        # A resume receipt left from another binding of a reused ID. answer()
+        # reads `existing` through its closure: clearing it keeps that stale
+        # receipt and its attempts out of the refusal.
         existing = None
         return answer("uncertain", "receipt")
     unit = unit_name(instance)
@@ -510,8 +516,8 @@ def resume(entry, project, dry_run, retry=False):
             return answer("unavailable", "store", error=error)
         try:
             return answer(load_server(run, thread, cwd), receipt=receipt)
-        except (OSError, ValueError, KeyError, TypeError, RemoteError) as error:
-            # The server may have applied the load; a replay reports it.
+        except Exception as error:
+            # Whatever failed, the server may have applied the load; a replay reports it.
             return answer("launch_unknown", "load", receipt, error)
 
     try:
@@ -567,10 +573,15 @@ def resume(entry, project, dry_run, retry=False):
         started = systemctl("start", "--no-block", "--", unit)
         if started.returncode:
             failure = RuntimeError("systemctl start exited %d: %s" % (started.returncode, started.stderr.strip()[:200]))
-    except (OSError, subprocess.SubprocessError) as error:
+    except Exception as error:
+        # Whatever failed after the attempt was recorded, the unit may have started.
         failure = error
     if failure is None:
-        return answer("starting", receipt=_note_invocation(receipt, unit))
+        try:
+            receipt = _note_invocation(receipt, unit)
+        except Exception:
+            pass  # best effort; the start itself succeeded
+        return answer("starting", receipt=receipt)
     return answer("launch_unknown", "unit_start", receipt, failure)
 
 
@@ -784,7 +795,7 @@ def run_unit(instance, config_path, ready_timeout=READY_TIMEOUT):
     if not stopping:
         try:
             check_pending(run)
-            state = load_server(run, thread, cwd, timeout=60)
+            state = load_server(run, thread, cwd, timeout=UNIT_LOAD_TIMEOUT)
         except Refusal as refusal:
             _log("not loading the conversation: %s; stopping the launch" % refusal)
             _stop(child, run, ready)

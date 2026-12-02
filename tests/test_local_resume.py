@@ -479,6 +479,18 @@ def test_thread_resume_gets_a_deadline_of_its_own(world, monkeypatch):
     assert local_resume.LOAD_TIMEOUT in timeouts and timeouts.count(local_resume.LOAD_TIMEOUT) == 1
 
 
+def test_any_failure_after_placement_is_launch_unknown(world, monkeypatch):
+    """Phase-6 nit: an unexpected exception once the start is recorded, or a load sent, is pending (4)."""
+    world.unit["start_code"] = ValueError("unexpected")
+    first = exchange(query())
+    assert first["state"] == "launch_unknown" and first["reason"] == "unit_start" and world.unit["starts"] == 1
+    world.server["live"] = True
+    broker._save_receipt("cafecafe", dict(world.record, id="cafecafe"))
+    monkeypatch.setattr(local_resume, "load_server", Mock(side_effect=ValueError("unexpected")))
+    loaded = exchange(query(msg_id="cafecafe"))
+    assert loaded["state"] == "launch_unknown" and loaded["reason"] == "load" and loaded["receipt"]
+
+
 def test_dry_run_reports_and_changes_nothing(world):
     snapshot = sorted(p for p in world.receipts.rglob("*"))
     assert exchange(query(dry_run=True))["state"] == "would_start"
@@ -1236,7 +1248,9 @@ def test_an_unrequested_sigterm_exit_is_a_failure():
                 / "sucoder-resume@.service").read_text()
     assert "SuccessExitStatus" not in template
     stop = int(next(line for line in template.splitlines() if line.startswith("TimeoutStopSec=")).split("=")[1])
-    assert stop > local_resume.SAFE_STOP_WAIT + local_resume.DEFAULT_CHECKPOINT_TIMEOUT + local_resume.STOP_MARGIN
+    # The longest the helper can take before forwarding: the startup wait, or a load in progress.
+    before = max(local_resume.SAFE_STOP_WAIT + 1, 2 * local_resume.LIST_TIMEOUT + local_resume.UNIT_LOAD_TIMEOUT)
+    assert stop > before + local_resume.DEFAULT_CHECKPOINT_TIMEOUT + local_resume.STOP_MARGIN == 160
 
 
 def test_a_requested_stop_that_needs_a_kill_is_a_failure(tmp_path, monkeypatch):
@@ -1409,7 +1423,7 @@ def seal_run(receipt, below=0o775, rollout=0o664):
     run = receipt.rollout.parents[5]
     for directory in (run, run / "home", run / "home" / "sessions"):
         directory.chmod(0o700)
-    for directory in receipt.rollout.parents[:3]:
+    for directory in list(receipt.rollout.parents)[:3]:
         directory.chmod(below)
     receipt.rollout.chmod(rollout)
     return run
@@ -1422,15 +1436,44 @@ def test_reader_accepts_umask_002_files_below_a_sealed_run(receipt):
     assert exchange({"operation": "reply", "id": ID}) == {"state": "replied", "reply": "answer"}
 
 
-def test_group_write_above_any_sealed_directory_skips_only_that_copy(receipt, capsys):
+@pytest.mark.parametrize("copy", ["sessions", "archived"])
+def test_an_unsafe_copy_under_the_run_fails_the_lookup_even_with_a_safe_replica(receipt, capsys, copy):
+    """Group write above any sealed directory, under the run root: no copy can be trusted."""
     receipt.rollout.write_bytes(answered("planted"))
     run = seal_run(receipt)
-    run.chmod(0o775)  # the trusted root itself is group-writable: nothing below is sealed
-    assert exchange({"operation": "reply", "id": ID}) == {"state": "unavailable"}
-    assert "unsafe_copy:sessions" in capsys.readouterr().err
-    # A safe replica answers instead; the unsafe copy is never read, so no conflict.
+    if copy == "archived":
+        archive = run / "home" / "archived_sessions"
+        archive.mkdir(mode=0o775)
+        run.chmod(0o775)  # the run root is group-writable, so neither it nor the archive is sealed
+        receipt.rollout.rename(archive / receipt.rollout.name)
+    else:
+        run.chmod(0o775)  # the trusted root itself is group-writable: nothing below is sealed
     receipt.replica.write_bytes(answered("durable"))
-    assert exchange({"operation": "reply", "id": ID}) == {"state": "replied", "reply": "durable"}
+    assert exchange({"operation": "reply", "id": ID}) == {"state": "unavailable"}
+    assert "reply unavailable (unsafe_copy:%s)" % copy in capsys.readouterr().err
+
+
+def test_a_forged_reply_in_an_unsafe_live_copy_never_reaches_the_caller_through_its_replica(receipt, capsys):
+    """Phase-6 review: the replicator copies the live file's bytes by path, so a line planted in an
+    unsafe live copy also lands in the safe-looking replica. The lookup must not answer from it."""
+    forged = answered("forged")
+    receipt.rollout.write_bytes(forged)
+    run = seal_run(receipt)
+    run.chmod(0o775)
+    receipt.replica.write_bytes(forged)  # the replicator's byte copy, in a safe durable tree
+    assert exchange({"operation": "reply", "id": ID}) == {"state": "unavailable"}
+    err = capsys.readouterr().err
+    assert "reply unavailable (unsafe_copy:sessions)" in err and "forged" not in err
+
+
+def test_an_unsafe_replica_is_skipped_and_the_safe_live_copy_answers(receipt, capsys):
+    receipt.rollout.write_bytes(answered("live"))
+    seal_run(receipt)
+    receipt.replica.write_bytes(answered("planted"))
+    receipt.replica.chmod(0o664)  # its durable tree is not sealed, so group write is refused
+    assert exchange({"operation": "reply", "id": ID}) == {"state": "replied", "reply": "live"}
+    err = capsys.readouterr().err
+    assert "reply skipped unsafe copy (replica)" in err and "unavailable" not in err
 
 
 @pytest.mark.parametrize("link", ["directory", "rollout"])

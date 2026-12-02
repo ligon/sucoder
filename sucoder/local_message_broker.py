@@ -285,8 +285,13 @@ def _reply(caller_uid, projects, request):
         if Path(entry["local_codex"]["run"]).parent.name != _project_scope(name)[0]:
             _unavailable("reply", "scope", project=name)
             return {"state": "unavailable"}
-        return local_messages.broker_answer(
-            entry, why=lambda reason, error=None: _unavailable("reply", reason, error, name))
+        def why(reason, error=None):
+            if reason.startswith("skip:"):
+                _log_outcome("reply", "skipped unsafe copy", reason[len("skip:"):], error, name)
+            else:
+                _unavailable("reply", reason, error, name)
+
+        return local_messages.broker_answer(entry, why=why)
     except (OSError, KeyError, TypeError, ValueError, OverflowError, RecursionError, reply_probe.Unreadable) as error:
         _unavailable("reply", "lookup", error, name)
         return {"state": "unavailable"}
