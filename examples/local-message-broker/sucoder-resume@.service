@@ -1,0 +1,42 @@
+# Operator-owned systemd *user* unit template for the agent account.
+# Install as /etc/systemd/user/sucoder-resume@.service (root-owned, not
+# agent-writable) and never enable it: only a broker resume request starts an
+# instance. The instance is NAME_agent.DIGEST, where DIGEST names one
+# conversation without its UUID. The agent account needs linger
+# (loginctl enable-linger coder) so its user manager outlives logins.
+[Unit]
+Description=SuCoder resume of a local Codex project conversation (%i)
+# After a start it recorded, the broker starts an instance again only for
+# `sucoder resume --retry`, clearing a failed instance first. At most three
+# starts in ten minutes otherwise; a start-limited instance is reported as
+# failed (start_limit) until a retry or `systemctl --user reset-failed`.
+StartLimitIntervalSec=600
+StartLimitBurst=3
+
+[Service]
+Type=exec
+# The fixed config names the agent and its Codex launcher. Whatever it says
+# about remote control or launch mode, the helper relaunches the recorded run
+# headless (server mode, no client), unattended, reusing exactly that run,
+# with the runner as its child; it then loads the receipt's conversation and
+# stays alive while the server runs.
+ExecStart=/opt/sucoder/venv/bin/python -I -m sucoder.local_resume run --config /etc/sucoder/resume.yaml --codex /usr/local/bin/codex %i
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+# SIGTERM goes to the helper, which forwards it to the launch once the runner
+# can take it (at most 30 s during startup) or once a conversation load in
+# progress ends (at most 70 s), then waits for the runner's final checkpoint
+# and every process of the launch to exit: the runner's checkpoint timeout
+# (30 s for a project) plus 60 s. TimeoutStopSec must exceed the worst case,
+# the checkpoint timeout plus 130 s (160 s for a project); 180 s covers it.
+# Raise it with the checkpoint timeout. A requested stop exits 0 only when the
+# launch stopped in order; a stop that needed SIGKILL, or an unrequested
+# SIGTERM such as `pkill codex`, fails the unit.
+KillMode=mixed
+TimeoutStopSec=180
+Restart=no
+UMask=0077
+# Resource limits for the resumed server; adjust to the host. They need the
+# memory and pids controllers delegated to user@.service (systemd's default).
+MemoryMax=8G
+TasksMax=1024
+# Do not set PrivateTmp: the owned server socket lives in /tmp/sucoder-codex-*.

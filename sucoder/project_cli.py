@@ -26,6 +26,7 @@ from .executor import CommandError, CommandExecutor, CommandResult
 from .mirror import MirrorContext, MirrorError, MirrorManager, _detect_agent_type
 from .project_bindings import apply_project
 from .project_workspace import open_project
+from .startup_checks import StartupError, run_startup_checks
 
 
 if sys.version_info >= (3, 11):
@@ -207,11 +208,23 @@ def _project_codex_policy(selected: Sequence[str], launcher: AgentLauncher, root
 
 def _local_project(config: Config, name: str, apply_only: bool, command: Optional[List[str]],
                    model: Optional[str], default_config: bool, private_home: Optional[bool] = None,
-                   *, sandbox: Optional[str] = None) -> int:
-    """All project filesystem reads and writes take place on this side of sudo."""
+                   *, sandbox: Optional[str] = None, resume_run: Optional[str] = None) -> int:
+    """All project filesystem reads and writes take place on this side of sudo.
+
+    ``resume_run`` is the headless relaunch of issue 166's resume unit: it
+    reuses exactly that run of an existing project, in server mode with no
+    client, unattended, with the runner as this process (see resume_relaunch).
+    """
     if os.geteuid() != pwd.getpwnam(config.agent_user).pw_uid:
         raise ValueError(f"Project work must run as {config.agent_user}")
     launcher = config.agent_launcher or AgentLauncher()
+    if resume_run is not None:
+        if apply_only or not RUN_ID.fullmatch(resume_run):
+            raise ValueError("A resume relaunch takes a run ID and launches")
+        existing = _project_root(config.agent_user) / (name + "_agent")
+        if existing.is_symlink() or not (existing / "project.yaml").is_file():
+            raise MirrorError(f"No project to resume at {existing}")
+        private_home = True
     if default_config and command is None and not apply_only:
         command = detect_agent_command()
     selected = command or launcher.command
@@ -248,6 +261,10 @@ def _local_project(config: Config, name: str, apply_only: bool, command: Optiona
         env["SUCODER_LOCAL_ROOT"] = str(state_root)
         scope = state_root / "state/codex" / scope_id("local", config.agent_user, str(root))
         launcher = replace(launcher, codex_remote_control="server" if launcher.codex_remote_control == "server" else "terminal")
+        if resume_run is not None:
+            # Headless whatever the configuration says: no terminal client,
+            # and exec so the runner itself receives the unit's SIGTERM.
+            launcher = replace(launcher, codex_remote_control="server", launch_mode="exec")
     if (auth and auth.mode == "apikey" and
             pwd.getpwuid(os.geteuid()).pw_name != config.human_user):
         raise MirrorError("This project launch cannot switch to a human pass-backed API key. "
@@ -285,7 +302,32 @@ def _local_project(config: Config, name: str, apply_only: bool, command: Optiona
                 return attached
         return manager.launch_agent(MirrorContext(project_config, settings), sync=False,
                                     command_override=command, model_override=model,
-                                    env_override=env, project_private_home=private_home)
+                                    env_override=env, project_private_home=private_home,
+                                    codex_state_unattended=resume_run is not None,
+                                    codex_state_require_run=resume_run)
+
+
+def resume_relaunch(argv: Sequence[str]) -> int:
+    """``CONFIG NAME_agent RUN``: the resume unit's relaunch of one recorded run.
+
+    The operator's fixed configuration supplies the harness and its settings;
+    the launch is forced to a private home in server mode with no client, is
+    unattended, so pending work refuses as for a renewal, and reuses exactly
+    RUN in place, never a fresh history.
+    """
+    config_path, project, run_id = argv
+    if not project.endswith("_agent") or not RUN_ID.fullmatch(run_id):
+        print("Project error: expected CONFIG NAME_agent RUN", file=sys.stderr)
+        return 2
+    try:
+        config = load_config(Path(config_path))
+        if pwd.getpwuid(os.geteuid()).pw_name != config.agent_user:
+            raise ValueError(f"The resume relaunch must run as {config.agent_user}")
+        run_startup_checks(config, Path(config_path), use_sudo=False)
+        return _local_project(config, project[:-len("_agent")], False, None, None, False, True, resume_run=run_id)
+    except (OSError, ValueError, ConfigError, MirrorError, CommandError, StartupError) as error:
+        print(f"Project error: {error}", file=sys.stderr)
+        return 1
 
 
 def run_project(config: Config, config_path: Optional[Path], name: Optional[str], apply_only: bool,

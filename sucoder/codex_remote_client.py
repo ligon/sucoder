@@ -239,14 +239,25 @@ def wait_connected(run, seconds):
     return 1
 
 
-def project_login(binary):
-    """Run in the chosen private home with the operator's terminal attached."""
-    status = subprocess.run([binary, "login", "status"], capture_output=True, text=True)
+def login_status(binary, env=None, timeout=None, stdin=None):
+    """True for a non-API-key Codex login, False for none; RemoteError when unknown.
+
+    ``codex login status`` reads only the home's own files and opens no socket.
+    """
+    status = subprocess.run([binary, "login", "status"], capture_output=True, text=True,
+                            env=env, timeout=timeout, stdin=stdin)
     message = (status.stderr + status.stdout).lower()
     if status.returncode == 0 and "api key" not in message:
-        return 0
+        return True
     if status.returncode != 0 and "not logged in" not in message:
         raise RemoteError("could not check Codex login status in the private project home")
+    return False
+
+
+def project_login(binary):
+    """Run in the chosen private home with the operator's terminal attached."""
+    if login_status(binary):
+        return 0
     print("Sign in to Codex for this project. Launch continues after browser approval.", file=sys.stderr)
     return subprocess.call([binary, "login", "--device-auth"])
 

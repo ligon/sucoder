@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
 import datetime
+import errno
 import json
 import logging
 import os
@@ -32,12 +33,12 @@ BROKER_ROLLOUT_METADATA_BYTES = 64 * 1024
 
 
 @contextmanager
-def _server(run):
+def _server(run, timeout=5):
     receipt = load_receipt(str(run))
     if process_start(receipt["pid"]) != receipt["start"]:
         yield None
         return
-    rpc = RPC(receipt["socket"], timeout=5)
+    rpc = RPC(receipt["socket"], timeout=timeout)
     try:
         status = rpc.call("remoteControl/status/read")
         if status.get("installationId") != receipt["installation_id"]:
@@ -155,29 +156,62 @@ def _answer(entry):
     return reply_probe.strongest(answers) if answers else {"status": "unreadable"}
 
 
+class UnsafeRollout(reply_probe.Unreadable):
+    """A rollout copy another account could have written: never read, skipped."""
+
+
 @contextmanager
 def _open_broker_rollout(root, path):
-    """Pin components and keep the owned rollout open through the bounded read."""
+    """Pin components and keep the owned rollout open through the bounded read.
+
+    Every component is opened without following links, and every one from
+    the trusted root down must belong to the agent. Below an agent-owned
+    directory that grants no group or other access at all (mode & 0o077 == 0,
+    which with POSIX ACLs also means a zero mask), no other account can reach
+    anything, so from there down group and other write bits are not refused:
+    Codex creates its date directories and rollouts with the launch's umask.
+    Above such a directory they are. A file accepted only because of that seal
+    must have one link: making another needs a path to it, which the seal
+    denies, but a link made before sealing would be an unsealed second path.
+
+    The seal speaks only for the present: it trusts what was written before
+    it. The run, home and sessions directories must never have been
+    loosened; the runner creates them owner-only, and a tree loosened once
+    and tightened again by a later launch would be read as if it never was.
+    """
     if root.anchor != "/" or root == Path("/") or ".." in path.parts or not path.is_relative_to(root):
         raise ValueError("Invalid saved rollout path")
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    sealed = False
     directory = os.open("/", flags)
     try:
         for depth, component in enumerate(path.parts[1:-1], start=1):
-            child = os.open(component, flags, dir_fd=directory)
+            try:
+                child = os.open(component, flags, dir_fd=directory)
+            except OSError as error:
+                if error.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise UnsafeRollout("Linked rollout directory")
+                raise
             os.close(directory)
             directory = child
             if depth >= len(root.parts) - 1:
                 info = os.fstat(directory)
-                if info.st_uid != os.getuid() or info.st_mode & 0o022:
-                    raise reply_probe.Unreadable("Unsafe rollout directory")
-        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                if info.st_uid != os.getuid() or (not sealed and info.st_mode & 0o022):
+                    raise UnsafeRollout("Unsafe rollout directory")
+                sealed = sealed or not info.st_mode & 0o077
+        try:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                raise UnsafeRollout("Linked rollout")
+            raise
     finally:
         os.close(directory)
     with os.fdopen(fd, "rb", buffering=0) as stream:
         info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
-            raise reply_probe.Unreadable("Unsafe rollout file")
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or (info.st_mode & 0o022 and (not sealed or info.st_nlink != 1))):
+            raise UnsafeRollout("Unsafe rollout file")
         yield stream, info.st_size
 
 
@@ -202,8 +236,26 @@ def _broker_rollout_window(stream, size, limit):
     return head, tail.partition(b"\n")[2], True
 
 
-def broker_answer(entry):
-    """One tagged reply from the recorded thread, never mailbox or pane data."""
+def broker_answer(entry, why=None):
+    """One tagged reply from the recorded thread, never mailbox or pane data.
+
+    ``why(reason, error=None)``, when given, hears a fixed-vocabulary reason
+    for each unavailable answer, and ``skip:<copy>`` for a skipped unsafe
+    replica, for the operator's log; the answer itself stays as opaque as
+    before.
+
+    An unsafe copy under the run's own root, live or archived, fails the
+    lookup: the runner's replicator copies those bytes into the durable
+    replica by path, so a line another account could plant there would reach
+    the caller through a safe-looking replica. Only an unsafe replica, outside
+    the run root, is skipped while the run's own copies answer, and it takes
+    no share of the read budget.
+    """
+    def unavailable(reason, error=None):
+        if why is not None:
+            why(reason, error)
+        return {"state": "unavailable"}
+
     recipient = entry["local_codex"]
     tid, run = recipient["thread"], Path(recipient["run"])
     if not _THREAD.fullmatch(tid) or not RUN_ID.fullmatch(run.name):
@@ -211,55 +263,72 @@ def broker_answer(entry):
     remaining = BROKER_ROLLOUT_BYTES
     answers = set()
     checked = False
+    statuses = []
     with ExitStack() as stack:
         rollouts = []
         for count, (root, path) in enumerate(_rollout_paths(recipient, tid), start=1):
+            kind = "replica" if root != run else "archived" if "archived_sessions" in path.parts else "sessions"
             if count > BROKER_ROLLOUT_FILES:
-                return {"state": "unavailable"}
+                return unavailable("too_many_copies")
             try:
                 stream, size = stack.enter_context(_open_broker_rollout(root, path))
             except FileNotFoundError:  # the live rollout can move to the archive
                 continue
-            rollouts.append((size, stream))
+            except UnsafeRollout as error:
+                if kind != "replica":
+                    # Its bytes may also be in the replica: no copy can be trusted.
+                    return unavailable("unsafe_copy:" + kind, error)
+                if why is not None:
+                    why("skip:" + kind, error)
+                continue
+            except (OSError, ValueError, reply_probe.Unreadable) as error:
+                return unavailable("rollout_read:" + kind, error)
+            rollouts.append((size, kind, stream))
 
         # Whole files still fit whenever they fit jointly. Large replicas
         # divide what's left rather than letting the first use all the budget.
         rollouts.sort(key=lambda item: item[0])
-        for index, (size, stream) in enumerate(rollouts):
+        for index, (size, kind, stream) in enumerate(rollouts):
             allowance = min(size, remaining // (len(rollouts) - index))
-            head, data, clipped = _broker_rollout_window(stream, size, allowance)
+            try:
+                head, data, clipped = _broker_rollout_window(stream, size, allowance)
+            except (OSError, reply_probe.Unreadable) as error:
+                return unavailable("rollout_read:" + kind, error)
             remaining -= allowance
             newline = head.find(b"\n")
             if newline <= 0:
-                return {"state": "unavailable"}
+                return unavailable("empty_first_line:" + kind)
             meta = json.loads(head[:newline])
             payload = meta.get("payload") if isinstance(meta, dict) else None
             if not isinstance(payload, dict) or meta.get("type") != "session_meta" or payload.get("id") != tid:
-                return {"state": "unavailable"}
+                return unavailable("session_meta:" + kind)
             if clipped:
                 # If we cannot see where the send window begins, the suffix
                 # cannot disambiguate this delivery from a later repetition.
                 boundary = data.find(b"\n")
                 if boundary <= 0:
-                    return {"state": "unavailable"}
+                    return unavailable("clipped_window:" + kind)
                 stamp = reply_probe.entry_time(json.loads(data[:boundary]))
                 if stamp is None or stamp >= entry["sent_epoch"] - reply_probe.DEFAULT_SKEW:
-                    return {"state": "unavailable"}
+                    return unavailable("clipped_window:" + kind)
             result = reply_probe.read_transcript(data, "codex", entry["id"], entry["header"],
                                                  entry["sent_epoch"], expected_frame=entry["frame"])
             state = result["status"]
+            statuses.append(kind + "=" + str(state))
             if clipped and state not in ("replied", "seen"):
-                return {"state": "unavailable"}
+                return unavailable("clipped_window:" + kind)
             if state == "replied":
                 text = sanitize_reply(result["reply"], max_lines=1)
                 if text:
                     answers.add(text)
             checked |= state in ("replied", "seen", "queued", "absent")
     if len(answers) > 1:
-        return {"state": "unavailable"}
+        return unavailable("conflicting_replies")
     if answers:
         return {"state": "replied", "reply": answers.pop()}
-    return {"state": "no_reply" if checked else "unavailable"}
+    if checked:
+        return {"state": "no_reply"}
+    return unavailable("no_copy_checked(%s)" % (",".join(statuses) or "none"))
 
 
 def _work(req):

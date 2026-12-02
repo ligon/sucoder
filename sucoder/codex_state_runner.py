@@ -3625,6 +3625,10 @@ def run(args):
         # Within one allocation local state takes precedence over every
         # archived generation: an intact run is reused in place unless --fresh.
         run_id, owner_before = (None, None) if args.fresh else reusable_run(scope_dir)
+        if args.require_run and run_id != args.require_run:
+            # A resume relaunch continues exactly one run, never a fresh one.
+            raise Refused("this launch may only reuse run %s in place, but %s; nothing starts" % (
+                args.require_run, "the reusable latest run is %s" % run_id if run_id else "the scope has no reusable latest run"))
         if run_id is not None:
             mode = "reuse"
         else:
@@ -3960,6 +3964,9 @@ def main(argv=None):
                         help="no interactive client is attached: a restore accepts sealed generations only, and both restore and reuse "
                              "refuse (exit 70) while the stores hold an active goal or queued items, because an active goal drives "
                              "unprompted model requests on resume and a queued item executes once; pause the goal in Codex first")
+    parser.add_argument("--require-run", default=None, metavar="RUN",
+                        help="reuse exactly this run (32 hex characters) in place or refuse with exit 70; never a fresh or "
+                             "restored run (a headless resume relaunch)")
     parser.add_argument("--app-server", default=None, metavar="JSON",
                         help="the Codex app-server command as a JSON list of strings carrying the sqlite_home placeholder once; "
                              "on a restore or reuse, before Codex starts, it is run under the same binds to move threads recorded "
@@ -3974,6 +3981,8 @@ def main(argv=None):
         parser.error("no command given after --")
     if args.restore and args.fresh:
         parser.error("--restore and --fresh are mutually exclusive")
+    if args.require_run is not None and (args.restore or args.fresh or not RUN_ID.fullmatch(args.require_run)):
+        parser.error("--require-run takes a run ID and excludes --restore and --fresh")
     if args.private_home and (args.restore or args.temporary_local_root or args.codex_home):
         parser.error("--private-home currently supports local fresh launches and restarts only; "
                      "omit --restore, --temporary-local-root and --codex-home")

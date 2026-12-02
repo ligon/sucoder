@@ -49,6 +49,75 @@ jobs:
       - name: Run tests
         run: poetry run pytest
 
+  privileged:
+    # The root-only broker tests (issues 160, 162 and 166) with real distinct
+    # Unix accounts, the example system socket unit, and a lingering user
+    # manager for the worker. Elsewhere these tests skip; here a skip fails.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Codex for the provider-free app-server
+        run: |
+          set -euo pipefail
+          sudo npm install --global --prefix /usr/local --no-fund --no-audit @openai/codex@0.172.0
+          # Units run with PATH=/usr/local/bin:/usr/bin:/bin; codex.js needs node there.
+          test -x /usr/local/bin/node || sudo ln -s "$(command -v node)" /usr/local/bin/node
+          /usr/local/bin/codex --version
+
+      - name: Install SuCoder where every test account can read it
+        run: |
+          set -euo pipefail
+          sudo install -d -o "$(id -u)" /opt/sucoder-ci
+          python -m venv /opt/sucoder-ci
+          /opt/sucoder-ci/bin/pip install --quiet . pytest pytest-timeout
+          sudo chown -R root:root /opt/sucoder-ci
+
+      - name: Create the test accounts and the worker's user manager
+        run: |
+          set -euo pipefail
+          test "$(cat /proc/1/comm)" = systemd
+          sudo useradd --create-home --user-group --shell /bin/bash sc-worker
+          sudo useradd --create-home --user-group --shell /bin/bash sc-caller
+          uid=$(id -u sc-worker)
+          echo "enabling linger for sc-worker (uid $uid)"
+          sudo timeout 60 loginctl enable-linger sc-worker
+          # /run/user/$uid is the worker's own 0700 directory, so look as root.
+          # systemctl --user reaches the manager on systemd/private; the user
+          # bus would also need dbus-user-session.
+          manager="/run/user/$uid/systemd/private"
+          for _ in $(seq 90); do sudo test -S "$manager" && break; sleep 1; done
+          if ! sudo test -S "$manager"; then
+            echo "::error::no user manager for sc-worker at $manager"
+            loginctl show-user sc-worker || true
+            systemctl status "user@$uid.service" --no-pager || true
+            sudo journalctl -u "user@$uid.service" --no-pager -n 50 || true
+            sudo ls -la "/run/user/$uid" "/run/user/$uid/systemd" || true
+            exit 1
+          fi
+          sudo ls -la "/run/user/$uid"
+          sudo -u sc-worker env XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user is-system-running || true
+          id daemon && id nobody && id www-data
+
+      - name: Run the root-only broker tests (a skip fails)
+        run: |
+          sudo env SUCODER_REQUIRE_PRIVILEGED_TESTS=1 SUCODER_CI_WORKER=sc-worker SUCODER_CI_CALLER=sc-caller \
+            PATH=/usr/local/bin:/usr/bin:/bin \
+            /opt/sucoder-ci/bin/python -m pytest -p no:cacheprovider -rA \
+            "tests/test_local_message_broker.py::test_root_listener_and_distinct_accounts_with_same_socket_group" \
+            "tests/test_local_broker_replies.py::test_real_second_admitted_uid_cannot_read_another_callers_receipt" \
+            "tests/test_local_resume.py::test_root_resume_admission_and_receipt_ownership_with_real_uids" \
+            "tests/test_local_resume.py::test_root_resume_through_systemd_brings_back_the_exact_conversation"
+
   docs:
     runs-on: ubuntu-latest
     steps:
