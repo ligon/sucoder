@@ -655,6 +655,36 @@ def test_a_record_whose_cwd_is_elsewhere_is_ignored_even_with_a_matching_transcr
     assert "ignored claude record (record_cwd)" in capsys.readouterr().err
 
 
+IMPORT_GUARD = r"""
+import importlib.abc, json, os, pwd, sys
+from types import SimpleNamespace
+from sucoder import local_message_broker as broker
+home, real = sys.argv[1], pwd.getpwuid
+pwd.getpwuid = lambda uid: SimpleNamespace(pw_name=real(uid).pw_name, pw_dir=home, pw_uid=uid, pw_gid=0)
+
+class Deny(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path, target=None):
+        if name.split(".")[0] == "sucoder":
+            raise ImportError("imported after the privilege drop: " + name)
+
+sys.meta_path.insert(0, Deny())
+request = {"project": "Foo_agent", "text": "x", "dry_run": False}
+print(json.dumps(broker._send(os.getuid() + 1, frozenset({"Foo_agent"}), request)))
+"""
+
+
+def test_an_absent_send_imports_no_sucoder_module_after_startup(tmp_path):
+    """The issue 160 root test's worker drops to an account that cannot read SuCoder's source tree."""
+    from sucoder import child_python
+
+    (tmp_path / "projects" / PROJECT).mkdir(parents=True)
+    run = subprocess.run(child_python.argv(IMPORT_GUARD, str(tmp_path)), capture_output=True, text=True,
+                         timeout=60)
+    assert run.returncode == 0, run.stderr
+    assert json.loads(run.stdout) == {"state": "absent"}
+    assert "imported after" not in run.stderr and "harness_scan_failed" not in run.stderr
+
+
 def test_the_harness_scan_is_only_a_diagnostic(agent, monkeypatch, capsys):
     """Item 1 of PR 169 round 1: a scan that cannot run (here, any exception) leaves a plain absent."""
     for error in (ModuleNotFoundError("No module named 'sucoder.attention'"), RuntimeError("boom"), KeyError("x")):
