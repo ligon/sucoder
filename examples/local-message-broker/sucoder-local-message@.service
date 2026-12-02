@@ -1,5 +1,5 @@
 [Unit]
-Description=SuCoder local Codex project message delivery
+Description=SuCoder local project message delivery (Codex and Claude Code)
 CollectMode=inactive-or-failed
 
 [Service]

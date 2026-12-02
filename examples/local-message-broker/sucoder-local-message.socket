@@ -1,5 +1,5 @@
 [Unit]
-Description=SuCoder local Codex project messaging
+Description=SuCoder local project messaging (Codex and Claude Code)
 
 [Socket]
 ListenStream=/run/sucoder-local-message.sock
