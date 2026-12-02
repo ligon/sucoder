@@ -1461,6 +1461,9 @@ It reads replies only from transcript copies no other account can write: every d
 That seal trusts what was written before it, so the run, home and sessions directories must never have been loosened; the runner creates them owner-only.
 A copy under the run's own directory, live or archived, that fails these checks makes the lookup unavailable: the runner copies its bytes into the durable replica, so the replica cannot vouch for them either.
 An unsafe durable replica alone is skipped and logged, and the run's own copies answer.
+The read budget is shared by the recorded rollout copies that pass these checks.
+For a large rollout the broker checks the thread metadata and a bounded recent window.
+If that window does not cover the original delivery, lookup is unavailable rather than reporting no answer.
 For every unavailable answer, of a reply or a resume, and for every resume refusal (=not_logged_in=, =pending_work=, =uncertain=, =missing=, =busy=, =no_user_manager=, =failed=, =stopped=), the broker logs a short fixed-vocabulary reason, the project and the error's class and message to its service's journal (=journalctl -u 'sucoder-local-message@*'), never a frame, reply text or conversation UUID; the caller's answer stays as opaque as before.
 It does not read reply mailboxes, poll, resend, or start a Codex turn.
 Delegated =message --wait= is still unsupported.
