@@ -83,6 +83,16 @@ def _verified(transcript, frame, pid, start, timeout=60):
     return origin
 
 
+def _running(pid, start):
+    """Is *pid* still the process that started at *start*, and not a zombie?"""
+    try:
+        with open("/proc/%d/stat" % pid) as handle:
+            fields = handle.read().rsplit(")", 1)[1].split()
+    except (OSError, IndexError):
+        return False
+    return fields[19] == start and fields[0] not in ("Z", "X")
+
+
 def _no_token(tokens, artifacts):
     found = [name for name, text in artifacts.items() for token in tokens if token and token in text]
     assert tokens and not found, found
@@ -149,8 +159,12 @@ def test_live_claude_session_through_the_broker(claude_binary, tmp_path, monkeyp
             fixture.start(name, projects[name], _session_settings(home, me.pw_name, projects[name], policy))
         for name in CASES:
             assert fx.wait_for(lambda: _records(home, me.pw_name, projects[name]), 60), fixture.pane(name)
-        # The fixture finds its own sessions by command line, so stop() is not vacuous.
-        assert sorted(fixture.pids()) == sorted(r["pid"] for n in CASES for r in _records(
+        # The fixture finds its own sessions by command line, so stop() is not vacuous.  (Claude
+        # Code may briefly run a child with the same argv, so this is a subset, not equality.)
+        assert {r["pid"] for n in CASES for r in _records(home, me.pw_name, projects[n]).values()} <= set(
+            fixture.pids())
+        # Fully started and idle before the first send (a session closes slowly while it starts).
+        ready = max(fixture.wait_ready(n, r["pid"]) for n in CASES for r in _records(
             home, me.pw_name, projects[n]).values())
         talk = projects["Talk_agent"]
         [(record_path, record)] = _records(home, me.pw_name, talk).items()
@@ -183,7 +197,7 @@ def test_live_claude_session_through_the_broker(claude_binary, tmp_path, monkeyp
         assert len(stub.for_message(msg_id)) == 1
         observe(harness="claude", version=binding["version"], delivery="verified",
                 peer_pid=origin["verifiedPeerPid"] == os.getpid(), stub_requests=len(stub.for_message(msg_id)),
-                send_seconds="%.2f" % took)
+                send_seconds="%.2f" % took, ready_seconds="%.1f" % ready)
         observe(reply=json.dumps("REPLY %s: %s" % (msg_id, answer["reply"])))
 
         # Non-accepting sessions: sent anyway, and their status receipts reported.
@@ -214,11 +228,26 @@ def test_live_claude_session_through_the_broker(claude_binary, tmp_path, monkeyp
         time.sleep(1)
         assert send("Hold_agent", "after a crash") == {"state": "absent"}
 
-        # /exit: SessionEnd retires the record.
+        # /exit: SessionEnd retires the record, and the process ends (slowly on a loaded host).
+        exit_started = time.monotonic()
         fixture.keys("Talk_agent", "/exit")
-        assert fx.wait_for(lambda: not _records(home, me.pw_name, talk), 30), fixture.pane("Talk_agent")
-        assert send("Talk_agent", "after the exit") == {"state": "absent"}
-        observe(crash="absent", exit="absent")
+        assert fx.wait_for(lambda: all(r.get("retired") for r in _records(home, me.pw_name, talk).values()),
+                           60), fixture.pane("Talk_agent")
+        exiting = send("Talk_agent", "while it exits")
+        assert exiting in ({"state": "absent"}, {"state": "absent", "reason": "no_usable_record"}), exiting
+        # Either way the answer is absent: neutral while the process still runs, plain once it is
+        # gone.  At load 10-20 it sometimes stayed a zombie (exited, not yet reaped) for minutes;
+        # a zombie has no cwd, exe or listening socket, so it counts as gone.
+        gone = fx.wait_for(lambda: not _running(cleared["pid"], cleared["proc_start"]), 60)
+        exit_seconds = time.monotonic() - exit_started
+        after = send("Talk_agent", "after the exit")
+        if gone:
+            assert after == {"state": "absent"}, after
+        else:
+            assert after == {"state": "absent", "reason": "no_usable_record"}, after
+            observe(lingering_pane=json.dumps(fixture.pane("Talk_agent").strip()[-400:]))
+        observe(crash="absent", exiting=exiting.get("reason", "absent"), exit="absent",
+                exit_seconds="%.1f" % exit_seconds if gone else ">60")
 
         # No token anywhere SuCoder wrote or answered.
         tokens = [p.read_text() for p in root.glob("token-*")]
@@ -335,8 +364,11 @@ def test_root_claude_messaging_through_the_shipped_broker_units(claude_binary):
                                                                   CASES.get(name)))
         for name in names:
             assert fx.wait_for(lambda: _records(whome, worker.pw_name, projects[name]), 90), dump()
-        assert sorted(fixture.pids()) == sorted(r["pid"] for n in names for r in _records(
-            whome, worker.pw_name, projects[n]).values())
+        assert {r["pid"] for n in names for r in _records(whome, worker.pw_name, projects[n]).values()} <= set(
+            fixture.pids())
+        for name in names:
+            for found in _records(whome, worker.pw_name, projects[name]).values():
+                fixture.wait_ready(name, found["pid"])
         [(record_path, record)] = _records(whome, worker.pw_name, projects["Talk_agent"]).items()
         assert record["version"] == fx.PINNED, record
         assert stat_mode(record_path) == 0o600 and stat_mode(record_path.parent) == 0o700

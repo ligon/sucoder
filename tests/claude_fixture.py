@@ -250,6 +250,30 @@ class DisposableClaude:
         time.sleep(0.5)
         self.tmux("send-keys", "-t", "fx:" + name, "Enter", check=False)
 
+    def wait_ready(self, name, pid, timeout=120):
+        """Seconds until session *pid* is fully started and idle, or RuntimeError.
+
+        Two of the session's own signals (2.1.334): its registry entry
+        ``<config>/sessions/<pid>.json`` says ``idle``, and its debug log has
+        the late startup line ``boot canary: healthy``.  On a loaded host
+        the second came 18 s after start, 9 s after the first.  Only that
+        registry entry is read, never the ``.key`` file beside it.
+        """
+        started = time.monotonic()
+        registry = self.config / "sessions" / ("%d.json" % pid)
+        log = self.path("debug-%s.log" % name)
+
+        def ready():
+            try:
+                idle = json.loads(registry.read_text()).get("status") == "idle"
+                return idle and b"boot canary: healthy" in log.read_bytes()
+            except (OSError, ValueError):
+                return False
+
+        if not wait_for(ready, timeout, interval=0.25):
+            raise RuntimeError("session %s not ready after %d s; pane:\n%s" % (name, timeout, self.pane(name)))
+        return time.monotonic() - started
+
     def pids(self):
         """PIDs of the claude processes started here, by command line alone.
 
