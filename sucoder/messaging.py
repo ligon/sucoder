@@ -58,9 +58,11 @@ from .reply_probe import delivery_text
 # early; a short pause costs nothing.
 _SUBMIT_DELAY = "0.3"
 
-# Exit status of a send whose pane no longer passes the check made before
-# anything is typed (``_pane_still_bound``); 75 is ``job_tmux_command``'s.
+# Exit statuses of a send whose pane failed its check (``_pane_still_bound``):
+# before anything was typed, and after the text but before the Enter, when
+# the line is left unsubmitted in the pane.  75 is ``job_tmux_command``'s.
 _STALE_PANE_RC = 76
+_UNSUBMITTED_RC = 77
 
 
 def new_message_id() -> str:
@@ -311,8 +313,10 @@ def send_keys_command(recipient: Recipient, line: str) -> str:
     the allocation, with the node-local ``TMPDIR`` and cwd neutralised the
     way the pane probe does, falling back to the node itself for a
     host-side tmux server (``job_tmux_command``).  Prints ``SENT``,
-    ``STALE`` (the pane failed its check; nothing typed) or ``FAILED`` with
-    the session name so a batch of sends reports per recipient.
+    ``STALE`` (the pane failed its check; nothing typed), ``UNSUBMITTED``
+    (it failed the check before the Enter, so the text sits unsubmitted in
+    the pane) or ``FAILED`` with the session name so a batch of sends
+    reports per recipient.  Nothing here retries.
 
     A recipient with no bound agent pane is refused here, whatever planned it.
     """
@@ -332,8 +336,10 @@ def send_keys_command(recipient: Recipient, line: str) -> str:
     script = (
         f"bound() {{ {_pane_still_bound(recipient)}; }}; "
         f"bound || exit {_STALE_PANE_RC}; "
-        f"tmux {sock}send-keys -t {pane} -l {shlex.quote(line)} && "
-        f"sleep {_SUBMIT_DELAY} && bound && tmux {sock}send-keys -t {pane} Enter"
+        f"tmux {sock}send-keys -t {pane} -l {shlex.quote(line)} || exit 1; "
+        f"sleep {_SUBMIT_DELAY}; "
+        f"bound || exit {_UNSUBMITTED_RC}; "
+        f"tmux {sock}send-keys -t {pane} Enter"
     )
     tmux = f"bash -c {shlex.quote(script)}"
     if recipient.job_id is not None:
@@ -342,6 +348,7 @@ def send_keys_command(recipient: Recipient, line: str) -> str:
         f"{tmux} 2>/dev/null; rc=$?; "
         f"if [ \"$rc\" = 0 ]; then printf 'SENT\\t%s\\n' {sess}; "
         f"elif [ \"$rc\" = {_STALE_PANE_RC} ]; then printf 'STALE\\t%s\\n' {sess}; "
+        f"elif [ \"$rc\" = {_UNSUBMITTED_RC} ]; then printf 'UNSUBMITTED\\t%s\\n' {sess}; "
         f"else printf 'FAILED\\t%s\\n' {sess}; fi"
     )
 
@@ -357,21 +364,32 @@ def _in_job(recipient: Recipient, tmux: str) -> str:
 
 def parse_send_output(text: str) -> Tuple[List[str], List[str]]:
     """``(sent, failed)`` session names from a batch of sends; a ``STALE``
-    one (see :func:`stale_sends`) is a failure."""
+    or ``UNSUBMITTED`` one (see :func:`stale_sends`) is a failure."""
     sent, failed = [], []
     for raw in text.splitlines():
         kind, _, name = raw.partition("\t")
         if kind == "SENT":
             sent.append(name.strip())
-        elif kind in ("FAILED", "STALE"):
+        elif kind in ("FAILED", "STALE", "UNSUBMITTED"):
             failed.append(name.strip())
     return sent, failed
 
 
+def _sends_marked(text: str, kind: str) -> List[str]:
+    return [name.strip() for mark, _, name in (raw.partition("\t") for raw in text.splitlines())
+            if mark == kind]
+
+
 def stale_sends(text: str) -> List[str]:
     """Session names whose bound pane failed its check, so nothing was typed."""
-    return [name.strip() for kind, _, name in (raw.partition("\t") for raw in text.splitlines())
-            if kind == "STALE"]
+    return _sends_marked(text, "STALE")
+
+
+def unsubmitted_sends(text: str) -> List[str]:
+    """Session names whose text was typed but whose pane failed its check
+    before the Enter: the line sits in the agent's input, unsubmitted, and
+    sending again would join two frames into one submission."""
+    return _sends_marked(text, "UNSUBMITTED")
 
 
 def _session_names(mirror_or_token: str) -> Tuple[str, str]:

@@ -23,8 +23,10 @@ import pytest
 import typer
 
 from sucoder import cli
+from sucoder import messaging
 from sucoder.messaging import (
-    Recipient, agent_pane, parse_send_output, send_keys_command, stale_sends,
+    Recipient, agent_pane, parse_send_output, send_keys_command,
+    stale_sends, unsubmitted_sends,
 )
 from sucoder.sessions_report import SESSION_PANE_PROBE_SH, parse_pane_status
 from tests.test_cli import _install_sessions_fakes
@@ -291,6 +293,15 @@ def test_a_stale_pane_at_delivery_is_reported_and_not_typed_into(monkeypatch, ca
     assert "pane %0 (claude) failed its check" in err and "nothing was typed" in err
 
 
+def test_text_typed_but_not_submitted_says_so_and_is_not_retried(monkeypatch, capsys):
+    trips = _wire(monkeypatch, probe=SAVIO_PANES, send=f"UNSUBMITTED\t{SESSION}\n")
+    assert _message() == 1
+    err = capsys.readouterr().err
+    assert f"not submitted to {LABEL}" in err and "typed into pane %0 (claude)" in err
+    assert "clear that pane's input line before sending again" in err
+    assert [t.kind for t in trips].count("send") == 1
+
+
 # -- the same, against a disposable tmux server ----------------------------------
 #
 # A private socket in this test's own temporary directory; nothing else
@@ -531,3 +542,24 @@ def test_a_managed_codex_is_found_below_its_runner(tmux_scene):
     out = _deliver(tmux_scene, replace(r, job_id=None), "hello codex")    # here, not via srun
     assert parse_send_output(out) == ([SESSION], [])
     assert tmux_scene.received("codex") == "hello codex\n" and tmux_scene.received("top") == ""
+
+
+@_tmux
+def test_a_rival_between_the_text_and_the_enter_leaves_it_unsubmitted(tmux_scene, monkeypatch):
+    """The pane passes its check, the text is typed, then a second agent
+    appears before the Enter: reported UNSUBMITTED, and no Enter sent."""
+    [(agent, _), _] = tmux_scene.start("claude", "top")
+    monkeypatch.setattr(messaging, "_SUBMIT_DELAY", "3")
+    sender = subprocess.Popen(["bash", "-c", send_keys_command(_recipient(tmux_scene, agent), "hello agent")],
+                              stdout=subprocess.PIPE, text=True, env=tmux_scene.env)
+    try:
+        _settle(lambda: "hello agent" in tmux_scene.tmux("capture-pane", "-p", "-t", agent).stdout)
+        tmux_scene.tmux("new-window", "-t", SESSION, tmux_scene.program("codex"))
+        _settle(lambda: [c for _, c in _table(tmux_scene)] == ["claude", "top", "codex"])
+        out, _ = sender.communicate(timeout=20)
+    finally:
+        sender.kill()
+    assert unsubmitted_sends(out) == [SESSION] and parse_send_output(out) == ([], [SESSION])
+    time.sleep(0.5)
+    assert tmux_scene.received("claude") == ""          # typed, never submitted
+    assert "hello agent" in tmux_scene.tmux("capture-pane", "-p", "-t", agent).stdout

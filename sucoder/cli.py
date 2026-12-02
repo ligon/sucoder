@@ -5567,7 +5567,7 @@ def message(
     from . import replies as _replies
     from .messaging import (
         capture_pane_command, extract_reply, frame, frame_header, new_message_id,
-        parse_send_output, send_keys_command, stale_sends,
+        parse_send_output, send_keys_command, stale_sends, unsubmitted_sends,
     )
 
     if everyone:
@@ -5692,6 +5692,7 @@ def message(
             continue
         sent, failed = parse_send_output(result.stdout)
         stale = stale_sends(result.stdout)
+        unsubmitted = unsubmitted_sends(result.stdout)
         for r in recipients:
             if r.session in sent:
                 typer.echo(f"  sent to {r.label}")
@@ -5703,6 +5704,17 @@ def message(
                     f"! not delivered to {r.label}: pane {r.pane_id} ({r.pane}) failed its check "
                     "at delivery (gone, running something else, or no longer the only agent); "
                     "nothing was typed", err=True,
+                )
+            elif r.session in unsubmitted:
+                # Not retried, here or by the caller: the frame is in the
+                # agent's input line, and a second send would join two
+                # frames into one submission.
+                failures += 1
+                typer.echo(
+                    f"! not submitted to {r.label}: the text was typed into pane {r.pane_id} "
+                    f"({r.pane}) but the pane failed its check before Enter (gone, running "
+                    "something else, or no longer the only agent); clear that pane's input "
+                    "line before sending again", err=True,
                 )
             else:
                 failures += 1
