@@ -507,7 +507,7 @@ def test_only_a_completed_probe_finding_no_agent_is_agent_absent(pane, classific
 
 @pytest.mark.parametrize("fast, panes, expected", [
     (True, None, ("probe_unknown", "not_probed")),                       # probe skipped
-    (False, ObservationFailure("TIMEOUT"), ("probe_unknown", "not_probed")),  # probe failed
+    (False, ObservationFailure("TIMEOUT"), ("probe_unknown", "unknown")),  # probe failed
     (False, "42473000\tother\tterminal\n", ("probe_unknown", "unknown")),  # unrecognised command
     (False, "42473000\tbash\tterminal\n", ("agent_absent", "verified_absent")),
     (False, "42473000\tclaude\tterminal\n", ("untracked", "verified_present")),

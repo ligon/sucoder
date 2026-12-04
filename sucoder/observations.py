@@ -553,6 +553,7 @@ def list_sessions(config, budget, *, target=None, fast=False, login_nodes=True, 
                     script = "TMPDIR=/tmp srun --jobid=" + str(job.job_id) + " --overlap --quiet --chdir=/tmp " + script
                     pane_scripts.append("printf '%s\\t' " + shlex.quote(str(job.job_id)) + "; " + script + "; printf '\\n'")
                     pane_rows[allocation.job_id] = (row, allocation)
+                    allocation.pane = "unknown"  # asked; only an answer says more
             if pane_scripts:
                 remote = src.best.remote
                 try:
