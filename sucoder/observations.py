@@ -262,13 +262,14 @@ def source_id(authority, endpoint, account, target, kind):
 def endpoint_for(remote, target):
     # Options can alter routing (HostName, Port, ProxyCommand). Rather than
     # fingerprint secrets or assume equivalent aliases, isolate such targets.
-    distinct = any(k.lower() != "user" for k in remote.ssh_options)
+    # getattr: the attention collector also passes plain target objects.
+    distinct = any(k.lower() != "user" for k in getattr(remote, "ssh_options", None) or {})
     return [remote.gateway, target if distinct else None]
 
 
 def account_for(remote):
-    return remote.remote_user or next((v for k, v in remote.ssh_options.items()
-                                       if k.lower() == "user"), None)
+    return getattr(remote, "remote_user", None) or next(
+        (v for k, v in (getattr(remote, "ssh_options", None) or {}).items() if k.lower() == "user"), None)
 
 
 def pane_class(text):

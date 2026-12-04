@@ -261,6 +261,14 @@ class Status:
     source: str = "local"
     harness: Optional[str] = None
     slurm_job_id: Optional[str] = None   # the header's fifth field, when the hook ran in a job
+    # The session inventory's row fields (sucoder.inventory).  ``kind``
+    # above is the kind of request, so the kind of row is ``row_kind``.
+    row_kind: Optional[str] = None       # slurm, local, login_node, unmatched_hook, history
+    scheduler: Optional[str] = None      # the inventory's scheduler source id
+    job_id: Optional[str] = None
+    classification: Optional[str] = None  # tracked, untracked, agent_absent, probe_unknown
+    hook_binding: Optional[str] = None   # verified, inferred, unmatched
+    pane_probe: Optional[str] = None     # not_probed, verified_present, verified_absent, unknown
 
     def age(self, now: float) -> Optional[float]:
         return None if self.at is None else max(0.0, now - self.at)
@@ -516,13 +524,19 @@ def waiting_requests(statuses: Iterable[Status]) -> Set[Tuple[str, Optional[floa
     return {(s.key, s.at) for s in statuses if s.state == "waiting"}
 
 
-def cache_payload(statuses: Sequence[Status], *, errors: Sequence[str], now: Optional[float] = None) -> Dict[str, object]:
-    return {
+def cache_payload(statuses: Sequence[Status], *, errors: Sequence[str], now: Optional[float] = None,
+                  inventory: Optional[Dict[str, object]] = None) -> Dict[str, object]:
+    """The watcher's cache and ``--json``.  *inventory* is the cluster
+    capture's sessions view (sucoder.inventory); additive, so still version 1."""
+    payload = {
         "version": 1,
         "collected_at": time.time() if now is None else now,
         "errors": list(errors),
         "sessions": [s.as_dict() for s in statuses],
     }
+    if inventory is not None:
+        payload["inventory"] = inventory
+    return payload
 
 
 def statuses_from_cache(payload: Dict[str, object]) -> List[Status]:
