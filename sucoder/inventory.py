@@ -67,7 +67,8 @@ def capture_script(records: bool = False) -> str:
     It always exits 0 and carries squeue's own status behind a marker, so
     the records still arrive when squeue fails.  The clock is read after
     squeue, which keeps a job start computed from it no earlier than the
-    true one: a record is never bound to a job it predates.
+    true one, so the start check errs toward leaving a record unmatched
+    (up to the clock skew between login and compute nodes).
     """
     script = (
         "squeue --me --noheader -o " + shlex.quote(CAPTURE_SQUEUE_FORMAT) + "; "
