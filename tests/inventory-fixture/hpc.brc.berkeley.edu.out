@@ -5,7 +5,7 @@
 42490000|sucoder-PriceRisk|savio3_htc|fc_ligon|savio_normal|RUNNING|20:00:00|n0201.savio3|4:00:06
 
 sucoder-squeue-rc 0
-sucoder-identity	ligon	brc	1796342401
+sucoder-identity	ligon	brc	brc-ctl1(10.0.0.1) brc-ctl2(10.0.0.2) 	1796342401
 sucoder-records
 CerealDemand--carleton-htc.rec
 sucoder-attention-v1	1795459200	n0225.savio4	claude
@@ -16,6 +16,9 @@ sucoder-attention-v1	1796342300	n0102.savio4	claude	42480002
 LSMS_Library--carleton-htc.rec
 sucoder-attention-v1	1796341982	n0074.savio4	codex
 {"hook_event_name": "Stop", "session_id": "019a-lsms", "cwd": "/global/home/users/ligon/mirrors/LSMS_Library"}
+Notes--savio.rec
+sucoder-attention-v1	1796342370	ln002.brc.berkeley.edu	claude	
+{"hook_event_name": "Notification", "session_id": "notes", "cwd": "/w", "notification_type": "permission_prompt", "message": "Claude needs your permission to use Edit"}
 PriceRisk--savio-htc.rec
 sucoder-attention-v1	1796300000	n0200.savio3	claude	
 {"hook_event_name": "Stop", "session_id": "price", "cwd": "/w"}

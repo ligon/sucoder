@@ -21,7 +21,7 @@ import yaml
 
 from .observation_process import Budget, Capture, ObservationFailure, capture
 from .session import RemoteSession
-from .sessions_report import SESSION_PANE_PROBE_SH, parse_pane_status
+from .sessions_report import SESSION_PANE_PROBE_SH, match_target, parse_pane_status
 from .mirror import _sanitize_session_token, confined_tmux_target
 
 VERSION = "1.0"
@@ -490,7 +490,11 @@ def list_sessions(config, budget, *, target=None, fast=False, login_nodes=True, 
 
     def run(query):
         try:
-            return transport.run(query.remote, query.remote.gateway, inventory.capture_script())
+            # scontrol gets a third of what is left, so a slow controller
+            # costs the identity and never the request's budget.
+            seconds = min(inventory.IDENTITY_TIMEOUT, int(budget.remaining() / 3))
+            return transport.run(query.remote, query.remote.gateway,
+                                 inventory.capture_script(identity_timeout=seconds))
         except ObservationFailure as exc:
             raise inventory.QueryFailed("timeout" if exc.code == "TIMEOUT" else "unavailable",
                                         exc.code, exc.code) from None
@@ -504,39 +508,57 @@ def list_sessions(config, budget, *, target=None, fast=False, login_nodes=True, 
         if remote.slurm:
             by_target[name] = source_id(result.authority, endpoint_for(remote, name), account_for(remote),
                                         name, "scheduler")
+    # Version 1 lists an ambiguous source per alias, as before (contract
+    # :103-104), so its rows and records keep the aliases' own source ids.
+    listings = []
     for src in snapshot.sources:
-        by_target.update(dict.fromkeys(src.targets, src.source_id))
+        if src.ambiguous:
+            query = src.queries[0]
+            listings += [(src, sid, names, account_for(config.targets[names[0]]), query.state,
+                          query.reason, True) for sid, names in src.members]
+        else:
+            listings.append((src, src.source_id, src.targets, src.account, src.answered_state, src.reason, False))
+    for _, sid, names, _, _, _, _ in listings:
+        by_target.update(dict.fromkeys(names, sid))
+    # A narrowed request leaves some targets unqueried; a job one of them
+    # claims more specifically is not uniquely a queried target's (S1).
+    queried = {t for query in queries for t in query.targets}
+    unqueried = [n for n, remote in config.targets.items() if remote.slurm and n not in queried]
     complete = set()
     # Reconciliation uses ALL live rows of a source, before target narrowing.
     live = {}
-    for src in snapshot.sources:
-        sid, names = src.source_id, src.targets
+    for src, sid, names, account, state, reason, ambiguous in listings:
         if not set(names).intersection(selected):
             continue
-        result.source(sid, "scheduler", names, src.account)
+        result.source(sid, "scheduler", names, account)
         try:
-            if src.state not in ("complete", "partial"):
-                raise ObservationFailure(src.reason)
+            if state not in ("complete", "partial"):
+                raise ObservationFailure(reason)
             jobs = [a for a in snapshot.allocations if a.source is src]
-            if src.state == "partial":
-                result.error("PROBE_FAILED", sid)
+            if state == "partial":
+                result.error(reason or "PROBE_FAILED", sid)
             else:
                 complete.add(sid)
             live[sid] = {a.job_id for a in jobs}
-            result.coverage(sid, "scheduler", src.state, len(jobs))
-            if src.ambiguous and jobs:
+            result.coverage(sid, "scheduler", state, len(jobs))
+            # Contract :89 forbids deduplication across targets: only aliases
+            # sharing one query are ambiguous, never a lone target (M1).
+            if ambiguous and jobs:
                 result.error("IDENTITY_AMBIGUOUS", sid)
             pane_scripts = []
             pane_rows = {}
             for allocation in jobs:
                 budget.check()
-                job, winner, mirrors = allocation.job, allocation.winner, allocation.mirrors
+                job, mirrors = allocation.job, allocation.mirrors
+                found = match_target(job, config.targets, list(names) + unqueried)
+                winner = found if found in names else None
+                targets = [winner] if winner else list(names) + ([found] if found else [])
                 if winner and winner not in selected:
                     continue
                 if winner is None or len(mirrors) > 1:
                     result.error("IDENTITY_AMBIGUOUS", sid)
                 row = dict(key=dict(source_id=sid, kind="slurm", job_id=allocation.job_id,
-                                    socket=None, session_name=None), targets=list(allocation.targets),
+                                    socket=None, session_name=None), targets=targets,
                            mirror_candidates=list(mirrors), scheduler_state=job.state, node=job.node or None,
                            pane="not_probed" if fast else "unknown", record_keys=[])
                 data["sessions"].append(row)
@@ -555,7 +577,7 @@ def list_sessions(config, budget, *, target=None, fast=False, login_nodes=True, 
                     pane_rows[allocation.job_id] = (row, allocation)
                     allocation.pane = "unknown"  # asked; only an answer says more
             if pane_scripts:
-                remote = src.best.remote
+                remote = src.answering.remote
                 try:
                     panes = transport.run(remote, remote.gateway, "\n".join(pane_scripts))
                     seen = set()

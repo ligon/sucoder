@@ -11,7 +11,7 @@
           "LSMS_Library"
         ],
         "node": "n0074.savio4",
-        "scheduler": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
+        "scheduler": "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca",
         "start_epoch": 1796223377,
         "state": "RUNNING",
         "targets": [
@@ -24,8 +24,8 @@
           "LSMS_Library"
         ],
         "node": null,
-        "scheduler": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
-        "start_epoch": 1796342395,
+        "scheduler": "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca",
+        "start_epoch": null,
         "state": "PENDING",
         "targets": [
           "carleton-htc"
@@ -37,7 +37,7 @@
           "K-Aggregators"
         ],
         "node": "n0101.savio4",
-        "scheduler": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
+        "scheduler": "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca",
         "start_epoch": 1796299195,
         "state": "RUNNING",
         "targets": [
@@ -50,7 +50,7 @@
           "K-Aggregators"
         ],
         "node": "n0102.savio4",
-        "scheduler": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
+        "scheduler": "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca",
         "start_epoch": 1796335195,
         "state": "RUNNING",
         "targets": [
@@ -63,7 +63,7 @@
           "PriceRisk"
         ],
         "node": "n0201.savio3",
-        "scheduler": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
+        "scheduler": "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca",
         "start_epoch": 1796327995,
         "state": "RUNNING",
         "targets": [
@@ -76,7 +76,7 @@
           "Thesis"
         ],
         "node": "n0003.other",
-        "scheduler": "9c65e83d113e7325d503262ac723664a0e132143d94e38ee1583ec7963c1db09",
+        "scheduler": "64e3095ee29cd3238c680295643807c00a56003a9ea068faaff4e56ea63519e3",
         "start_epoch": 1796338797,
         "state": "RUNNING",
         "targets": [
@@ -91,14 +91,14 @@
         "count": 5,
         "reason": null,
         "scope": "scheduler",
-        "source_id": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
+        "source_id": "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca",
         "state": "complete"
       },
       {
         "count": 1,
         "reason": null,
         "scope": "scheduler",
-        "source_id": "9c65e83d113e7325d503262ac723664a0e132143d94e38ee1583ec7963c1db09",
+        "source_id": "64e3095ee29cd3238c680295643807c00a56003a9ea068faaff4e56ea63519e3",
         "state": "complete"
       },
       {
@@ -110,17 +110,18 @@
       }
     ],
     "scheduler_coverage": {
-      "74b54c279ce4438727bff95ee07284e43135b2f9d46b6766b9f18fc9d22a8799": "unknown",
-      "9c65e83d113e7325d503262ac723664a0e132143d94e38ee1583ec7963c1db09": "complete",
-      "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de": "complete"
+      "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca": "complete",
+      "64e3095ee29cd3238c680295643807c00a56003a9ea068faaff4e56ea63519e3": "complete",
+      "74b54c279ce4438727bff95ee07284e43135b2f9d46b6766b9f18fc9d22a8799": "unknown"
     },
     "sources": [
       {
         "cluster": "brc",
         "configuration_authority": "ligon@vantage",
         "discovery_account": "ligon",
+        "identity": "verified",
         "kind": "scheduler",
-        "source_id": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
+        "source_id": "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca",
         "targets": [
           "savio-node",
           "savio-htc",
@@ -132,8 +133,9 @@
         "cluster": "other",
         "configuration_authority": "ligon@vantage",
         "discovery_account": "ligon",
+        "identity": "verified",
         "kind": "scheduler",
-        "source_id": "9c65e83d113e7325d503262ac723664a0e132143d94e38ee1583ec7963c1db09",
+        "source_id": "64e3095ee29cd3238c680295643807c00a56003a9ea068faaff4e56ea63519e3",
         "targets": [
           "other-gpu"
         ],
@@ -143,6 +145,7 @@
         "cluster": null,
         "configuration_authority": "ligon@vantage",
         "discovery_account": null,
+        "identity": "unverified",
         "kind": "scheduler",
         "source_id": "74b54c279ce4438727bff95ee07284e43135b2f9d46b6766b9f18fc9d22a8799",
         "targets": [
@@ -169,11 +172,36 @@
       "pane_probe": null,
       "row_kind": "local",
       "scheduler": null,
+      "scheduler_identity": null,
       "session_id": "sucoder-local",
       "slurm_job_id": null,
       "source": "local",
       "state": "waiting",
       "target": "local",
+      "transcript_path": null
+    },
+    {
+      "at": 1796342370.0,
+      "classification": null,
+      "cwd": "/w",
+      "event": "Notification",
+      "harness": "claude",
+      "hook_binding": null,
+      "host": "ln002.brc.berkeley.edu",
+      "job_id": null,
+      "key": "Notes--savio",
+      "kind": "permission",
+      "message": "Claude needs your permission to use Edit",
+      "mirror": "Notes",
+      "pane_probe": null,
+      "row_kind": "login_node",
+      "scheduler": null,
+      "scheduler_identity": null,
+      "session_id": "notes",
+      "slurm_job_id": null,
+      "source": "brc",
+      "state": "waiting",
+      "target": "savio",
       "transcript_path": null
     },
     {
@@ -191,7 +219,8 @@
       "mirror": "PriceRisk",
       "pane_probe": null,
       "row_kind": "unmatched_hook",
-      "scheduler": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
+      "scheduler": "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca",
+      "scheduler_identity": "verified",
       "session_id": "price",
       "slurm_job_id": null,
       "source": "brc",
@@ -214,7 +243,8 @@
       "mirror": "CerealDemand",
       "pane_probe": null,
       "row_kind": "history",
-      "scheduler": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
+      "scheduler": "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca",
+      "scheduler_identity": "verified",
       "session_id": "cereal",
       "slurm_job_id": null,
       "source": "brc",
@@ -237,7 +267,8 @@
       "mirror": "LSMS_Library",
       "pane_probe": "not_probed",
       "row_kind": "slurm",
-      "scheduler": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
+      "scheduler": "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca",
+      "scheduler_identity": "verified",
       "session_id": "019a-lsms",
       "slurm_job_id": null,
       "source": "brc",
@@ -260,7 +291,8 @@
       "mirror": "K-Aggregators",
       "pane_probe": "not_probed",
       "row_kind": "slurm",
-      "scheduler": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
+      "scheduler": "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca",
+      "scheduler_identity": "verified",
       "session_id": null,
       "slurm_job_id": null,
       "source": "brc",
@@ -283,7 +315,8 @@
       "mirror": "K-Aggregators",
       "pane_probe": "not_probed",
       "row_kind": "slurm",
-      "scheduler": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
+      "scheduler": "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca",
+      "scheduler_identity": "verified",
       "session_id": "k-agg-2",
       "slurm_job_id": "42480002",
       "source": "brc",
@@ -306,7 +339,8 @@
       "mirror": "PriceRisk",
       "pane_probe": "not_probed",
       "row_kind": "slurm",
-      "scheduler": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
+      "scheduler": "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca",
+      "scheduler_identity": "verified",
       "session_id": null,
       "slurm_job_id": null,
       "source": "brc",
@@ -329,7 +363,8 @@
       "mirror": "Thesis",
       "pane_probe": "not_probed",
       "row_kind": "slurm",
-      "scheduler": "9c65e83d113e7325d503262ac723664a0e132143d94e38ee1583ec7963c1db09",
+      "scheduler": "64e3095ee29cd3238c680295643807c00a56003a9ea068faaff4e56ea63519e3",
+      "scheduler_identity": "verified",
       "session_id": "thesis",
       "slurm_job_id": "42473000",
       "source": "other.example",

@@ -5332,7 +5332,10 @@ def _collect_attention(config, *, local_only: bool, warm_only: bool, logger, deb
 
         capture = _attention_capture(config, warm_only=warm_only, logger=logger, debug_ssh=debug_ssh)
         errors.extend(inv.query_errors(capture))
-        cluster = inv.cluster_records(capture)
+        # A login-node target's records in a shared $HOME stay on the login
+        # path, exactly as before the inventory.
+        cluster, others = inv.split_records(capture)
+        statuses.extend(others)
         mirror_tokens = {name: _sanitize_session_token(name) for name in config.mirrors}
         _, schedulerless = group_targets_by_cluster(config.targets)
         for label in schedulerless:
@@ -5366,15 +5369,14 @@ def _collect_attention(config, *, local_only: bool, warm_only: bool, logger, deb
                 errors.append(f"{label}: running sessions not inspected (tmux exit {live_rc})")
             else:
                 live.extend(live_from_tmux(live_text, target=label, host=host, mirror_tokens=mirror_tokens))
-    # Newest record per key wins, as before; of equal copies the cluster's,
-    # listed first, since only it can be bound to an allocation.
-    queries = {id(status): query for query, status in cluster}
-    merged = merge_statuses([status for _, status in cluster] + statuses)
-    rows = mark_untracked([s for s in merged if id(s) not in queries], live)
+    # Newest record per key wins, as before, except that no other copy ever
+    # displaces a scheduler target's record the capture read (and may bind).
+    claimed = {status.key for _, status in cluster}
+    rows = mark_untracked(merge_statuses([s for s in statuses if s.key not in claimed]), live)
     for row in rows:
         row.row_kind = inv.LOCAL if row.source == "local" else inv.LOGIN_NODE
     if capture is not None:
-        rows += inv.attention_rows(capture, [(queries[id(s)], s) for s in merged if id(s) in queries])
+        rows += inv.attention_rows(capture, cluster)
         if inventory is not None:
             inventory.update(inv.inventory_payload(capture))
     # Compare actual event times to live processes before advancing a

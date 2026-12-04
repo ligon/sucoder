@@ -1,12 +1,15 @@
 {
   "about": [
     "A recorded inventory capture, rendered offline by tests/test_session_inventory.py:render_fixture.",
-    "Each *.out file is the raw stdout of inventory.capture_script(records=True) for one query host,",
-    "recorded against stand-in squeue, scontrol, id and date in the format checked on BRC 2026-12-04",
-    "(id -un ligon, ClusterName brc, job 42473000 on n0074.savio4 at elapsed 1-09:03:38, date 1796342395).",
+    "Each *.out file is the raw stdout of one query host's round trip, recorded against stand-in squeue,",
+    "scontrol, id, date and tmux in the format checked on BRC 2026-12-04 (id -un ligon, ClusterName brc,",
+    "job 42473000 on n0074.savio4 at elapsed 1-09:03:38, date 1796342395).  brc.out, hpc.brc.berkeley.edu.out",
+    "and other.example.out answer inventory.capture_script(records=True); brc.login.out answers the login",
+    "path's records_and_live_sh(LOGIN_SESSION_SH) for the login-node target savio.",
     "savio-node and savio-htc share the gateway brc and one ssh -G resolution, so one query;",
     "carleton-htc reaches the same Slurm through another gateway name, so a second query.",
-    "Both report (ligon, brc): one source with three targets, job 42473000 once.",
+    "Both report (ligon, brc, its two controllers): one source with three targets, job 42473000 once.",
+    "savio is a login-node target sharing the BRC $HOME: its record stays on the login path.",
     "other-gpu's cluster reuses job number 42473000; mendel.example does not answer.",
     "Regenerate attention.json and pair.json: python -m tests.test_session_inventory --regenerate"
   ],
@@ -19,9 +22,13 @@
     "PriceRisk",
     "CerealDemand",
     "Thesis",
-    "SuCoder"
+    "SuCoder",
+    "Notes"
   ],
   "targets": {
+    "savio": {
+      "gateway": "brc"
+    },
     "savio-node": {
       "gateway": "brc",
       "slurm": {
@@ -73,7 +80,8 @@
     "mendel.example": {
       "exit": 255,
       "stderr": "ssh: connect to host mendel.example port 22: Connection timed out"
-    }
+    },
+    "brc#login": "brc.login.out"
   },
   "local": "local"
 }

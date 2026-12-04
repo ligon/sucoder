@@ -3,6 +3,7 @@
     "capture_id": "fixture-2026-12-04",
     "rows": [
       {
+        "actionable_allocation": false,
         "classification": null,
         "hook_binding": null,
         "host": "vantage",
@@ -11,9 +12,24 @@
         "kind": "local",
         "pane_probe": null,
         "scheduler": null,
+        "scheduler_identity": null,
         "state": "waiting"
       },
       {
+        "actionable_allocation": false,
+        "classification": null,
+        "hook_binding": null,
+        "host": "ln002.brc.berkeley.edu",
+        "job_id": null,
+        "key": "Notes--savio",
+        "kind": "login_node",
+        "pane_probe": null,
+        "scheduler": null,
+        "scheduler_identity": null,
+        "state": "waiting"
+      },
+      {
+        "actionable_allocation": false,
         "classification": null,
         "hook_binding": "unmatched",
         "host": "n0200.savio3",
@@ -21,10 +37,12 @@
         "key": "PriceRisk--savio-htc",
         "kind": "unmatched_hook",
         "pane_probe": null,
-        "scheduler": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
+        "scheduler": "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca",
+        "scheduler_identity": "verified",
         "state": "idle"
       },
       {
+        "actionable_allocation": false,
         "classification": null,
         "hook_binding": "unmatched",
         "host": "n0225.savio4",
@@ -32,10 +50,12 @@
         "key": "CerealDemand--carleton-htc",
         "kind": "history",
         "pane_probe": null,
-        "scheduler": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
+        "scheduler": "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca",
+        "scheduler_identity": "verified",
         "state": "ended"
       },
       {
+        "actionable_allocation": true,
         "classification": "tracked",
         "hook_binding": "inferred",
         "host": "n0074.savio4",
@@ -43,10 +63,12 @@
         "key": "LSMS_Library--carleton-htc",
         "kind": "slurm",
         "pane_probe": "not_probed",
-        "scheduler": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
+        "scheduler": "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca",
+        "scheduler_identity": "verified",
         "state": "waiting"
       },
       {
+        "actionable_allocation": true,
         "classification": "probe_unknown",
         "hook_binding": "unmatched",
         "host": "n0101.savio4",
@@ -54,10 +76,12 @@
         "key": "K-Aggregators--carleton-htc",
         "kind": "slurm",
         "pane_probe": "not_probed",
-        "scheduler": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
+        "scheduler": "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca",
+        "scheduler_identity": "verified",
         "state": "untracked"
       },
       {
+        "actionable_allocation": true,
         "classification": "tracked",
         "hook_binding": "verified",
         "host": "n0102.savio4",
@@ -65,10 +89,12 @@
         "key": "K-Aggregators--carleton-htc",
         "kind": "slurm",
         "pane_probe": "not_probed",
-        "scheduler": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
+        "scheduler": "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca",
+        "scheduler_identity": "verified",
         "state": "waiting"
       },
       {
+        "actionable_allocation": true,
         "classification": "probe_unknown",
         "hook_binding": "unmatched",
         "host": "n0201.savio3",
@@ -76,10 +102,12 @@
         "key": "PriceRisk--savio-htc",
         "kind": "slurm",
         "pane_probe": "not_probed",
-        "scheduler": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
+        "scheduler": "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca",
+        "scheduler_identity": "verified",
         "state": "untracked"
       },
       {
+        "actionable_allocation": true,
         "classification": "tracked",
         "hook_binding": "verified",
         "host": "n0003.other",
@@ -87,14 +115,15 @@
         "key": "Thesis--other-gpu",
         "kind": "slurm",
         "pane_probe": "not_probed",
-        "scheduler": "9c65e83d113e7325d503262ac723664a0e132143d94e38ee1583ec7963c1db09",
+        "scheduler": "64e3095ee29cd3238c680295643807c00a56003a9ea068faaff4e56ea63519e3",
+        "scheduler_identity": "verified",
         "state": "working"
       }
     ],
     "scheduler_coverage": {
-      "74b54c279ce4438727bff95ee07284e43135b2f9d46b6766b9f18fc9d22a8799": "unknown",
-      "9c65e83d113e7325d503262ac723664a0e132143d94e38ee1583ec7963c1db09": "complete",
-      "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de": "complete"
+      "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca": "complete",
+      "64e3095ee29cd3238c680295643807c00a56003a9ea068faaff4e56ea63519e3": "complete",
+      "74b54c279ce4438727bff95ee07284e43135b2f9d46b6766b9f18fc9d22a8799": "unknown"
     }
   },
   "sessions": {
@@ -106,7 +135,7 @@
           "LSMS_Library"
         ],
         "node": "n0074.savio4",
-        "scheduler": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
+        "scheduler": "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca",
         "start_epoch": 1796223377,
         "state": "RUNNING",
         "targets": [
@@ -119,8 +148,8 @@
           "LSMS_Library"
         ],
         "node": null,
-        "scheduler": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
-        "start_epoch": 1796342395,
+        "scheduler": "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca",
+        "start_epoch": null,
         "state": "PENDING",
         "targets": [
           "carleton-htc"
@@ -132,7 +161,7 @@
           "K-Aggregators"
         ],
         "node": "n0101.savio4",
-        "scheduler": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
+        "scheduler": "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca",
         "start_epoch": 1796299195,
         "state": "RUNNING",
         "targets": [
@@ -145,7 +174,7 @@
           "K-Aggregators"
         ],
         "node": "n0102.savio4",
-        "scheduler": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
+        "scheduler": "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca",
         "start_epoch": 1796335195,
         "state": "RUNNING",
         "targets": [
@@ -158,7 +187,7 @@
           "PriceRisk"
         ],
         "node": "n0201.savio3",
-        "scheduler": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
+        "scheduler": "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca",
         "start_epoch": 1796327995,
         "state": "RUNNING",
         "targets": [
@@ -171,7 +200,7 @@
           "Thesis"
         ],
         "node": "n0003.other",
-        "scheduler": "9c65e83d113e7325d503262ac723664a0e132143d94e38ee1583ec7963c1db09",
+        "scheduler": "64e3095ee29cd3238c680295643807c00a56003a9ea068faaff4e56ea63519e3",
         "start_epoch": 1796338797,
         "state": "RUNNING",
         "targets": [
@@ -180,9 +209,9 @@
       }
     ],
     "scheduler_coverage": {
-      "74b54c279ce4438727bff95ee07284e43135b2f9d46b6766b9f18fc9d22a8799": "unknown",
-      "9c65e83d113e7325d503262ac723664a0e132143d94e38ee1583ec7963c1db09": "complete",
-      "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de": "complete"
+      "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca": "complete",
+      "64e3095ee29cd3238c680295643807c00a56003a9ea068faaff4e56ea63519e3": "complete",
+      "74b54c279ce4438727bff95ee07284e43135b2f9d46b6766b9f18fc9d22a8799": "unknown"
     }
   }
 }

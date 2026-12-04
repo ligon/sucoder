@@ -269,6 +269,7 @@ class Status:
     classification: Optional[str] = None  # tracked, untracked, agent_absent, probe_unknown
     hook_binding: Optional[str] = None   # verified, inferred, unmatched
     pane_probe: Optional[str] = None     # not_probed, verified_present, verified_absent, unknown
+    scheduler_identity: Optional[str] = None  # verified, unverified, ambiguous
 
     def age(self, now: float) -> Optional[float]:
         return None if self.at is None else max(0.0, now - self.at)
@@ -485,11 +486,14 @@ def synthesize_idle_waits(statuses: Iterable[Status], now: float,
     ``idle``, dated when the minute ran out -- the same request a Claude
     session would have raised, so ``notify_kinds`` and
     ``notify_after_minutes`` treat both alike.  Its ``(key, at)`` is stable
-    across passes, so it notifies once.
+    across passes, so it notifies once.  A record no running allocation
+    claims (row_kind unmatched_hook or history) is not promoted: its idle
+    may be weeks old (sucoder.inventory).
     """
     out = []
     for s in statuses:
         if (s.harness == CODEX and s.state == "idle" and s.event in ("Stop", "Interrupt")
+                and s.row_kind not in ("unmatched_hook", "history")
                 and s.at is not None and now - s.at >= after):
             s = Status(**{**s.as_dict(), "state": "waiting", "kind": "idle",
                           "at": s.at + after, "message": "Codex is waiting for your input"})
