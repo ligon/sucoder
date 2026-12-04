@@ -21,8 +21,7 @@ import yaml
 
 from .observation_process import Budget, Capture, ObservationFailure, capture
 from .session import RemoteSession
-from .sessions_report import (SQUEUE_FORMAT, SESSION_PANE_PROBE_SH,
-                              parse_squeue, parse_pane_status, match_target)
+from .sessions_report import SESSION_PANE_PROBE_SH, parse_pane_status
 from .mirror import _sanitize_session_token, confined_tmux_target
 
 VERSION = "1.0"
@@ -328,6 +327,19 @@ class Transport:
             opts += ["-i", str(remote.cert_file)]
         return opts, lock_key
 
+    def resolve(self, remote, host):
+        """``ssh -G`` under this transport's own options; local, never connects.
+
+        Targets resolving identically share one capture query
+        (sucoder.inventory).  ``None`` on failure keeps them apart.
+        """
+        try:
+            options, _ = self.options(remote, host)
+            reply = self.runner(["ssh", "-G", *options, "--", host], self.budget)
+        except ObservationFailure:
+            return None
+        return reply.stdout if reply.returncode == 0 and reply.stdout else None
+
     def run(self, remote, host, script):
         from .tunnel import session_lock
         options, key = self.options(remote, host)
@@ -450,7 +462,18 @@ def read_records(config, selected, result):
     return records
 
 
-def list_sessions(config, budget, *, target=None, fast=False, login_nodes=True, transport=None):
+def list_sessions(config, budget, *, target=None, fast=False, login_nodes=True, transport=None,
+                  resolver=None):
+    """Version 1.0 ``list_sessions`` from one inventory capture (issue 172).
+
+    Scheduler sources come from sucoder.inventory: aliases whose remote
+    reports the same user and Slurm cluster are one source, which is the
+    demonstrated equivalence the contract requires before merging (:89-90);
+    without that report each keeps today's source.  *resolver*
+    ``(remote, host) -> ssh -G text`` defaults to the transport's own.
+    """
+    from . import inventory
+
     result = Result("list_sessions", budget)
     selected = [target] if target else sorted(config.targets)
     data = dict(scope="configured_remote_targets", selected_targets=selected, sessions=[], records=[])
@@ -463,46 +486,58 @@ def list_sessions(config, budget, *, target=None, fast=False, login_nodes=True, 
         return result.finish()
     transport = transport or Transport(budget)
     records = read_records(config, selected, result)
-    groups = {}
+    resolve = resolver or getattr(transport, "resolve", None)
+
+    def run(query):
+        try:
+            return transport.run(query.remote, query.remote.gateway, inventory.capture_script())
+        except ObservationFailure as exc:
+            raise inventory.QueryFailed("timeout" if exc.code == "TIMEOUT" else "unavailable",
+                                        exc.code, exc.code) from None
+    queries = inventory.plan(config.targets, result.authority,
+                             resolve and (lambda name, remote: resolve(remote, remote.gateway)),
+                             selected=selected)
+    snapshot = inventory.take(queries, run, targets=config.targets, mirrors=list(config.mirrors),
+                              authority=result.authority, legacy_text=True)
     by_target = {}
     for name, remote in config.targets.items():
-        if not remote.slurm:
-            continue
-        sid = source_id(result.authority, endpoint_for(remote, name), account_for(remote), name, "scheduler")
-        groups.setdefault(sid, []).append(name)
-        by_target[name] = sid
+        if remote.slurm:
+            by_target[name] = source_id(result.authority, endpoint_for(remote, name), account_for(remote),
+                                        name, "scheduler")
+    for src in snapshot.sources:
+        by_target.update(dict.fromkeys(src.targets, src.source_id))
     complete = set()
     # Reconciliation uses ALL live rows of a source, before target narrowing.
     live = {}
-    for sid, names in groups.items():
+    for src in snapshot.sources:
+        sid, names = src.source_id, src.targets
         if not set(names).intersection(selected):
             continue
-        remote = config.targets[names[0]]
-        result.source(sid, "scheduler", names, account_for(remote))
+        result.source(sid, "scheduler", names, src.account)
         try:
-            output = transport.run(remote, remote.gateway,
-                                   "squeue --me --noheader -o " + shlex.quote(SQUEUE_FORMAT))
-            jobs, bad = parse_squeue(output)
-            if bad:
+            if src.state not in ("complete", "partial"):
+                raise ObservationFailure(src.reason)
+            jobs = [a for a in snapshot.allocations if a.source is src]
+            if src.state == "partial":
                 result.error("PROBE_FAILED", sid)
             else:
                 complete.add(sid)
-            live[sid] = {str(j.job_id) for j in jobs}
-            result.coverage(sid, "scheduler", "partial" if bad else "complete", len(jobs))
+            live[sid] = {a.job_id for a in jobs}
+            result.coverage(sid, "scheduler", src.state, len(jobs))
+            if src.ambiguous and jobs:
+                result.error("IDENTITY_AMBIGUOUS", sid)
             pane_scripts = []
             pane_rows = {}
-            for job in jobs:
+            for allocation in jobs:
                 budget.check()
-                winner = match_target(job, config.targets, names)
+                job, winner, mirrors = allocation.job, allocation.winner, allocation.mirrors
                 if winner and winner not in selected:
                     continue
-                targets = [winner] if winner else list(names)
-                mirrors = [m for m in config.mirrors if _sanitize_session_token(m) == job.token]
                 if winner is None or len(mirrors) > 1:
                     result.error("IDENTITY_AMBIGUOUS", sid)
-                row = dict(key=dict(source_id=sid, kind="slurm", job_id=str(job.job_id),
-                                    socket=None, session_name=None), targets=targets,
-                           mirror_candidates=mirrors, scheduler_state=job.state, node=job.node or None,
+                row = dict(key=dict(source_id=sid, kind="slurm", job_id=allocation.job_id,
+                                    socket=None, session_name=None), targets=list(allocation.targets),
+                           mirror_candidates=list(mirrors), scheduler_state=job.state, node=job.node or None,
                            pane="not_probed" if fast else "unknown", record_keys=[])
                 data["sessions"].append(row)
                 if len(data["sessions"]) > 500:
@@ -517,8 +552,9 @@ def list_sessions(config, budget, *, target=None, fast=False, login_nodes=True, 
                     # Slurm jobs; never SSH to a scheduler nodelist.
                     script = "TMPDIR=/tmp srun --jobid=" + str(job.job_id) + " --overlap --quiet --chdir=/tmp " + script
                     pane_scripts.append("printf '%s\\t' " + shlex.quote(str(job.job_id)) + "; " + script + "; printf '\\n'")
-                    pane_rows[str(job.job_id)] = row
+                    pane_rows[allocation.job_id] = (row, allocation)
             if pane_scripts:
+                remote = src.best.remote
                 try:
                     panes = transport.run(remote, remote.gateway, "\n".join(pane_scripts))
                     seen = set()
@@ -530,7 +566,7 @@ def list_sessions(config, budget, *, target=None, fast=False, login_nodes=True, 
                             result.error("PROBE_FAILED", sid)
                             continue
                         seen.add(number)
-                        pane_rows[number]["pane"] = pane_class(status)
+                        pane_rows[number][0]["pane"] = pane_rows[number][1].pane = pane_class(status)
                 except ObservationFailure as exc:
                     result.error(exc.code, sid)
             unknown = sum(r["pane"] == "unknown" for r in data["sessions"] if r["key"]["source_id"] == sid)
