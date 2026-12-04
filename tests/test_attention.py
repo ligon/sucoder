@@ -729,6 +729,10 @@ def test_a_cluster_job_without_a_record_is_collected_as_untracked(tmp_path, monk
                                                                    expect_state, expect_error):
     monkeypatch.setenv(att.DIR_ENV, str(tmp_path / "none"))
     _fake_bin(tmp_path / "bin", "squeue", squeue_body)
+    # Issue 172: one round trip needs identical ssh -G resolution, and one
+    # source needs the remote to report its Slurm cluster.
+    _fake_bin(tmp_path / "bin", "scontrol", "echo 'ClusterName             = hpc'\n")
+    monkeypatch.setattr(cli, "_ssh_resolution", lambda remote, host, debug: "host hpc.example\n")
     hosts = []
 
     def run_there(control, host, script, **kw):

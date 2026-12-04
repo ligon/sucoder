@@ -5232,13 +5232,16 @@ def attention(
     logger = setup_logger("sucoder.attention", config.log_dir, verbose)
     debug_ssh = _get_debug_ssh(ctx)
     if not watch:
+        inventory: Dict[str, Any] = {}
         statuses, errors = _collect_attention(
             config, local_only=local_only, warm_only=False, logger=logger, debug_ssh=debug_ssh,
+            inventory=inventory,
         )
         now = _time.time()
-        _write_attention_cache(cache_path, cache_payload(statuses, errors=errors, now=now))
+        payload = cache_payload(statuses, errors=errors, now=now, inventory=inventory or None)
+        _write_attention_cache(cache_path, payload)
         if json_output:
-            typer.echo(json.dumps(cache_payload(statuses, errors=errors, now=now), indent=2))
+            typer.echo(json.dumps(payload, indent=2))
         else:
             typer.echo(render_table(statuses, now))
         for line in errors:
@@ -5287,22 +5290,23 @@ def _attention_local_dir(config) -> Path:
     return home / RECORD_DIR
 
 
-def _collect_attention(config, *, local_only: bool, warm_only: bool, logger, debug_ssh):
+def _collect_attention(config, *, local_only: bool, warm_only: bool, logger, debug_ssh, inventory=None):
     """``(statuses, errors)`` from this host and, unless *local_only*, each cluster.
 
-    One read per cluster: targets sharing a scheduler share ``$HOME`` and so
-    one record directory (``group_targets_by_cluster``).  *warm_only* uses
-    existing connections and never authenticates, for the unattended watcher.
+    The clusters come from one capture (sucoder.inventory, issue 172): one
+    round trip per query group, whose targets share an ``ssh -G``
+    resolution, returns squeue, the remote's user and Slurm cluster and the
+    hook records.  Each running allocation is one row, with its scheduler
+    source, job ID, classification and hook binding.  *inventory*, a dict,
+    receives the capture's sessions view for the cache and ``--json``.
+    *warm_only* uses existing connections and never authenticates, for the
+    unattended watcher.
     """
+    from . import inventory as inv
     from .attention import (
         RECORD_SUFFIX, mark_untracked, merge_statuses, parse_listing, parse_record,
         synthesize_idle_waits,
     )
-
-    def finish(found):
-        # Compare actual event times to live processes before advancing a
-        # Codex Stop timestamp for the synthesized idle wait.
-        return synthesize_idle_waits(mark_untracked(merge_statuses(found), live), time.time())
     from .sessions_report import group_targets_by_cluster, login_hosts_for
 
     statuses = []
@@ -5320,60 +5324,114 @@ def _collect_attention(config, *, local_only: bool, warm_only: bool, logger, deb
             statuses.append(parse_record(path.name[: -len(RECORD_SUFFIX)], text, source="local"))
     except OSError as exc:
         errors.append(f"local: could not list {local_dir} ({exc.strerror})")
-    if local_only or not config.targets:
-        return finish(statuses), errors
+    capture = None
+    cluster: list = []
+    if not local_only and config.targets:
+        from .attention import live_from_tmux, records_and_live_sh, split_records_and_live
+        from .sessions_report import LOGIN_SESSION_SH
 
-    from .attention import live_from_squeue, live_from_tmux, records_and_live_sh, split_records_and_live
-    from .sessions_report import LOGIN_SESSION_SH, SQUEUE_FORMAT
+        capture = _attention_capture(config, warm_only=warm_only, logger=logger, debug_ssh=debug_ssh)
+        errors.extend(inv.query_errors(capture))
+        cluster = inv.cluster_records(capture)
+        mirror_tokens = {name: _sanitize_session_token(name) for name in config.mirrors}
+        _, schedulerless = group_targets_by_cluster(config.targets)
+        for label in schedulerless:
+            remote = config.targets[label]
+            hosts = login_hosts_for(label, remote, {})
+            host = (hosts[0] if hosts else "") or getattr(remote, "gateway", None) or ""
+            if not host:
+                continue
+            # The records and the host's tmux, in one round trip: running
+            # sessions with no record are shown as untracked.
+            script = records_and_live_sh(LOGIN_SESSION_SH)
+            try:
+                control = _control_for_host(remote, host, debug_ssh)
+                if warm_only:
+                    result = _run_remote_capture(control, host, script, debug=debug_ssh)
+                else:
+                    result = _capture_over_tunnel(control, host, script,
+                                                  logger=logger, config=config, debug=debug_ssh)
+            except Exception as exc:  # noqa: BLE001 -- one host must not sink the rest
+                errors.append(f"{label}: not inspected ({exc})")
+                continue
+            if result.returncode != 0:
+                detail = (result.stderr or "").strip().splitlines()[-1:] or ["(no output)"]
+                errors.append(f"{label}: not inspected (exit {result.returncode}: {detail[0]})")
+                continue
+            records, live_text, live_rc = split_records_and_live(result.stdout)
+            statuses.extend(parse_listing(records, source=label))
+            if live_text is None:
+                errors.append(f"{label}: running sessions not inspected (tmux did not answer)")
+            elif live_rc != 0:
+                errors.append(f"{label}: running sessions not inspected (tmux exit {live_rc})")
+            else:
+                live.extend(live_from_tmux(live_text, target=label, host=host, mirror_tokens=mirror_tokens))
+    # Newest record per key wins, as before; of equal copies the cluster's,
+    # listed first, since only it can be bound to an allocation.
+    queries = {id(status): query for query, status in cluster}
+    merged = merge_statuses([status for _, status in cluster] + statuses)
+    rows = mark_untracked([s for s in merged if id(s) not in queries], live)
+    for row in rows:
+        row.row_kind = inv.LOCAL if row.source == "local" else inv.LOGIN_NODE
+    if capture is not None:
+        rows += inv.attention_rows(capture, [(queries[id(s)], s) for s in merged if id(s) in queries])
+        if inventory is not None:
+            inventory.update(inv.inventory_payload(capture))
+    # Compare actual event times to live processes before advancing a
+    # Codex Stop timestamp for the synthesized idle wait.
+    return synthesize_idle_waits(rows, time.time()), errors
 
-    mirror_tokens = {name: _sanitize_session_token(name) for name in config.mirrors}
-    squeue = f"squeue --me --noheader -o {shlex.quote(SQUEUE_FORMAT)}"
-    clusters, schedulerless = group_targets_by_cluster(config.targets)
-    # (label, remote, host, candidate targets, scheduler?)
-    plan: List[Tuple[str, Any, str, List[str], bool]] = []
-    for cluster, names in clusters.items():
-        plan.append((cluster, config.targets[names[0]], _cluster_query_host(names) or "", names, True))
-    for name in schedulerless:
-        remote = config.targets[name]
-        hosts = login_hosts_for(name, remote, {})
-        if hosts:
-            plan.append((name, remote, hosts[0], [name], False))
-    for label, remote, host, names, scheduled in plan:
-        host = host or getattr(remote, "gateway", None) or ""
-        if not host:
-            continue
-        # The records and what is running, in one round trip: running
-        # sessions with no record are shown as untracked.
-        script = records_and_live_sh(squeue if scheduled else LOGIN_SESSION_SH)
+
+def _attention_capture(config, *, warm_only: bool, logger, debug_ssh):
+    """The scheduler half of ``attention``: one inventory capture.
+
+    The runner keeps attention's transports: the warm mux alone for the
+    watcher, the interactive tunnel for a listing.  A query prefers a login
+    node a session already pins (``_cluster_query_host``).
+    """
+    from . import inventory as inv
+    from .observations import identity
+
+    script = inv.capture_script(records=True)
+
+    def run(query):
+        host = _cluster_query_host(query.targets) or getattr(query.remote, "gateway", None) or ""
         try:
-            control = _control_for_host(remote, host, debug_ssh)
+            control = _control_for_host(query.remote, host, debug_ssh)
             if warm_only:
                 result = _run_remote_capture(control, host, script, debug=debug_ssh)
             else:
                 result = _capture_over_tunnel(control, host, script,
                                               logger=logger, config=config, debug=debug_ssh)
         except Exception as exc:  # noqa: BLE001 -- one cluster must not sink the rest
-            errors.append(f"{label}: not inspected ({exc})")
-            continue
+            raise inv.QueryFailed("unavailable", "ROUTE_UNAVAILABLE", f"not inspected ({exc})") from None
         if result.returncode != 0:
             detail = (result.stderr or "").strip().splitlines()[-1:] or ["(no output)"]
-            errors.append(f"{label}: not inspected (exit {result.returncode}: {detail[0]})")
-            continue
-        records, live_text, live_rc = split_records_and_live(result.stdout)
-        statuses.extend(parse_listing(records, source=label))
-        what = "squeue" if scheduled else "tmux"
-        if live_text is None:
-            errors.append(f"{label}: running sessions not inspected ({what} did not answer)")
-        elif live_rc != 0:
-            errors.append(f"{label}: running sessions not inspected ({what} exit {live_rc})")
-        elif scheduled:
-            found, bad = live_from_squeue(live_text, label=label, targets=config.targets,
-                                          candidates=names, mirror_tokens=mirror_tokens)
-            live.extend(found)
-            errors.extend(f"{label}: could not parse squeue row: {line}" for line in bad)
-        else:
-            live.extend(live_from_tmux(live_text, target=label, host=host, mirror_tokens=mirror_tokens))
-    return finish(statuses), errors
+            timeout = result.returncode == 124
+            raise inv.QueryFailed("timeout" if timeout else "unavailable", "TIMEOUT" if timeout else "PROBE_FAILED",
+                                  f"not inspected (exit {result.returncode}: {detail[0]})")
+        return result.stdout
+
+    authority = identity()["configuration_authority"]
+    queries = inv.plan(config.targets, authority,
+                       lambda name, remote: _ssh_resolution(remote, remote.gateway, debug_ssh))
+    return inv.take(queries, run, targets=config.targets, mirrors=list(config.mirrors), authority=authority)
+
+
+def _ssh_resolution(remote, host: str, debug_ssh: bool) -> Optional[str]:
+    """``ssh -G`` for *host* as attention reaches it; evaluates config, never connects.
+
+    Targets whose output is identical share one capture query; ``None``
+    (resolution failed) keeps a target apart.
+    """
+    try:
+        control = _control_for_host(remote, host, debug_ssh)
+        result = subprocess.run(["ssh", "-G", *control.ssh_options(with_fallback=True), "--", host],
+                                capture_output=True, text=True, timeout=10, check=False,
+                                stdin=subprocess.DEVNULL)
+    except Exception:  # noqa: BLE001 -- unresolved stays apart
+        return None
+    return result.stdout if result.returncode == 0 and result.stdout else None
 
 
 def _attention_local_live(config, logger) -> list:
@@ -5473,11 +5531,13 @@ def _attention_watch(config, interval: int, cache_path: Path, *, local_only: boo
     notified = None
     try:
         while True:
+            inventory: Dict[str, Any] = {}
             statuses, errors = _collect_attention(
                 config, local_only=local_only, warm_only=True, logger=logger, debug_ssh=debug_ssh,
+                inventory=inventory,
             )
             now = _time.time()
-            payload = cache_payload(statuses, errors=errors, now=now)
+            payload = cache_payload(statuses, errors=errors, now=now, inventory=inventory or None)
             _write_attention_cache(cache_path, payload)
             if notified is None:
                 notified = waiting_requests(statuses)
