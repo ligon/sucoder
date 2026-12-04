@@ -91,8 +91,9 @@ Alias endpoints may remain separate until equivalence is demonstrated; no DNS or
 Verified remote identity is the demonstrated equivalence (issue 172): when a scheduler query's own round trip reports the remote account (=id -un=) and Slurm cluster name (=scontrol show config=), every alias reporting the same identity is one scheduler source.
 The identity includes the ordered =SlurmctldHost= list when =scontrol= reports one, so two clusters sharing a name and login stay apart.
 Its tuple puts ={"slurm_cluster": <name>}= (with ="slurmctld_hosts": [...]= when reported) in the endpoint position and the reported account in the account position, and its discovery account is that account.
-Without that report the rules above apply unchanged: a lone target or a configured account is listed as before.
-Identical =ssh -G= resolution lets aliases share one query; it is not equivalence and merges no source, and when aliases with no reported identity share one query, each keeps its own source and their jobs carry =IDENTITY_AMBIGUOUS=.
+Controllers are =SlurmctldHost=, or =ControlMachine= before Slurm 18.08.
+Without that report the response is exactly what it was before the identity existed, for the same scheduler answers, with or without target narrowing (invariant I-v1): identical =ssh -G= resolution lets aliases share one query, which only lowers the call count; it is not equivalence and merges no source.
+A verified source's row whose job also fits a configured target that no verified source holds (its query failed or was narrowed away) keeps that target among its candidates and carries =IDENTITY_AMBIGUOUS=.
 The same job ID under two reported cluster names is two allocations.
 A verified source's ID differs from its aliases' unverified IDs, so source IDs can change between observations when the identity cannot be read; they were never durable.
 This changes no field, enum or capability, so the response stays version 1.0.

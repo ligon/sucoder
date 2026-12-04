@@ -179,13 +179,21 @@ The cluster check does not probe panes, so a job whose agent has exited (its pan
 *** One capture: allocations, bindings and history
 
 The cluster half of the listing, the watcher's cache and =--json= come from one capture (=sucoder/inventory.py=, issue 172), the same one =sessions --json= renders, so a running allocation has one identity, =(scheduler source, job ID)=, in both.
-Per query group the round trip runs =squeue= in the capture's own format (=SQUEUE_FORMAT= plus =%M=, elapsed), then prints the remote's =id -un=, its =ClusterName= and =SlurmctldHost= list from =scontrol show config= (under =timeout 5=, so a hung controller costs only the identity) and =date +%s=, then the records.
-Targets share a query when =ssh -G= resolves them identically, and share a scheduler source when their remote reports the same user, cluster name and controllers; otherwise each keeps its own, as the observation contract requires.
-Aliases sharing a query without that report are one =ambiguous= source here: each job one row, under its best-matching target or the query's gateway name, and coverage never better than =partial=.
+Per query group the round trip runs =squeue= in the capture's own format (=SQUEUE_FORMAT= plus =%M=, elapsed), then prints the remote's =id -un=, its =ClusterName= and controllers (=SlurmctldHost=, or =ControlMachine= before Slurm 18.08) from =scontrol show config= (under =timeout 5=, so a hung controller costs only the identity) and =date +%s=, then the records.
+Targets share a query when =ssh -G= resolves them identically, and share a scheduler source when their remote reports the same user, cluster name and controllers.
 A merged source's coverage is the worst of its queries'.
+A verified source's job that also fits a target no verified source holds keeps that target among its candidates.
 Source IDs are observation-scoped: a verified source's ID differs from its aliases' unverified IDs, so it can change between observations when the identity cannot be read.
 The watcher still uses warm connections only and the listing may still authenticate: each passes its own runner.
-A record whose target is not a scheduler target (a login-node target sharing that =$HOME=) is left to the login path as before, and no login-path copy displaces a scheduler target's record the capture read.
+
+While the identity is unverified two invariants hold (tests state them):
+- I-v1 :: =sessions --json= is exactly what it was for the same =squeue= answers, with or without =--target=; a shared query only lowers the call count.
+- I-display :: the table, tmux line and notifications are what they were.
+  Unverified answers are grouped by gateway, as before: each job is matched among all the gateway's scheduler targets and filed under its winner or the gateway.
+  The uncertainty shows only in the inventory: =scheduler_identity= =unverified= or =ambiguous= (several pre-inventory sources on the gateway), and coverage =partial= with =IDENTITY_AMBIGUOUS= when it is ambiguous, or has no configured account while other scheduler sources are configured.
+
+A record whose target is not a scheduler target (a login-node target sharing that =$HOME=) is left to the login path as before, and no login-path copy displaces a scheduler target's record the capture read; a scheduler target's record seen only through the login path, the capture having failed, is =unmatched_hook=.
+Record keys resolve against the configured mirror and target names, as =read_records= resolves session files.
 
 Records bind within their own scheduler source, whose =$HOME= they were read from:
 
@@ -195,16 +203,19 @@ Records bind within their own scheduler source, whose =$HOME= they were read fro
   The host check rests on =hostname= inside a Savio job equalling =squeue='s =%N= (=n0074.savio4= both, checked 2026-12-04); the start is the remote clock minus the elapsed time, read after =squeue= so it is no earlier than the true start on the login node's clock.
   The record is stamped by the compute node's clock, so skew between the two can leave a record of a job's first seconds unmatched, never bind one written before the job.
   A pending job has no node and never binds.
-- unmatched :: otherwise.
+- unmatched :: otherwise; it keeps its recorded state.
 
 A bound allocation is =tracked=.
 An unbound one is =probe_unknown= unless a completed pane probe decided it (=untracked= if it found an agent, =agent_absent= only if it found none); the listing and the watcher run no probe.
-An unbound record is =history= only when its source's coverage is complete, no job of its mirror is there at all (under any target, in any state =squeue= lists, pending included), and the job it names, if any, is gone: it reads =ended=, never notifies, and is not an allocation.
-That closes the audit's CerealDemand case, an idle record from a job ended weeks before, without hiding a live agent whose job =match_target= filed under a sibling target.
-Otherwise it is =unmatched_hook=.
-Under complete coverage it keeps its recorded state, but a Codex =Stop= is never promoted to waiting, since its idle may be weeks old; under incomplete coverage it shows =unknown= and never notifies.
+An unbound record is =history= only when its source's coverage is complete, no non-pending job of its mirror that its target could hold is running (every field the target pins equals the job's, so a job =match_target= filed under a sibling still counts), and the job it names, if any, is not running: it reads =ended=, never notifies, and is not an allocation.
+That closes the audit's CerealDemand case, an idle record from a job ended weeks before, and a queued job of the same mirror does not revive it.
+A Codex idle record is promoted to a waiting request only when it postdates the start of such a job (start unknown allows it).
+Under incomplete coverage an unresolved record keeps its recorded state, so a genuine prompt still waits and notifies, but it is never tracked, history or promoted (charter "Stale hooks", amended 2026-12-04).
 A record bound to a job whose agent ended has classification =tracked= and display state =untracked=.
-Each row carries =row_kind= (=slurm=, =local=, =login_node=, =unmatched_hook=, =history=), =scheduler=, =scheduler_identity= (=verified=, =unverified=, =ambiguous=), =job_id=, =classification=, =hook_binding= and =pane_probe=, and the cache's =inventory= object carries the capture ID, sources, per-source coverage (=complete=, =partial=, =unknown=, with fixed reason codes) and allocations.
+
+The display shows the rows attention showed before the inventory (=mark_untracked=): a job with no bound record is left out when another live record sits under one of its candidate keys, an ended record gives way to its job, and one untracked row stands per key.
+Those rows stay in =--json= and the cache with =shown= false, so the inventory counts every running allocation.
+Each row carries =row_kind= (=slurm=, =local=, =login_node=, =unmatched_hook=, =history=), =scheduler=, =scheduler_identity= (=verified=, =unverified=, =ambiguous=), =job_id=, =classification=, =hook_binding=, =pane_probe= and =shown=, and the cache's =inventory= object carries the capture ID, sources, per-source coverage (=complete=, =partial=, =unknown=, with fixed reason codes) and allocations.
 Old caches still load.
 
 Four modes:
