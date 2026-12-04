@@ -1033,6 +1033,7 @@ Parsing errors before dispatch may have only stderr; interrupted requests need n
 Read =sources=, =coverage=, =errors= and =truncated= before interpreting the rows.
 Fast mode skips login and pane probes; it does not establish their absence.
 Job IDs are scoped by source and account, and session keys identify only this observation.
+Aliases whose remote reports the same user and Slurm cluster are one source; see [[*Session inventory][Session inventory]].
 Uninspected records remain unknown; mixed replacement holders are never reported as wholly absent.
 
 The JSON route uses one monotonic budget (context 1-30 seconds, sessions 1-45), bounded output and owned subprocess cleanup.
@@ -1223,6 +1224,51 @@ run as the relay's user (=sucoder relay attention=), like =sessions=;
 =--watch= and =--cache= are refused there.  A coordinator agent that
 triages waiting sessions and suggests replies: =examples/coordinator/=.
 Design and open items: [[file:docs/attention.org][docs/attention.org]].
+
+*** Session inventory
+
+=sessions --json= and =attention= build their cluster view from one capture (=sucoder/inventory.py=, issue 172), so each running allocation has one identity in both.
+Per query the capture makes one round trip: =squeue --me=, then the remote's =id -un=, its Slurm =ClusterName= (from =scontrol show config=) and its clock, and for =attention= the hook records.
+Each command keeps its own connections: =sessions --json= its bounded BatchMode SSH, an =attention= listing its tunnel, which may authenticate, and the watcher its warm connections only.
+
+*Scheduler identity.*
+- Targets whose =ssh -G= resolution is identical share one query; that saves a round trip and merges nothing.
+- A query whose remote reports its user and cluster belongs to the scheduler source that pair names.
+  Aliases reporting the same pair are one source, so a job is listed once however many targets reach it, and the same job number on two clusters is two allocations.
+- Without that report (a failed query, no =scontrol=) nothing is merged: each alias keeps its own source with the account unknown, and its jobs carry =IDENTITY_AMBIGUOUS=.
+  A configured =remote_user= still groups targets as before.
+
+*Hook binding.*
+New hook commands write =$SLURM_JOB_ID=, empty outside a job, as a fifth header field; older records still parse.
+A record binds to a running allocation of its own scheduler source:
+- verified :: its job ID is the allocation's.
+- inferred :: it has no job ID, exactly one running job of its mirror and target is on the host it names, and it was written at or after that job's start (the remote clock minus =squeue='s elapsed time).
+- unmatched :: otherwise.
+  Under complete coverage a record whose job is gone, or with no running job of its mirror and target, is history: it reads =ended= and never notifies.
+  Under incomplete coverage it keeps its last state, unresolved, since its job may still run.
+Only confined (=sbatch=) launches see =$SLURM_JOB_ID=; unconfined launches and older records rely on the inferred rule.
+With one record file per mirror and target, at most one of two concurrent jobs on that pair can be bound.
+
+*Classifications.*
+Each =RUNNING= allocation is exactly one =attention= row, =row_kind= =slurm=, with its =scheduler= source, =job_id=, =hook_binding= and =classification=:
+- tracked :: a record is bound to it, verified or inferred.
+- untracked :: no record, and a completed pane probe found an agent.
+- agent_absent :: no record, and a completed pane probe found only a shell.
+- probe_unknown :: no record and no completed probe; a failed or skipped probe never says absent.
+=attention= runs no pane probe, so there an unbound allocation is =probe_unknown=, displayed as =untracked= as before.
+Other rows are =local=, =login_node=, =unmatched_hook= or =history= and name no allocation.
+
+*No new wire version.*
+=sessions --json= stays schema 1.0 under the unchanged closed schema, and the relay's capability answer is unchanged: merging aliases with a verified identity is the equivalence the contract already allows.
+=attention --json= and the watcher's cache, still version 1, add an =inventory= object (capture ID, sources, =scheduler_coverage= of =complete=, =partial= or =unknown=, and allocations) and the row fields above.
+The row's kind is =row_kind=, since =kind= already names a request's kind.
+=python -m sucoder.inventory ATTENTION.json= prints both views in the shape Coordinator's =coordinator_inventory_check.py= reads; =tests/inventory-fixture/= is a recorded capture rendered both ways.
+
+*One-time Codex hook re-review.*
+Writing the job ID changed the Codex hook command, so Codex treats all eight SuCoder hooks as new.
+On each account's Codex home (vantage's agent account, your Savio account) the next interactive hooked launch shows "Hooks need review" once more; choose "Trust all and continue".
+Until then, Codex launches without a TUI (=codex_remote_control: server=) run without attention hooks, and their sessions show as untracked.
+Claude's hooks need nothing: they are passed afresh on every launch.
 
 *** Listing and retiring WIP snapshots
 
