@@ -145,9 +145,11 @@ def hook_shell_command(key: Optional[str], *, event: Optional[str] = None,
                        harness: str = CLAUDE) -> str:
     """The shell command a hook runs: payload on stdin -> record.
 
-    Writes a header line (format, epoch seconds, host, harness) and then the
-    payload to a temporary file beside the record and renames it into place,
-    so a reader never sees a torn record.  ``$SUCODER_ATTENTION_DIR``
+    Writes a header line (format, epoch seconds, host, harness, Slurm job)
+    and then the payload to a temporary file beside the record and renames
+    it into place, so a reader never sees a torn record.  The job field is
+    ``$SLURM_JOB_ID`` when it is all digits, else empty: it binds the record
+    to its allocation exactly (sucoder.inventory).  ``$SUCODER_ATTENTION_DIR``
     overrides the directory (tests; unusual homes).
 
     With *key* ``None`` the key is read from ``$SUCODER_ATTENTION_KEY`` at
@@ -172,9 +174,12 @@ def hook_shell_command(key: Optional[str], *, event: Optional[str] = None,
         body = f"cat >/dev/null; printf '{{\"hook_event_name\":\"{event}\"{extra}}}'"
     else:
         body = f"head -c {MAX_RECORD_BYTES}"
-    stamp = f'"%s\\t%s\\t%s\\t%s\\n" {RECORD_HEADER} "$(date +%s)" "$(hostname)" {harness}'
+    stamp = f'"%s\\t%s\\t%s\\t%s\\t%s\\n" {RECORD_HEADER} "$(date +%s)" "$(hostname)" {harness} "$j"'
     return (
         guard
+        # The local_tier guard: only an all-digit id is a job (ledger
+        # session-inventory, hook binding); anything else writes empty.
+        + 'case "${SLURM_JOB_ID:-}" in ""|*[!0-9]*) j="";; *) j="$SLURM_JOB_ID";; esac; '
         + f'd="${{{DIR_ENV}:-$HOME/{RECORD_DIR}}}"; '
         'mkdir -p "$d" 2>/dev/null || exit 0; '
         f't="$d/.{name}.$$"; '
@@ -221,7 +226,8 @@ def codex_overrides() -> List[str]:
     Identical for every launch -- the key comes from ``$SUCODER_ATTENTION_KEY``
     -- because Codex trusts a ``-c`` hook by a hash of its definition: one
     review per account, not one per mirror.  Changing anything here (the
-    command, a matcher, a timeout) asks every account to review again.
+    command, a matcher, a timeout) asks every account to review again; the
+    header's Slurm job field did, once (README, "Session inventory").
     """
     args: List[str] = []
     for event in CODEX_EVENTS:
@@ -254,6 +260,7 @@ class Status:
     transcript_path: Optional[str] = None
     source: str = "local"
     harness: Optional[str] = None
+    slurm_job_id: Optional[str] = None   # the header's fifth field, when the hook ran in a job
 
     def age(self, now: float) -> Optional[float]:
         return None if self.at is None else max(0.0, now - self.at)
@@ -277,6 +284,8 @@ def parse_record(key: str, text: str, *, source: str = "local") -> Status:
     status.host = fields[2].strip() or None
     harness = fields[3].strip() if len(fields) > 3 else ""
     status.harness = harness if harness in (CLAUDE, CODEX) else CLAUDE
+    job = fields[4].strip() if len(fields) > 4 else ""
+    status.slurm_job_id = job if job.isascii() and job.isdigit() else None
     try:
         payload = json.loads(body) if body.strip() else {}
     except ValueError:
