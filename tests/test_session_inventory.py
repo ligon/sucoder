@@ -320,24 +320,36 @@ def test_transport_resolve_is_local_ssh_g_with_its_own_options():
     assert observations.Transport(Budget(3), lambda *a, **k: Capture(255, "")).resolve(target("x"), "brc") is None
 
 
+def _v1(value):
+    """A v1 response without its observation-specific fields, for comparison."""
+    return dict(status=value["status"], sources=[(s["source_id"], s["targets"], s["discovery_account"])
+                                                 for s in value["sources"]],
+                coverage=[(c["source_id"], c["scope"], c["state"], c["count"], c["reason"]) for c in value["coverage"]],
+                errors=sorted((e["code"], e["source_id"] or "") for e in value["errors"]),
+                rows=[(r["key"], r["targets"], r["mirror_candidates"]) for r in value["data"]["sessions"]])
+
+
 def test_unverified_aliases_stay_apart_with_ambiguity(tmp_path):
-    """Unverified stays apart: no remote identity, so three alias sources with
-    the account unknown, each job ambiguous, and no complete merged source."""
+    """Unverified stays apart, I-v1: with no remote identity, sessions --json is
+    exactly the pre-inventory listing (three alias sources, account unknown,
+    each job matched among its own alias, IDENTITY_AMBIGUOUS where none
+    claims it); a shared query only lowers the call count."""
+    from sucoder.observation_cli import exit_code
     cfg = config(tmp_path, brc_aliases())
     for answer in (row(42473000, "LSMS_Library"),                    # an older transport: raw text
                    reply(row(42473000, "LSMS_Library"), cluster=None)):  # scontrol unavailable
-        fake = Transport({"brc": answer})
-        value = checked(list_sessions(cfg, Budget(3), fast=True, transport=fake,
+        shared, apart = Transport({"brc": answer}), Transport({"brc": answer})
+        value = checked(list_sessions(cfg, Budget(3), fast=True, transport=shared,
                                       resolver=lambda remote, host: "host brc\n"))
-        assert len(fake.calls) == 1  # identical resolution still shares the round trip
+        alone = checked(list_sessions(cfg, Budget(3), fast=True, transport=apart))
+        assert (len(shared.calls), len(apart.calls)) == (1, 3)
+        assert _v1(value) == _v1(alone) and exit_code(value) == exit_code(alone) == 3
         schedulers = [s for s in value["sources"] if s["kind"] == "scheduler"]
         assert [s["targets"] for s in schedulers] == [["savio-node"], ["savio-htc"], ["carleton-htc"]]
         assert all(s["discovery_account"] is None for s in schedulers)
-        ids = {s["source_id"] for s in schedulers}
-        assert {r["key"]["source_id"] for r in value["data"]["sessions"]} == ids
-        assert {e["source_id"] for e in value["errors"] if e["code"] == "IDENTITY_AMBIGUOUS"} == ids
-        assert value["status"] == "partial"
-        assert all(len(s["targets"]) == 1 for s in schedulers)  # nothing merged claims coverage
+        assert [r["targets"] for r in value["data"]["sessions"]] == [["savio-node"], ["savio-htc"], ["carleton-htc"]]
+        ambiguous = {e["source_id"] for e in value["errors"] if e["code"] == "IDENTITY_AMBIGUOUS"}
+        assert ambiguous == {s["source_id"] for s in schedulers[:2]}   # base: no alias claims it there
 
 
 def test_configured_account_still_dedups_without_identity(tmp_path):
@@ -445,10 +457,9 @@ START = CLOCK - 119018              # 42473000's start: remote clock minus 1-09:
     ("host mismatch", row(42473000, "LSMS_Library"), record(1796341982, "n0099.savio4"), "unmatched_hook"),
     ("start unknown (no elapsed)", row(42473000, "LSMS_Library", elapsed=None),
      record(1796341982, "n0074.savio4"), "unmatched_hook"),
-    # Pending is not running, so never bound; but a job of its mirror is
-    # still there, so the record is not history (M4).
+    # Pending is not running, so never bound, and never keeps a record live (R1).
     ("its job is pending", row(42473000, "LSMS_Library", state="PENDING", node=""),
-     record(1796341982, "n0074.savio4"), "unmatched_hook"),
+     record(1796341982, "n0074.savio4"), "history"),
 ])
 def test_record_without_job_id_binds_only_by_host_and_start(tmp_path, case, rows, rec, binding):
     """Old-record binding: inferred only for exactly one running job of its
@@ -569,11 +580,12 @@ def test_stale_cereal_demand_record_is_history_under_complete_coverage(tmp_path)
     reply("garbage\n" + row(42473000, "LSMS_Library"), records={"CerealDemand--carleton-htc": CEREAL}),
 ])
 def test_stale_record_is_unknown_under_incomplete_coverage(tmp_path, answer):
-    """Stale hooks: under incomplete coverage the same record is unknown, not history."""
+    """Stale hooks (amended): under incomplete coverage the same record is
+    unresolved, keeping its recorded state, never history."""
     cfg = config(tmp_path, {"carleton-htc": target("carleton-htc")})
     statuses, errors, inventory, _ = collect(cfg, {"brc": answer})
     (hook,) = [s for s in statuses if s.key == "CerealDemand--carleton-htc"]
-    assert (hook.row_kind, hook.state, hook.hook_binding) == ("unmatched_hook", "unknown", "unmatched")
+    assert (hook.row_kind, hook.state, hook.hook_binding) == ("unmatched_hook", "idle", "unmatched")
     assert list(inventory["scheduler_coverage"].values()) in (["unknown"], ["partial"]) and errors
 
 
@@ -808,7 +820,7 @@ def test_login_node_records_in_a_cluster_listing_are_never_history(tmp_path):
     statuses, _, inventory, _ = collect(cfg, {"brc": reply(row(42473000, "LSMS_Library"), records=records)})
     rows = {s.key: s for s in statuses}
     assert (rows["Notes--savio"].row_kind, rows["Notes--savio"].state) == ("login_node", "idle")
-    assert (rows["Thesis--savio-node"].row_kind, rows["Thesis--savio-node"].state) == ("unmatched_hook", "unknown")
+    assert (rows["Thesis--savio-node"].row_kind, rows["Thesis--savio-node"].state) == ("unmatched_hook", "idle")
     assert not [s for s in statuses if s.row_kind == inv.HISTORY]
 
 
@@ -829,16 +841,18 @@ def test_more_specific_sibling_does_not_turn_a_live_record_into_history(tmp_path
 
 
 @pytest.mark.parametrize("key", ["LSMS_Library--carleton-htc", "Thesis--carleton-htc"])
-def test_a_record_naming_a_pending_job_is_neither_history_nor_verified(tmp_path, key):
-    """M6m and M11m: a record carrying a pending job's ID never binds
-    verified, and is not history while that job is there."""
+def test_a_record_naming_a_pending_job_is_history_and_never_verified(tmp_path, key):
+    """M11m and R1 (superseding round 1's M6m): a record carrying a pending
+    job's ID never binds, and a pending job never keeps a record live, so
+    under complete coverage it is history."""
     cfg = config(tmp_path, {"carleton-htc": target("carleton-htc")})
     rec = record(CLOCK - 30, "n0074.savio4", job="42492914", event="Notification",
                  notification_type="permission_prompt", message="perm")
     statuses, _, inventory, _ = collect(cfg, {"brc": reply(
         row(42492914, "LSMS_Library", state="PENDING", node="", elapsed="0:00"), records={key: rec})})
     (hook,) = statuses
-    assert (hook.row_kind, hook.hook_binding, hook.job_id) == ("unmatched_hook", "unmatched", "42492914")
+    assert (hook.row_kind, hook.hook_binding, hook.job_id, hook.state) == ("history", "unmatched", "42492914",
+                                                                            "ended")
     assert inventory["allocations"][0]["start_epoch"] is None        # a pending job has no start
 
 
@@ -863,17 +877,17 @@ def test_a_bound_ended_record_is_tracked_and_shows_untracked(tmp_path):
            records={"PriceRisk--savio-htc": record(CLOCK - 30, "n0200.savio3", event="Notification",
                                                    notification_type="permission_prompt", message="m")}),
      "waiting", ["PriceRisk--savio-htc"]),
-    # Incomplete coverage: unknown, whatever it recorded.
-    (reply("", rc=1, records={"PriceRisk--savio-htc": record(CLOCK - 86400 * 20, "n0200.savio3", "codex")}),
-     "unknown", []),
+    # Incomplete coverage: its recorded state, never promoted (amended charter).
+    (reply("", rc=1, records={"PriceRisk--savio-htc": record(CLOCK - 600, "n0200.savio3", "codex")}),
+     "idle", []),
     (reply("", rc=1, records={"PriceRisk--savio-htc": record(CLOCK - 30, "n0200.savio3", event="Notification",
                                                              notification_type="permission_prompt", message="m")}),
-     "unknown", []),
+     "waiting", ["PriceRisk--savio-htc"]),
 ])
 def test_unresolved_records_are_never_promoted_and_unknown_never_notifies(tmp_path, answer, state, due):
-    """M5: an unmatched Codex Stop weeks old stays idle and never notifies; a
-    genuine waiting record under complete coverage still waits; under
-    incomplete coverage both are unknown."""
+    """M5 and R4: an unmatched Codex Stop weeks old stays idle and never
+    notifies; a genuine waiting record still waits and notifies, under
+    complete or incomplete coverage; incomplete coverage never promotes."""
     cfg = config(tmp_path, {"savio-htc": target("savio-htc")})
     statuses, _, _, _ = collect(cfg, {"brc": answer})
     (hook,) = [s for s in statuses if s.row_kind != inv.SLURM]
@@ -895,7 +909,7 @@ def test_a_failed_query_leaves_a_merged_source_partial(tmp_path):
     (source,) = inventory["sources"]
     assert inventory["scheduler_coverage"] == {source["source_id"]: "partial"}
     (hook,) = [s for s in statuses if s.key == "Thesis--other-gpu"]
-    assert (hook.row_kind, hook.state) == ("unmatched_hook", "unknown")
+    assert (hook.row_kind, hook.state) == ("unmatched_hook", "waiting")
     value = checked(list_sessions(cfg, Budget(3), fast=True, transport=Transport(answers)))
     (scheduler,) = [c for c in value["coverage"] if c["scope"] == "scheduler"]
     assert scheduler["state"] == "partial" and value["status"] == "partial"
@@ -1010,6 +1024,268 @@ def test_checker_pair_states_actionable_allocation_for_every_row(tmp_path):
     assert {r["kind"] for r in pair["attention"]["rows"] if not r["actionable_allocation"]} == {
         "local", "login_node", "unmatched_hook", "history"}
 
+
+# -- red-team round 2 (PR 174) ------------------------------------------------------
+
+def test_i_v1_configured_accounts_sharing_a_query_list_as_before(tmp_path):
+    """I-v1 (R3, X2b): configured-account targets that share a query keep
+    their sources and status, complete with exit 0, as when apart."""
+    from sucoder.observation_cli import exit_code
+    first = target("savio-htc", user="ligon")
+    first.slurm.partition, first.slurm.account, first.slurm.qos = "savio4_htc", None, None
+    second = target("carleton-htc", user="ligon", HostName="brc.berkeley.edu")
+    cfg = config(tmp_path, {"savio-htc": first, "carleton-htc": second})
+    answer = reply(row(42473000, "LSMS_Library"), cluster=None)
+
+    class Same(Transport):
+        def run(self, remote, host, script):
+            self.calls.append((host, script))
+            return answer
+    shared, apart = Same({}), Same({})
+    value = checked(list_sessions(cfg, Budget(3), fast=True, transport=shared,
+                                  resolver=lambda remote, host: "host brc\nuser ligon\n"))
+    alone = checked(list_sessions(cfg, Budget(3), fast=True, transport=apart))
+    assert (len(shared.calls), len(apart.calls)) == (1, 2)
+    assert _v1(value) == _v1(alone) and (value["status"], exit_code(value)) == ("complete", 0)
+
+
+@pytest.mark.parametrize("narrow, rows", [(None, [["a"], ["b"]]), ("b", [["b"]]), ("a", [["a"]])])
+def test_i_v1_narrowing_unverified_equals_base(tmp_path, narrow, rows):
+    """I-v1 (R3, regress narrow_cmp): with or without --target, unverified
+    sources list exactly as base 3ae485d did (recorded: complete, exit 0)."""
+    from sucoder.observation_cli import exit_code
+    cfg = config(tmp_path, {"a": RemoteConfig(gateway="g", remote_user="u1", slurm=SlurmConfig(partition="p",
+                                                                                                account="acct")),
+                            "b": RemoteConfig(gateway="g", remote_user="u2", slurm=SlurmConfig(partition="p",
+                                                                                                account=""))},
+                 mirrors=("sample",))
+
+    class ByUser(Transport):
+        def run(self, remote, host, script):
+            self.calls.append((host, remote.remote_user))
+            return "42|sucoder-sample|p|acct|normal|RUNNING|1:00|node01\n"
+    value = checked(list_sessions(cfg, Budget(5), fast=True, transport=ByUser({}), target=narrow))
+    assert (value["status"], exit_code(value), value["errors"]) == ("complete", 0, [])
+    assert [r["targets"] for r in value["data"]["sessions"]] == rows
+
+
+def test_i_display_unverified_across_gateways_equals_base(tmp_path):
+    """I-display (R2, X1c): one cluster through two gateways, no identity:
+    the rows attention always showed (one per gateway, each under the target
+    it matches); the ambiguity is in the inventory only."""
+    targets = {"savio-node": RemoteConfig(gateway="brc", slurm=SlurmConfig(partition="savio4_htc", account=None)),
+               "carleton-htc": target("carleton-htc", "hpc")}
+    cfg = config(tmp_path, targets)
+    statuses, errors, inventory, _ = collect(
+        cfg, {g: reply(row(42473000, "LSMS_Library"), cluster=None, records={}) for g in ("brc", "hpc")})
+    assert att.render_tmux(statuses, NOW) == "run 0 | untracked 2" and not errors
+    assert sorted(s.key for s in statuses if s.shown) == ["LSMS_Library--carleton-htc", "LSMS_Library--savio-node"]
+    assert [s["identity"] for s in inventory["sources"]] == ["unverified", "unverified"]
+    assert [(c["state"], c["reason"]) for c in inventory["coverage"]] == [("partial", "IDENTITY_AMBIGUOUS")] * 2
+    assert list(inventory["scheduler_coverage"].values()) == ["partial", "partial"]
+
+
+def test_i_display_unresolved_aliases_match_among_the_gateways_targets(tmp_path):
+    """I-display (R2, regress A): with ssh -G unresolved and no identity, each
+    job is matched among all the gateway's targets, as before, never filed
+    under a lone alias it does not fit."""
+    cfg = config(tmp_path, brc_aliases())
+    statuses, errors, inventory, hosts = collect(cfg, {"brc": reply(row(42473000, "LSMS_Library"), cluster=None,
+                                                                    records={})})
+    assert len(hosts) == 3 and not errors                     # no shared resolution: one query each
+    assert [(s.key, s.scheduler_identity) for s in statuses] == [("LSMS_Library--carleton-htc", "ambiguous")]
+    assert att.render_tmux(statuses, NOW) == "run 0 | untracked 1"
+    (source,) = inventory["sources"]
+    assert (source["identity"], inventory["scheduler_coverage"][source["source_id"]]) == ("ambiguous", "partial")
+
+
+def test_a_lone_unknown_account_source_is_partial_when_others_are_configured(tmp_path):
+    """R2: an unknown-account unverified source, with another scheduler source
+    configured, is partial with IDENTITY_AMBIGUOUS in the inventory, so the
+    checker lists it as incomplete; v1 is unchanged (complete)."""
+    cfg = config(tmp_path, {"carleton-htc": target("carleton-htc"), "other-gpu": target("other-gpu", "o.example")})
+    answers = {"brc": reply(row(42473000, "LSMS_Library"), cluster=None, records={}),
+               "o.example": reply("", cluster="other", records={})}
+    _, _, inventory, _ = collect(cfg, answers)
+    coverage = {c["source_id"]: (c["state"], c["reason"]) for c in inventory["coverage"]}
+    unverified = next(s["source_id"] for s in inventory["sources"] if s["identity"] == "unverified")
+    assert coverage[unverified] == ("partial", "IDENTITY_AMBIGUOUS")
+    value = checked(list_sessions(cfg, Budget(3), fast=True, transport=Transport(answers)))
+    assert value["status"] == "complete"
+
+
+@pytest.mark.parametrize("rows, kind", [
+    (row(42492914, "LSMS_Library", state="PENDING", node="", elapsed="0:00"), "history"),   # queued only
+    (row(42490000, "LSMS_Library", "savio-htc", node="n0201.savio3"), "history"),          # incompatible target
+    (row(42473000, "LSMS_Library"), "unmatched_hook"),                                      # a job its target fits
+])
+def test_a_pending_or_incompatible_job_never_revives_a_stale_prompt(tmp_path, rows, kind):
+    """R1: only a non-pending job of the record's mirror that its target could
+    hold keeps a stale prompt live; a watcher whose baseline saw it as
+    history is not notified when a pending job appears."""
+    cfg = config(tmp_path, {"carleton-htc": target("carleton-htc"), "savio-htc": target("savio-htc")})
+    stale = record(1795459200, "n0225.savio4", event="Notification", notification_type="permission_prompt",
+                   message="Claude needs your permission")
+    records = {"LSMS_Library--carleton-htc": stale}
+    first, _, _, _ = collect(cfg, {"brc": reply("", records=records)},
+                             resolution=same_resolution(cfg, "carleton-htc", "savio-htc"))
+    notified = att.waiting_requests(first)
+    statuses, _, _, _ = collect(cfg, {"brc": reply(rows, records=records)},
+                                resolution=same_resolution(cfg, "carleton-htc", "savio-htc"))
+    (hook,) = [s for s in statuses if s.row_kind != inv.SLURM]
+    assert hook.row_kind == kind
+    assert att.due_notifications(statuses, notified, NOW) == ([] if kind == "history" else [hook])
+
+
+def test_a_verified_job_that_fits_a_failed_sibling_keeps_its_candidates(tmp_path):
+    """R3 (X3): a verified source's job that also fits a target whose query
+    failed keeps the full candidate list and IDENTITY_AMBIGUOUS, in v1 and in
+    attention; it is never uniquely the queried target's."""
+    targets = {"savio-node": RemoteConfig(gateway="brc", slurm=SlurmConfig(partition="savio4_htc", account=None)),
+               "carleton-htc": target("carleton-htc", "hpc")}
+    cfg = config(tmp_path, targets)
+    value = checked(list_sessions(cfg, Budget(3), fast=True, transport=Transport(
+        {"brc": reply(row(42473000, "LSMS_Library")), "hpc": ObservationFailure("TIMEOUT")})))
+    assert [r["targets"] for r in value["data"]["sessions"]] == [["savio-node", "carleton-htc"]]
+    assert any(e["code"] == "IDENTITY_AMBIGUOUS" for e in value["errors"])
+    statuses, _, _, _ = collect(cfg, {"brc": reply(row(42473000, "LSMS_Library"), records={}), "hpc": (255, "down")})
+    assert [(s.key, s.target) for s in slurm_rows(statuses)] == [("LSMS_Library--brc", "brc")]
+
+
+@pytest.mark.parametrize("answer", ["rc1", "badrow", "ambiguous"])
+def test_incomplete_coverage_keeps_a_waiting_prompt_as_before(tmp_path, answer):
+    """R4 (amended charter): under incomplete coverage an unresolved prompt
+    keeps its state, shows WAIT and notifies, as before the inventory; it is
+    neither tracked nor history (its host fits no job, so nothing binds it)."""
+    live = record(CLOCK - 30, "n0099.savio4", event="Notification", notification_type="permission_prompt",
+                  message="Claude needs your permission")
+    records = {"LSMS_Library--carleton-htc": live}
+    resolution = None
+    if answer == "ambiguous":
+        cfg = config(tmp_path, brc_aliases())
+        text = reply(row(42473000, "LSMS_Library") + row(42473001, "LSMS_Library", node="n0075.savio4"),
+                     cluster=None, records=records)
+        resolution = same_resolution(cfg, "savio-node", "savio-htc", "carleton-htc")
+    else:
+        cfg = config(tmp_path, {"carleton-htc": target("carleton-htc")})
+        text = reply(row(42473000, "LSMS_Library"), rc=1 if answer == "rc1" else 0, records=records)
+        if answer == "badrow":
+            text = text.replace("\n\n\x1fsucoder-squeue-rc", "\nnot|a|row\n\n\x1fsucoder-squeue-rc")
+    statuses, _, inventory, _ = collect(cfg, {"brc": text}, resolution=resolution)
+    assert "complete" not in inventory["scheduler_coverage"].values()
+    shown = [s for s in statuses if s.shown]
+    assert [(s.key, s.state) for s in shown] == [("LSMS_Library--carleton-htc", "waiting")]
+    assert att.render_tmux(statuses, CLOCK).startswith("WAIT LSMS_Library(30s) | run 0")
+    assert [s.key for s in att.due_notifications(statuses, set(), NOW)] == ["LSMS_Library--carleton-htc"]
+    assert not [s for s in statuses if s.row_kind in (inv.HISTORY,) or s.classification == "tracked"]
+
+
+def test_a_scheduler_record_seen_only_by_the_login_path_is_unresolved(tmp_path):
+    """R4 (capture timeout): a scheduler target's record that arrives only
+    through the login path, the capture having failed, is unresolved
+    (unmatched_hook, state kept), not a login-node row."""
+    targets = {"savio": RemoteConfig(gateway="brc"), "carleton-htc": target("carleton-htc")}
+    cfg = config(tmp_path, targets)
+    rec = record(CLOCK - 30, "n0074.savio4", job="42473000", event="Notification",
+                 notification_type="permission_prompt", message="perm")
+    statuses, _, _, _ = collect(cfg, {
+        "brc": (124, "timed out"),
+        "brc#login": f"\x1eLSMS_Library--carleton-htc.rec\n{rec}\n\x1fsucoder-live\n\n\x1fsucoder-live-rc 0\n"})
+    (row_,) = statuses
+    assert (row_.row_kind, row_.state, row_.hook_binding) == ("unmatched_hook", "waiting", "unmatched")
+    assert [s.key for s in att.due_notifications(statuses, set(), NOW)] == ["LSMS_Library--carleton-htc"]
+
+
+@pytest.mark.parametrize("case, promoted", [
+    ("sibling", True), ("two_jobs_one_node", True), ("start_unknown", True), ("older_than_job", False)])
+def test_codex_idle_promotion_needs_a_job_that_could_be_its(tmp_path, case, promoted):
+    """S1: an unbound Codex idle record under complete coverage becomes a
+    waiting request only when it postdates the start of a non-pending job of
+    its mirror that its target fits (start unknown allows it)."""
+    if case == "sibling":
+        targets = {"savio-a": RemoteConfig(gateway="brc", slurm=SlurmConfig(partition="savio3", account="fc_ligon")),
+                   "savio-b": RemoteConfig(gateway="brc", slurm=SlurmConfig(partition="savio3", account="fc_ligon",
+                                                                             qos="savio_normal"))}
+        cfg = config(tmp_path, targets, mirrors=("PriceRisk",))
+        rows = "42490000|sucoder-PriceRisk|savio3|fc_ligon|savio_normal|RUNNING|1:00:00|n0201.savio3|4:00:00\n"
+        key, host = "PriceRisk--savio-a", "n0201.savio3"
+    else:
+        cfg = config(tmp_path, {"carleton-htc": target("carleton-htc")})
+        elapsed = {"two_jobs_one_node": "1:00:00", "start_unknown": None, "older_than_job": "0:01:00"}[case]
+        rows = row(42473000, "LSMS_Library", elapsed=elapsed)
+        if case == "two_jobs_one_node":
+            rows += row(42473001, "LSMS_Library", elapsed="2:00:00")
+        key, host = "LSMS_Library--carleton-htc", "n0099.savio4" if case != "two_jobs_one_node" else "n0074.savio4"
+    statuses, _, _, _ = collect(cfg, {"brc": reply(rows, records={key: record(CLOCK - 600, host, "codex")})})
+    (hook,) = [s for s in statuses if s.row_kind != inv.SLURM]
+    assert (hook.state, hook.kind) == (("waiting", "idle") if promoted else ("idle", None))
+    assert [s.key for s in att.due_notifications(statuses, set(), NOW)] == ([key] if promoted else [])
+
+
+def test_a_verified_binding_needs_the_jobs_mirror(tmp_path):
+    """S2 (mutant M16): a record carrying a job's ID but naming another
+    mirror is not bound to that job."""
+    cfg = config(tmp_path, {"carleton-htc": target("carleton-htc")})
+    rec = record(CLOCK - 30, "n0074.savio4", job="42473000", event="Notification",
+                 notification_type="permission_prompt", message="perm")
+    statuses, _, _, _ = collect(cfg, {"brc": reply(row(42473000, "LSMS_Library"),
+                                                   records={"CerealDemand--carleton-htc": rec})})
+    (job,) = slurm_rows(statuses)
+    assert (job.classification, job.hook_binding) == ("probe_unknown", "unmatched")
+
+
+def test_controlmachine_stands_in_for_slurmctldhost(tmp_path):
+    """S3: before Slurm 18.08 the controller is ControlMachine."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, body in {"squeue": "true", "id": "echo ligon",
+                       "scontrol": "echo 'ClusterName = brc'; echo 'ControlMachine = old-ctl'"}.items():
+        (bin_dir / name).write_text("#!/bin/sh\n" + body + "\n")
+        (bin_dir / name).chmod(0o755)
+    out = subprocess.run(["sh", "-c", inv.capture_script()], capture_output=True, text=True, check=True,
+                         env={"PATH": f"{bin_dir}:/usr/bin:/bin"}).stdout
+    assert inv.split_reply(out).identity == ("ligon", "brc", ("old-ctl",))
+
+
+def test_a_tiny_budget_skips_the_identity_probe(tmp_path):
+    """S4: at --timeout 1 the identity probe is skipped (identity unavailable),
+    so the answer is base's, not TIMEOUT."""
+    from sucoder.observation_cli import exit_code
+    assert "scontrol" not in inv.capture_script(identity_timeout=0)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, body in {"squeue": f"printf '%s' '{row(42473000, 'LSMS_Library')}'", "id": "echo ligon",
+                       "scontrol": "sleep 10; echo 'ClusterName = brc'"}.items():
+        (bin_dir / name).write_text("#!/bin/sh\n" + body + "\n")
+        (bin_dir / name).chmod(0o755)
+
+    def runner(argv, budget, **kwargs):
+        if argv[:2] == ["ssh", "-G"]:
+            return Capture(0, "host brc\n")
+        done = subprocess.run(["sh", "-c", argv[-1]], capture_output=True, text=True, timeout=30,
+                              env={"PATH": f"{bin_dir}:/usr/bin:/bin"})
+        return Capture(done.returncode, done.stdout)
+    cfg = config(tmp_path, {"carleton-htc": target("carleton-htc", user="ligon")})
+    value = checked(list_sessions(cfg, Budget(1), fast=True, login_nodes=False,
+                                  transport=observations.Transport(Budget(1), runner)))
+    assert (value["status"], exit_code(value), len(value["data"]["sessions"])) == ("complete", 0, 1)
+
+
+def test_a_target_named_with_double_dash_resolves(tmp_path):
+    """S5: record keys resolve against the configured names, so a target
+    named with "--" binds; a key that fits two (mirror, target) pairs is
+    unresolved."""
+    cfg = config(tmp_path, {"carleton--htc": target("carleton-htc")})
+    rec = record(CLOCK - 30, "n0074.savio4", job="42473000", event="Notification",
+                 notification_type="permission_prompt", message="perm")
+    statuses, _, _, _ = collect(cfg, {"brc": reply(row(42473000, "LSMS_Library", "carleton-htc"),
+                                                   records={"LSMS_Library--carleton--htc": rec})})
+    (job,) = statuses
+    assert (job.hook_binding, job.target, job.state) == ("verified", "carleton--htc", "waiting")
+    assert inv.resolve_key("LSMS_Library--carleton--htc", ["LSMS_Library", "LSMS_Library--carleton"],
+                           ["carleton--htc", "htc"]) is None
+    assert inv.resolve_key("A--b", ["A"], ["b"]) == ("A", "b")
+
 # -- the recorded fixture ------------------------------------------------------------
 
 def render_fixture(directory: Path = FIXTURE):
@@ -1068,7 +1344,7 @@ def test_recorded_fixture_cases():
         "complete", "complete", "unknown")
     jobs = [(a["scheduler"], a["job_id"]) for a in inventory["allocations"]]
     assert jobs.count((brc["source_id"], "42473000")) == 1 and (other["source_id"], "42473000") in jobs
-    assert len(jobs) == len(set(jobs)) == 6
+    assert len(jobs) == len(set(jobs)) == 9
     start = next(a["start_epoch"] for a in inventory["allocations"] if a["job_id"] == "42473000"
                  and a["scheduler"] == brc["source_id"])
     assert start == 1796342395 - 119018
@@ -1081,6 +1357,14 @@ def test_recorded_fixture_cases():
     assert rows[("history", "CerealDemand--carleton-htc", None)]["state"] == "ended"
     assert rows[("slurm", "Thesis--other-gpu", "42473000")]["scheduler"] == other["source_id"]
     assert rows[("local", "SuCoder--local", None)]["state"] == "waiting"
+    # R1: Rho's weeks-old prompt is history; its only job is pending.
+    assert rows[("history", "Rho--carleton-htc", "41100000")]["state"] == "ended"
+    # I-display: one cluster through two unverified gateways, a row each, as before.
+    lr = {s["targets"][0]: s for s in inventory["sources"] if s["targets"] in (["lr-a"], ["lr-b"])}
+    assert {k: (v["identity"], coverage[v["source_id"]]) for k, v in lr.items()} == {
+        "lr-a": ("unverified", "partial"), "lr-b": ("unverified", "partial")}
+    assert [(r["key"], r["scheduler_identity"], r["shown"]) for r in pair["attention"]["rows"]
+            if r["job_id"] == "50001"] == [("Atlas--lr-a", "unverified", True), ("Atlas--lr-b", "unverified", True)]
     notes = [r for r in pair["attention"]["rows"] if r["key"] == "Notes--savio"]
     assert [(r["kind"], r["state"], r["actionable_allocation"]) for r in notes] == [("login_node", "waiting", False)]
     assert all(r["actionable_allocation"] == (r["kind"] == "slurm") for r in pair["attention"]["rows"])

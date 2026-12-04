@@ -37,7 +37,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-from .attention import LIST_RECORDS_SH, Status, attention_key, parse_listing, split_key
+from .attention import LIST_RECORDS_SH, Status, attention_key, parse_listing, split_key, synthesize_idle_waits
 from .mirror import _sanitize_session_token
 from .observations import account_for, endpoint_for, source_id
 from .sessions_report import SQUEUE_FORMAT, JobRow, cluster_key, match_target, parse_squeue
@@ -79,23 +79,26 @@ def capture_script(records: bool = False, identity_timeout: Optional[int] = None
     It always exits 0 and carries squeue's own status behind a marker, so
     the records still arrive when squeue fails.  ``scontrol`` is bounded by
     ``timeout`` where it exists, *identity_timeout* seconds (default
-    :data:`IDENTITY_TIMEOUT`), so a hung controller costs only the identity.
-    The clock is read after squeue, which keeps
-    a job start computed from it no earlier than the true one, so the start
-    check errs toward leaving a record unmatched (up to the clock skew
-    between login and compute nodes).
+    :data:`IDENTITY_TIMEOUT`), so a hung controller costs only the identity;
+    0 skips it (identity unavailable), for a budget too small to wait.  The
+    controllers are the ``SlurmctldHost`` list, or ``ControlMachine`` before
+    Slurm 18.08.  The clock is read after squeue, which keeps a job start
+    computed from it no earlier than the true one, so the start check errs
+    toward leaving a record unmatched (up to the clock skew between login
+    and compute nodes).
     """
+    seconds = IDENTITY_TIMEOUT if identity_timeout is None else int(identity_timeout)
+    probe = ("if command -v timeout >/dev/null 2>&1; then "
+             f"c=$(timeout {seconds} scontrol show config 2>/dev/null); "
+             "else c=$(scontrol show config 2>/dev/null); fi; ") if seconds > 0 else "c=; "
     script = (
         "squeue --me --noheader -o " + shlex.quote(CAPTURE_SQUEUE_FORMAT) + "; "
         "printf '\\n\\037sucoder-squeue-rc %s\\n' \"$?\"; "
-        "if command -v timeout >/dev/null 2>&1; then "
-        f"c=$(timeout {max(1, int(IDENTITY_TIMEOUT if identity_timeout is None else identity_timeout))} "
-        "scontrol show config 2>/dev/null); "
-        "else c=$(scontrol show config 2>/dev/null); fi; "
+        + probe +
+        "h=$(printf '%s\\n' \"$c\" | sed -n 's/^SlurmctldHost[^=]*= *//p' | tr '\\n' ' '); "
+        "[ -n \"$h\" ] || h=$(printf '%s\\n' \"$c\" | sed -n 's/^ControlMachine *= *//p' | tr '\\n' ' '); "
         "printf '\\037sucoder-identity\\t%s\\t%s\\t%s\\t%s\\n' \"$(id -un 2>/dev/null)\" "
-        "\"$(printf '%s\\n' \"$c\" | sed -n 's/^ClusterName *= *//p')\" "
-        "\"$(printf '%s\\n' \"$c\" | sed -n 's/^SlurmctldHost[^=]*= *//p' | tr '\\n' ' ')\" "
-        "\"$(date +%s)\"; "
+        "\"$(printf '%s\\n' \"$c\" | sed -n 's/^ClusterName *= *//p')\" \"$h\" \"$(date +%s)\"; "
     )
     if records:
         script += "printf '\\037sucoder-records\\n'; ( " + LIST_RECORDS_SH + " ); "
@@ -221,11 +224,13 @@ class Query:
 
 @dataclass(eq=False)
 class Source:
-    """A scheduler source: verified by its remote's report, one configured
-    account or alias when that is unavailable, or (ambiguous) several such
-    aliases sharing one query.  *members* are the pre-inventory sources an
-    unverified one covers, ``(source id, targets)``, as ``sessions --json``
-    lists them."""
+    """A scheduler source: verified by its remote's report, or, when that is
+    unavailable, the unverified answers from one gateway, which attention
+    shows as it always did (one row per job, matched among the gateway's
+    targets).  *members* are the pre-inventory sources an unverified one
+    covers, ``(source id, targets)``, as ``sessions --json`` lists them.
+    *uncertain*: its jobs may be another source's too, so it never claims
+    complete coverage."""
 
     source_id: str
     targets: List[str]
@@ -233,6 +238,8 @@ class Source:
     queries: List[Query]
     cluster: Optional[str] = None
     members: List[Tuple[str, List[str]]] = field(default_factory=list)
+    uncertain: bool = False
+    label: str = ""                   # where a job no single target claims is filed
 
     @property
     def verified(self) -> bool:
@@ -266,14 +273,14 @@ class Source:
     @property
     def state(self) -> str:
         state = self.answered_state
-        return "partial" if state == "complete" and self.ambiguous else state
+        return "partial" if state == "complete" and self.uncertain else state
 
     @property
     def reason(self) -> Optional[str]:
         failing = next((q for q in self.queries if q.state != "complete"), None)
         if failing is not None:
             return failing.reason or "PROBE_FAILED"
-        return "IDENTITY_AMBIGUOUS" if self.ambiguous else None
+        return "IDENTITY_AMBIGUOUS" if self.uncertain else None
 
 
 @dataclass(eq=False)
@@ -287,6 +294,7 @@ class Allocation:
     mirrors: List[str]
     query: Query
     pane: str = "not_probed"          # observations.pane_class, when a caller probed
+    label: str = ""                   # filing label when no single target claims it
 
     @property
     def job_id(self) -> str:
@@ -302,6 +310,8 @@ class Capture:
     sources: List[Source]
     allocations: List[Allocation]
     records: List[Tuple[Query, Status]]
+    targets: Mapping[str, Any] = field(default_factory=dict)
+    unresolved: set = field(default_factory=set)   # id() of records whose key names no single target
 
 
 def new_capture_id() -> str:
@@ -382,6 +392,8 @@ def take(queries: Sequence[Query], run: Callable[[Query], str], *, targets: Mapp
             query.rows, query.bad = parse_capture_squeue(query.reply.squeue or "")
     sources: List[Source] = []
     verified: Dict[Tuple[str, str, Tuple[str, ...]], Source] = {}
+    gateways: Dict[Any, Source] = {}
+    scheduled = [n for n in targets if getattr(targets[n], "slurm", None) is not None]
     for query in queries:
         identity = query.reply.identity if query.reply else None
         if identity:
@@ -394,45 +406,116 @@ def take(queries: Sequence[Query], run: Callable[[Query], str], *, targets: Mapp
                 if controllers:
                     endpoint["slurmctld_hosts"] = list(controllers)
                 sid = source_id(authority, endpoint, user, None, "scheduler")
-                source = verified[identity] = Source(sid, [], user, [], cluster)
+                source = verified[identity] = Source(sid, [], user, [], cluster, label=query.label)
                 sources.append(source)
             source.queries.append(query)
             source.targets.extend(t for t in query.targets if t not in source.targets)
             continue
-        members = [(sid, [t for t in query.targets if query.legacy[t] == sid])
-                   for sid in dict.fromkeys(query.legacy.values())]
-        if len(members) == 1:
-            sid, names = members[0]
-            sources.append(Source(sid, names, account_for(targets[names[0]]), [query], members=members))
-            continue
-        # Aliases that share a query but not a proven identity: one source to
-        # the inventory, so each job is one row; its id derives from theirs.
-        accounts = {account_for(targets[t]) for t in query.targets}
-        sid = source_id(authority, {"aliases": sorted(s for s, _ in members)}, None, None, "scheduler")
-        sources.append(Source(sid, list(query.targets), accounts.pop() if len(accounts) == 1 else None,
-                              [query], members=members))
+        # Unverified answers are grouped by gateway, as attention always
+        # grouped them, so the display keeps its rows (I-display).
+        gateway = cluster_key(query.remote) or query.targets[0]
+        source = gateways.get(gateway)
+        if source is None:
+            source = gateways[gateway] = Source("", [], None, [], label=str(gateway))
+            sources.append(source)
+        source.queries.append(query)
+        source.targets.extend(query.targets)
+        source.members.extend((sid, [t for t in query.targets if query.legacy[t] == sid])
+                              for sid in dict.fromkeys(query.legacy.values()))
+    for source in gateways.values():
+        accounts = {account_for(targets[t]) for t in source.targets}
+        source.account = accounts.pop() if len(accounts) == 1 else None
+        if len(source.members) == 1:
+            source.source_id = source.members[0][0]
+        else:
+            source.source_id = source_id(authority, {"aliases": sorted(m for m, _ in source.members)},
+                                         None, None, "scheduler")
+        # Several pre-inventory sources, or an unknown account with other
+        # scheduler targets configured: its jobs may be theirs too (R2).
+        source.uncertain = (len(source.members) > 1 or
+                            (source.account is None and any(t not in source.targets for t in scheduled)))
+    # Targets no verified source holds may still belong to one: a job they
+    # fit is not uniquely a verified source's target's (contract :103-104).
+    held = {t for source in verified.values() for t in source.targets}
+    elsewhere = [t for t in scheduled if t not in held]
     tokens = {name: _sanitize_session_token(name) for name in mirrors}
     allocations: List[Allocation] = []
     for source in sources:
         seen = set()
+        if source.verified:
+            candidates = list(source.targets)
+        else:  # the gateway's scheduler targets, as attention matched them
+            candidates = [t for t in scheduled if (cluster_key(targets[t]) or t) == source.label]
         for query in source.queries:
             clock = query.reply.clock if query.reply else None
             for job, elapsed in query.rows:
                 if job.job_id in seen:
                     continue
                 seen.add(job.job_id)
-                winner = match_target(job, targets, source.targets)
+                winner = match_target(job, targets, candidates)
+                choices = [winner] if winner else list(candidates)
+                if source.verified:
+                    fits = [t for t in elsewhere if fits_target(job, targets[t], pinned=True)]
+                    if fits:
+                        winner, choices = None, list(candidates) + fits
                 allocations.append(Allocation(
                     source=source, job=job, elapsed=elapsed,
                     start=(clock - elapsed if clock is not None and elapsed is not None
                            and job.state != "PENDING" else None),
-                    winner=winner, targets=[winner] if winner else list(source.targets),
-                    mirrors=[m for m, t in tokens.items() if t == job.token], query=query,
+                    winner=winner, targets=choices,
+                    mirrors=[m for m, t in tokens.items() if t == job.token], query=query, label=source.label,
                 ))
-    records = [(query, status) for query in queries if query.reply and query.reply.records is not None
-               for status in parse_listing(query.reply.records, source=query.label)]
+    records: List[Tuple[Query, Status]] = []
+    unresolved = set()
+    for query in queries:
+        if not (query.reply and query.reply.records is not None):
+            continue
+        for status in parse_listing(query.reply.records, source=query.label):
+            resolved = resolve_key(status.key, mirrors, targets)
+            if resolved is None:
+                unresolved.add(id(status))
+            else:
+                status.mirror, status.target = resolved
+            records.append((query, status))
     return Capture(capture_id or new_capture_id(), time.time() if now is None else now, authority,
-                   list(queries), sources, allocations, records)
+                   list(queries), sources, allocations, records, targets, unresolved)
+
+
+def fits_target(job: JobRow, remote: Any, *, pinned: bool = False) -> bool:
+    """Every field the target pins (partition, account, qos) equals the job's.
+
+    Unlike match_target this asks whether the job *could* be the target's,
+    not which target claims it most specifically.  With *pinned*, a target
+    that pins nothing fits nothing, as match_target treats it.
+    """
+    slurm = getattr(remote, "slurm", None)
+    if slurm is None:
+        return False
+    pins = [(getattr(slurm, a, None), getattr(job, a)) for a in ("partition", "account", "qos")]
+    pins = [(configured, value) for configured, value in pins if configured]
+    return all(configured == value for configured, value in pins) and (bool(pins) or not pinned)
+
+
+def _target_token(target: str) -> str:
+    return attention_key("x", target)[3:]
+
+
+def resolve_key(key: str, mirrors: Iterable[str], targets: Iterable[str]) -> Optional[Tuple[str, str]]:
+    """``(mirror part, target name)`` of a record key, resolved against the
+    configured names as read_records resolves session files, so a target
+    named with ``--`` parses.  ``None`` when the key fits several; an
+    unconfigured target falls back to the last ``--``, as before."""
+    targets = list(targets)
+    pairs = {t for m in mirrors for t in targets if attention_key(m, t) == key}
+    if not pairs:
+        pairs = {t for t in targets if key.endswith("--" + _target_token(t))
+                 and len(key) > len(_target_token(t)) + 2}
+    if len(pairs) > 1:
+        return None
+    if pairs:
+        (target,) = pairs
+        return key[: -(len(_target_token(target)) + 2)], target
+    return split_key(key)
 
 
 def query_errors(capture: Capture, *, records: bool = True) -> List[str]:
@@ -455,28 +538,74 @@ def query_errors(capture: Capture, *, records: bool = True) -> List[str]:
 def _owner(capture: Capture, query: Query, status: Status) -> Optional[Source]:
     # Records come from the query's $HOME; a source of that query owns a
     # record of one of its own targets, and only such a record can be history.
+    if id(status) in capture.unresolved:
+        return None
     return next((s for s in capture.sources if query in s.queries and status.target in s.targets), None)
 
 
 def split_records(capture: Capture) -> Tuple[List[Tuple[Query, Status]], List[Status]]:
     """``(cluster records, other records)`` from the capture's listings.
 
-    A cluster record's target is one of the planned scheduler targets: one
-    per key, the newest, and of equal copies (one ``$HOME`` read twice) one a
-    source owns.  Any other record (a login-node target sharing that
-    ``$HOME``) is left to the caller's login path, as before the inventory.
+    A cluster record's target is one of the planned scheduler targets (or its
+    key fits several targets): one per key, the newest, and of equal copies
+    (one ``$HOME`` read twice) one a source owns.  Any other record (a
+    login-node target sharing that ``$HOME``) is left to the caller's login
+    path, as before the inventory.
     """
     scheduled = {t for q in capture.queries for t in q.targets}
     best: Dict[str, Tuple[Tuple[float, bool], Query, Status]] = {}
     others: List[Status] = []
     for query, status in capture.records:
-        if status.target not in scheduled:
+        if id(status) not in capture.unresolved and status.target not in scheduled:
             others.append(status)
             continue
         rank = (status.at or 0.0, _owner(capture, query, status) is not None)
         if status.key not in best or rank > best[status.key][0]:
             best[status.key] = (rank, query, status)
     return [(q, s) for _, q, s in best.values()], others
+
+
+@dataclass
+class Listing:
+    """One ``sessions --json`` scheduler source and its rows."""
+
+    source: Source
+    source_id: str
+    targets: List[str]
+    account: Optional[str]
+    state: str
+    reason: Optional[str]
+    rows: List[Tuple[Allocation, Optional[str], List[str]]]   # (allocation, winner, candidate targets)
+    remote: Any = None                # the connection its pane probes use
+
+
+def sessions_listings(capture: Capture) -> List[Listing]:
+    """The scheduler sources ``sessions --json`` lists, version 1.0.
+
+    A verified source is one listing.  While the identity is unverified the
+    listing is exactly what it was before the inventory (I-v1): each
+    pre-inventory source with its own query's rows, matched among its own
+    targets, so a shared query only saves a round trip.
+    """
+    listings: List[Listing] = []
+    for source in capture.sources:
+        allocations = {a.job.job_id: a for a in capture.allocations if a.source is source}
+        if source.verified:
+            listings.append(Listing(source, source.source_id, list(source.targets), source.account,
+                                    source.answered_state, source.reason,
+                                    [(a, a.winner, list(a.targets)) for a in allocations.values()],
+                                    source.answering.remote))
+            continue
+        for query in source.queries:
+            for sid in dict.fromkeys(query.legacy.values()):
+                names = [t for t in query.targets if query.legacy[t] == sid]
+                rows = []
+                for job, _ in query.rows:
+                    winner = match_target(job, capture.targets, names)
+                    rows.append((allocations[job.job_id], winner, [winner] if winner else list(names)))
+                listings.append(Listing(source, sid, names, account_for(capture.targets[names[0]]),
+                                        query.state, query.reason, rows, query.remote))
+    return listings
 
 
 def classify(binding: Optional[str], pane: str = "not_probed") -> Tuple[str, str]:
@@ -517,25 +646,37 @@ def _keys(allocation: Allocation) -> set:
     return {attention_key(_mirror(allocation), t) for t in allocation.targets}
 
 
+def _display_keys(allocation: Allocation) -> set:
+    # Base's candidate keys (mark_untracked): its targets, or its label.
+    return _keys(allocation) or {attention_key(_mirror(allocation), allocation.label)}
+
+
 def _newest(statuses: Iterable[Status]) -> List[Status]:
     return sorted(statuses, key=lambda s: -(s.at or 0.0))
 
 
-def _hook_row(status: Status, source: Optional[Source], kind: str, *, known: bool) -> Status:
+def _live_for(capture: Capture, allocations: Iterable[Allocation], status: Status) -> List[Allocation]:
+    """Non-pending jobs of the record's mirror its target could hold (R1):
+    every field the target pins equals the job's.  A pending job never keeps
+    a record live; a job filed under a sibling target still does."""
+    remote = capture.targets.get(status.target)
+    return [a for a in allocations if a.job.state != "PENDING" and _same_mirror(a, status)
+            and (remote is None or fits_target(a.job, remote))]
+
+
+def _hook_row(status: Status, source: Optional[Source], kind: str) -> Status:
     number = _job_number(status.slurm_job_id)
     row = replace(status, row_kind=kind, scheduler=source.source_id if source else None,
                   job_id=str(number) if number is not None else None, classification=None,
                   hook_binding=UNMATCHED, pane_probe=None,
                   scheduler_identity=source.identity if source else None)
     if kind == HISTORY:
-        # Its mirror has no job left under complete coverage: ended, never waiting.
+        # No job of its mirror can be its, under complete coverage: ended.
         row.state = "ended"
         row.message = (f"job {number} is no longer running" if number is not None
                        else "no running job for this session")
-    elif not known:
-        # Charter "Stale hooks": under incomplete coverage it is unknown, and
-        # an unknown row never notifies.
-        row.state, row.kind = "unknown", None
+    # Otherwise unresolved: it keeps its recorded state, so a prompt still
+    # waits and notifies (charter "Stale hooks", amended 2026-12-04).
     return row
 
 
@@ -546,12 +687,12 @@ def _allocation_row(allocation: Allocation, bound: Optional[Tuple[Status, str]])
         target = allocation.winner
     elif len(allocation.targets) == 1:
         target = allocation.targets[0]
-    else:  # no single target claims it: file it under its query, as before
-        target = allocation.query.label
+    else:  # no single target claims it: file it under its label, as before
+        target = allocation.label
     classification, probe = classify(bound[1] if bound else None, allocation.pane)
     fields = dict(row_kind=SLURM, scheduler=allocation.source.source_id, job_id=allocation.job_id,
                   classification=classification, hook_binding=bound[1] if bound else UNMATCHED,
-                  pane_probe=probe, source=allocation.query.label,
+                  pane_probe=probe, source=allocation.label,
                   scheduler_identity=allocation.source.identity)
     if bound:
         row = replace(bound[0], **fields)
@@ -566,7 +707,8 @@ def _allocation_row(allocation: Allocation, bound: Optional[Tuple[Status, str]])
                   **fields)
 
 
-def attention_rows(capture: Capture, records: Iterable[Tuple[Query, Status]]) -> List[Status]:
+def attention_rows(capture: Capture, records: Iterable[Tuple[Query, Status]],
+                   now: Optional[float] = None) -> List[Status]:
     """The attention view's cluster rows: every RUNNING allocation once, and
     each hook record bound to one of them, unmatched, or history.
 
@@ -576,15 +718,22 @@ def attention_rows(capture: Capture, records: Iterable[Tuple[Query, Status]]) ->
     - inferred :: no job ID, exactly one running job of the record's
       mirror--target on the record's host (``hostname`` == ``%N``, checked
       on BRC 2026-12-04), and the record no older than that job's start.
-    - unmatched :: otherwise.  It is history only when its source's coverage
-      is complete, no job of its mirror is there in any state, and its job,
-      if it names one, is absent.  Under incomplete coverage it is unknown.
+    - unmatched :: otherwise, keeping its recorded state.  It is history only
+      when its source's coverage is complete, no non-pending job of its
+      mirror fits its target, and the job it names, if any, is not running.
+
+    The display (``shown``) is what attention showed before the inventory:
+    a job with no bound record is hidden behind any other non-ended record
+    under its candidate keys, an ended record is dropped for the job it
+    shadows, and one row stands per key.  The rows stay for the inventory.
     """
+    now = time.time() if now is None else now
     by_source: Dict[str, List[Allocation]] = {}
     for allocation in capture.allocations:
         by_source.setdefault(allocation.source.source_id, []).append(allocation)
     owned: Dict[str, List[Status]] = {}
     foreign: List[Tuple[Query, Status]] = []
+    records = list(records)
     for query, status in records:
         source = _owner(capture, query, status)
         if source is None:
@@ -607,11 +756,12 @@ def attention_rows(capture: Capture, records: Iterable[Tuple[Query, Status]]) ->
             if status.slurm_job_id:
                 verify(status, by_source.get(source.source_id, []))
     for query, status in sorted(foreign, key=lambda pair: -(pair[1].at or 0.0)):
-        if status.slurm_job_id:
+        if status.slurm_job_id and id(status) not in capture.unresolved:
             for source in capture.sources:
                 if source.verified and query in source.queries:
                     verify(status, by_source.get(source.source_id, []))
-    rows: List[Status] = []
+    hooks: List[Tuple[Status, Status]] = []          # (row, its record)
+    allocation_rows: List[Tuple[Status, Allocation]] = []
     for source in capture.sources:
         allocations = by_source.get(source.source_id, [])
         running = [a for a in allocations if a.job.state == "RUNNING"]
@@ -628,15 +778,43 @@ def attention_rows(capture: Capture, records: Iterable[Tuple[Query, Status]]) ->
             if id(status) in grade:
                 continue
             number = _job_number(status.slurm_job_id)
-            gone = (complete and not any(_same_mirror(a, status) for a in allocations)
-                    and (number is None or all(a.job.job_id != number for a in allocations)))
-            rows.append(_hook_row(status, source, HISTORY if gone else UNMATCHED_HOOK, known=complete))
-        rows.extend(_allocation_row(a, bound.get(id(a))) for a in running)
+            live = _live_for(capture, allocations, status)
+            named = number is not None and any(a.job.job_id == number and a.job.state != "PENDING"
+                                               for a in allocations)
+            gone = complete and not live and not named
+            row = _hook_row(status, source, HISTORY if gone else UNMATCHED_HOOK)
+            # A synthesized idle wait only for a record no older than a job
+            # that could be its (start unknown counts), and never under
+            # incomplete coverage (S1; charter "Stale hooks").
+            if (not gone and complete and status.at is not None
+                    and any(a.start is None or status.at >= a.start for a in live)):
+                row = synthesize_idle_waits([replace(row, row_kind=None)], now)[0]
+                row.row_kind = UNMATCHED_HOOK
+            hooks.append((row, status))
+        allocation_rows.extend((_allocation_row(a, bound.get(id(a))), a) for a in running)
     for _, status in foreign:
         if id(status) not in grade:
-            # Its own target's source did not answer here: unknown.
-            rows.append(_hook_row(status, None, UNMATCHED_HOOK, known=False))
-    return rows
+            # Its own target's source did not answer here: unresolved.
+            hooks.append((_hook_row(status, None, UNMATCHED_HOOK), status))
+    # Display parity with attention before the inventory (mark_untracked).
+    by_key = {status.key: status for _, status in records}
+    history = {id(status) for row, status in hooks if row.row_kind == HISTORY}
+    taken: set = set()
+    for row, allocation in allocation_rows:
+        if id(allocation) in bound:
+            continue
+        keys = _display_keys(allocation)
+        # A history record never hides a live job: it is not that job's.
+        if any(k in by_key and by_key[k].state != "ended" and id(by_key[k]) not in history for k in keys):
+            row.shown = False                    # base: a record under its keys tracks it
+            continue
+        for hook, status in hooks:
+            if status.key in keys and status.state == "ended":
+                hook.shown = False               # base: an ended record gives way to the live job
+        if row.key in taken:
+            row.shown = False                    # base: one untracked row per key
+        taken.add(row.key)
+    return [row for row, _ in hooks] + [row for row, _ in allocation_rows]
 
 
 def inventory_payload(capture: Capture) -> Dict[str, Any]:
@@ -681,7 +859,7 @@ def checker_pair(payload: Mapping[str, Any]) -> Dict[str, Any]:
                          scheduler_identity=row.get("scheduler_identity"), job_id=row.get("job_id"),
                          classification=row.get("classification"), hook_binding=row.get("hook_binding"),
                          pane_probe=row.get("pane_probe"), key=row.get("key"), state=row.get("state"),
-                         host=row.get("host")))
+                         host=row.get("host"), shown=row.get("shown", True)))
     return {"sessions": dict(shared, jobs=[dict(a) for a in inventory["allocations"]]),
             "attention": dict(shared, rows=rows)}
 

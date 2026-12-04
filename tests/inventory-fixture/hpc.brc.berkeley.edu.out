@@ -3,6 +3,7 @@
 42480001|sucoder-K-Aggregators|savio4_htc|co_carleton|carleton_htc4_normal|RUNNING|2-12:00:00|n0101.savio4|12:00:06
 42480002|sucoder-K-Aggregators|savio4_htc|co_carleton|carleton_htc4_normal|RUNNING|2-22:00:00|n0102.savio4|2:00:06
 42490000|sucoder-PriceRisk|savio3_htc|fc_ligon|savio_normal|RUNNING|20:00:00|n0201.savio3|4:00:06
+42499999|sucoder-Rho|savio4_htc|co_carleton|carleton_htc4_normal|PENDING|3-00:00:00||0:00
 
 sucoder-squeue-rc 0
 sucoder-identity	ligon	brc	brc-ctl1(10.0.0.1) brc-ctl2(10.0.0.2) 	1796342401
@@ -22,3 +23,6 @@ sucoder-attention-v1	1796342370	ln002.brc.berkeley.edu	claude
 PriceRisk--savio-htc.rec
 sucoder-attention-v1	1796300000	n0200.savio3	claude	
 {"hook_event_name": "Stop", "session_id": "price", "cwd": "/w"}
+Rho--carleton-htc.rec
+sucoder-attention-v1	1795459200	n0230.savio4	claude	41100000
+{"hook_event_name": "Notification", "session_id": "rho", "cwd": "/w", "notification_type": "permission_prompt", "message": "Claude needs your permission to use Bash"}

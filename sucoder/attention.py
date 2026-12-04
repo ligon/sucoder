@@ -270,6 +270,9 @@ class Status:
     hook_binding: Optional[str] = None   # verified, inferred, unmatched
     pane_probe: Optional[str] = None     # not_probed, verified_present, verified_absent, unknown
     scheduler_identity: Optional[str] = None  # verified, unverified, ambiguous
+    # False for a row the display leaves out as it always did (a job its
+    # record already stands for); the inventory keeps it (sucoder.inventory).
+    shown: bool = True
 
     def age(self, now: float) -> Optional[float]:
         return None if self.at is None else max(0.0, now - self.at)
@@ -439,6 +442,7 @@ def _one_line(text: Optional[str], width: int) -> str:
 
 
 def render_table(statuses: Sequence[Status], now: float) -> str:
+    statuses = [s for s in statuses if s.shown]
     if not statuses:
         return "No attention records. Sessions report once launched with attention.hooks enabled."
     rows = [("STATE", "AGE", "MIRROR", "TARGET", "HOST", "DETAIL")]
@@ -457,7 +461,7 @@ def render_table(statuses: Sequence[Status], now: float) -> str:
 
 def render_tmux(statuses: Sequence[Status], now: float, *, max_names: int = 4) -> str:
     """One short line for a tmux ``status-right``: who is waiting, and counts."""
-    ordered = sort_statuses(statuses, now)
+    ordered = sort_statuses([s for s in statuses if s.shown], now)
     waiting = [s for s in ordered if s.state == "waiting"]
     working = sum(1 for s in ordered if s.state == "working")
     idle = sum(1 for s in ordered if s.state == "idle")
@@ -511,7 +515,7 @@ def due_notifications(statuses: Sequence[Status], notified: Set[Tuple[str, Optio
     """
     due = []
     for s in statuses:
-        if s.state != "waiting" or (s.key, s.at) in notified:
+        if not s.shown or s.state != "waiting" or (s.key, s.at) in notified:
             continue
         if (s.kind or "other") not in kinds:
             continue
@@ -525,7 +529,7 @@ def due_notifications(statuses: Sequence[Status], notified: Set[Tuple[str, Optio
 
 def waiting_requests(statuses: Iterable[Status]) -> Set[Tuple[str, Optional[float]]]:
     """The requests already pending, for a watcher's baseline."""
-    return {(s.key, s.at) for s in statuses if s.state == "waiting"}
+    return {(s.key, s.at) for s in statuses if s.shown and s.state == "waiting"}
 
 
 def cache_payload(statuses: Sequence[Status], *, errors: Sequence[str], now: Optional[float] = None,

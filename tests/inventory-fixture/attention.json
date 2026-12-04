@@ -71,6 +71,19 @@
         ]
       },
       {
+        "job_id": "42499999",
+        "mirror_candidates": [
+          "Rho"
+        ],
+        "node": null,
+        "scheduler": "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca",
+        "start_epoch": null,
+        "state": "PENDING",
+        "targets": [
+          "carleton-htc"
+        ]
+      },
+      {
         "job_id": "42473000",
         "mirror_candidates": [
           "Thesis"
@@ -82,13 +95,39 @@
         "targets": [
           "other-gpu"
         ]
+      },
+      {
+        "job_id": "50001",
+        "mirror_candidates": [
+          "Atlas"
+        ],
+        "node": "n0101.lr6",
+        "scheduler": "852b840b323e66b30fd16c9d2c841cffd8f3898dd2ab1c05fd94216e95c0e6a9",
+        "start_epoch": 1796335198,
+        "state": "RUNNING",
+        "targets": [
+          "lr-a"
+        ]
+      },
+      {
+        "job_id": "50001",
+        "mirror_candidates": [
+          "Atlas"
+        ],
+        "node": "n0101.lr6",
+        "scheduler": "61925013e75f77b2d14cf4f3efa44b8d3461eb16a4c0e252fb925d92019efc30",
+        "start_epoch": 1796335198,
+        "state": "RUNNING",
+        "targets": [
+          "lr-b"
+        ]
       }
     ],
     "capture_id": "fixture-2026-12-04",
     "collected_at": 1796342400,
     "coverage": [
       {
-        "count": 5,
+        "count": 6,
         "reason": null,
         "scope": "scheduler",
         "source_id": "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca",
@@ -107,12 +146,28 @@
         "scope": "scheduler",
         "source_id": "74b54c279ce4438727bff95ee07284e43135b2f9d46b6766b9f18fc9d22a8799",
         "state": "unavailable"
+      },
+      {
+        "count": 1,
+        "reason": "IDENTITY_AMBIGUOUS",
+        "scope": "scheduler",
+        "source_id": "852b840b323e66b30fd16c9d2c841cffd8f3898dd2ab1c05fd94216e95c0e6a9",
+        "state": "partial"
+      },
+      {
+        "count": 1,
+        "reason": "IDENTITY_AMBIGUOUS",
+        "scope": "scheduler",
+        "source_id": "61925013e75f77b2d14cf4f3efa44b8d3461eb16a4c0e252fb925d92019efc30",
+        "state": "partial"
       }
     ],
     "scheduler_coverage": {
       "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca": "complete",
+      "61925013e75f77b2d14cf4f3efa44b8d3461eb16a4c0e252fb925d92019efc30": "partial",
       "64e3095ee29cd3238c680295643807c00a56003a9ea068faaff4e56ea63519e3": "complete",
-      "74b54c279ce4438727bff95ee07284e43135b2f9d46b6766b9f18fc9d22a8799": "unknown"
+      "74b54c279ce4438727bff95ee07284e43135b2f9d46b6766b9f18fc9d22a8799": "unknown",
+      "852b840b323e66b30fd16c9d2c841cffd8f3898dd2ab1c05fd94216e95c0e6a9": "partial"
     },
     "sources": [
       {
@@ -152,6 +207,30 @@
           "mendel"
         ],
         "verified": false
+      },
+      {
+        "cluster": null,
+        "configuration_authority": "ligon@vantage",
+        "discovery_account": null,
+        "identity": "unverified",
+        "kind": "scheduler",
+        "source_id": "852b840b323e66b30fd16c9d2c841cffd8f3898dd2ab1c05fd94216e95c0e6a9",
+        "targets": [
+          "lr-a"
+        ],
+        "verified": false
+      },
+      {
+        "cluster": null,
+        "configuration_authority": "ligon@vantage",
+        "discovery_account": null,
+        "identity": "unverified",
+        "kind": "scheduler",
+        "source_id": "61925013e75f77b2d14cf4f3efa44b8d3461eb16a4c0e252fb925d92019efc30",
+        "targets": [
+          "lr-b"
+        ],
+        "verified": false
       }
     ]
   },
@@ -174,6 +253,7 @@
       "scheduler": null,
       "scheduler_identity": null,
       "session_id": "sucoder-local",
+      "shown": true,
       "slurm_job_id": null,
       "source": "local",
       "state": "waiting",
@@ -198,6 +278,7 @@
       "scheduler": null,
       "scheduler_identity": null,
       "session_id": "notes",
+      "shown": true,
       "slurm_job_id": null,
       "source": "brc",
       "state": "waiting",
@@ -222,6 +303,7 @@
       "scheduler": "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca",
       "scheduler_identity": "verified",
       "session_id": "price",
+      "shown": true,
       "slurm_job_id": null,
       "source": "brc",
       "state": "idle",
@@ -246,7 +328,33 @@
       "scheduler": "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca",
       "scheduler_identity": "verified",
       "session_id": "cereal",
+      "shown": true,
       "slurm_job_id": null,
+      "source": "brc",
+      "state": "ended",
+      "target": "carleton-htc",
+      "transcript_path": null
+    },
+    {
+      "at": 1795459200.0,
+      "classification": null,
+      "cwd": "/w",
+      "event": "Notification",
+      "harness": "claude",
+      "hook_binding": "unmatched",
+      "host": "n0230.savio4",
+      "job_id": "41100000",
+      "key": "Rho--carleton-htc",
+      "kind": "permission",
+      "message": "job 41100000 is no longer running",
+      "mirror": "Rho",
+      "pane_probe": null,
+      "row_kind": "history",
+      "scheduler": "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca",
+      "scheduler_identity": "verified",
+      "session_id": "rho",
+      "shown": true,
+      "slurm_job_id": "41100000",
       "source": "brc",
       "state": "ended",
       "target": "carleton-htc",
@@ -270,6 +378,7 @@
       "scheduler": "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca",
       "scheduler_identity": "verified",
       "session_id": "019a-lsms",
+      "shown": true,
       "slurm_job_id": null,
       "source": "brc",
       "state": "waiting",
@@ -294,6 +403,7 @@
       "scheduler": "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca",
       "scheduler_identity": "verified",
       "session_id": null,
+      "shown": false,
       "slurm_job_id": null,
       "source": "brc",
       "state": "untracked",
@@ -318,6 +428,7 @@
       "scheduler": "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca",
       "scheduler_identity": "verified",
       "session_id": "k-agg-2",
+      "shown": true,
       "slurm_job_id": "42480002",
       "source": "brc",
       "state": "waiting",
@@ -342,6 +453,7 @@
       "scheduler": "2ddd3be113734ff24d846cf37492c07d4693b542725f52a09a10d294300f2eca",
       "scheduler_identity": "verified",
       "session_id": null,
+      "shown": false,
       "slurm_job_id": null,
       "source": "brc",
       "state": "untracked",
@@ -366,10 +478,61 @@
       "scheduler": "64e3095ee29cd3238c680295643807c00a56003a9ea068faaff4e56ea63519e3",
       "scheduler_identity": "verified",
       "session_id": "thesis",
+      "shown": true,
       "slurm_job_id": "42473000",
       "source": "other.example",
       "state": "working",
       "target": "other-gpu",
+      "transcript_path": null
+    },
+    {
+      "at": null,
+      "classification": "probe_unknown",
+      "cwd": null,
+      "event": null,
+      "harness": null,
+      "hook_binding": "unmatched",
+      "host": "n0101.lr6",
+      "job_id": "50001",
+      "key": "Atlas--lr-a",
+      "kind": null,
+      "message": "no status hooks; job 50001, 10:00:00 left",
+      "mirror": "Atlas",
+      "pane_probe": "not_probed",
+      "row_kind": "slurm",
+      "scheduler": "852b840b323e66b30fd16c9d2c841cffd8f3898dd2ab1c05fd94216e95c0e6a9",
+      "scheduler_identity": "unverified",
+      "session_id": null,
+      "shown": true,
+      "slurm_job_id": null,
+      "source": "lrc.example",
+      "state": "untracked",
+      "target": "lr-a",
+      "transcript_path": null
+    },
+    {
+      "at": null,
+      "classification": "probe_unknown",
+      "cwd": null,
+      "event": null,
+      "harness": null,
+      "hook_binding": "unmatched",
+      "host": "n0101.lr6",
+      "job_id": "50001",
+      "key": "Atlas--lr-b",
+      "kind": null,
+      "message": "no status hooks; job 50001, 10:00:00 left",
+      "mirror": "Atlas",
+      "pane_probe": "not_probed",
+      "row_kind": "slurm",
+      "scheduler": "61925013e75f77b2d14cf4f3efa44b8d3461eb16a4c0e252fb925d92019efc30",
+      "scheduler_identity": "unverified",
+      "session_id": null,
+      "shown": true,
+      "slurm_job_id": null,
+      "source": "lrc-dtn.example",
+      "state": "untracked",
+      "target": "lr-b",
       "transcript_path": null
     }
   ],

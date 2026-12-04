@@ -11,6 +11,9 @@
     "Both report (ligon, brc, its two controllers): one source with three targets, job 42473000 once.",
     "savio is a login-node target sharing the BRC $HOME: its record stays on the login path.",
     "other-gpu's cluster reuses job number 42473000; mendel.example does not answer.",
+    "lr-a and lr-b reach one cluster through two gateways that report no cluster name: two unverified",
+    "sources, each partial with IDENTITY_AMBIGUOUS, and the display rows attention always showed (I-display).",
+    "Rho's weeks-old prompt has only a pending Rho job left: history, since a pending job keeps nothing live.",
     "Regenerate attention.json and pair.json: python -m tests.test_session_inventory --regenerate"
   ],
   "authority": "ligon@vantage",
@@ -23,7 +26,9 @@
     "CerealDemand",
     "Thesis",
     "SuCoder",
-    "Notes"
+    "Notes",
+    "Rho",
+    "Atlas"
   ],
   "targets": {
     "savio": {
@@ -67,6 +72,21 @@
         "partition": "general",
         "account": "acct"
       }
+    },
+    "lr-a": {
+      "gateway": "lrc.example",
+      "slurm": {
+        "partition": "lr6",
+        "account": "pc_x",
+        "qos": "lr_normal"
+      }
+    },
+    "lr-b": {
+      "gateway": "lrc-dtn.example",
+      "slurm": {
+        "partition": "lr6",
+        "account": "pc_x"
+      }
     }
   },
   "resolution": {
@@ -81,7 +101,9 @@
       "exit": 255,
       "stderr": "ssh: connect to host mendel.example port 22: Connection timed out"
     },
-    "brc#login": "brc.login.out"
+    "brc#login": "brc.login.out",
+    "lrc.example": "lrc.example.out",
+    "lrc-dtn.example": "lrc-dtn.example.out"
   },
   "local": "local"
 }

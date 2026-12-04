@@ -5373,10 +5373,15 @@ def _collect_attention(config, *, local_only: bool, warm_only: bool, logger, deb
     # displaces a scheduler target's record the capture read (and may bind).
     claimed = {status.key for _, status in cluster}
     rows = mark_untracked(merge_statuses([s for s in statuses if s.key not in claimed]), live)
+    scheduled = {name for name, remote in config.targets.items() if getattr(remote, "slurm", None)}
     for row in rows:
         row.row_kind = inv.LOCAL if row.source == "local" else inv.LOGIN_NODE
+        if row.row_kind == inv.LOGIN_NODE and row.target in scheduled:
+            # A scheduler target's record seen only through a login listing
+            # (the capture failed): unresolved, its state kept.
+            row.row_kind, row.hook_binding = inv.UNMATCHED_HOOK, inv.UNMATCHED
     if capture is not None:
-        rows += inv.attention_rows(capture, cluster)
+        rows += inv.attention_rows(capture, cluster, time.time())
         if inventory is not None:
             inventory.update(inv.inventory_payload(capture))
     # Compare actual event times to live processes before advancing a
