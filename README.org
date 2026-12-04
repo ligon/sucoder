@@ -1227,8 +1227,9 @@ Design and open items: [[file:docs/attention.org][docs/attention.org]].
 
 *** Session inventory
 
-=sessions --json= and =attention= build their cluster view from one capture (=sucoder/inventory.py=, issue 172), so each running allocation has one identity in both.
-Per query the capture makes one round trip: =squeue --me=, then the remote's =id -un=, its Slurm =ClusterName= and controllers (=SlurmctldHost=, or =ControlMachine= before Slurm 18.08, from =scontrol show config= under =timeout=; skipped when =sessions --json= has under a second to spare) and its clock, and for =attention= the hook records.
+=sessions --json= and =attention= build their cluster view from the same capture code (=sucoder/inventory.py=, issue 172); =attention --json= carries both views of one capture.
+Once a scheduler's identity is verified, each running allocation has one identity, =(scheduler source, job ID)=, in both views; while it is unverified the two may file it under different source IDs (below).
+Per query the capture makes one round trip: =squeue --me=, then the remote's =id -un=, its Slurm =ClusterName= and controllers (=SlurmctldHost=, or =ControlMachine= before Slurm 18.08, from =scontrol show config= under =timeout=; skipped when =sessions --json= has under three seconds of budget left) and its clock, and for =attention= the hook records.
 Each command keeps its own connections: =sessions --json= its bounded BatchMode SSH, an =attention= listing its tunnel, which may authenticate, and the watcher its warm connections only.
 
 While a scheduler's identity is unverified, tests state these rules:

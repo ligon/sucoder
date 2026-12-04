@@ -491,8 +491,9 @@ def list_sessions(config, budget, *, target=None, fast=False, login_nodes=True, 
     def run(query):
         try:
             # scontrol gets a third of what is left, so a slow controller
-            # costs the identity and never the request's budget; under a
-            # second it is skipped (identity unavailable), not waited for.
+            # costs the identity and never the request's budget; with under
+            # three seconds left it is skipped (identity unavailable), not
+            # waited for.
             seconds = min(inventory.IDENTITY_TIMEOUT, int(budget.remaining() / 3))
             return transport.run(query.remote, query.remote.gateway,
                                  inventory.capture_script(identity_timeout=seconds))

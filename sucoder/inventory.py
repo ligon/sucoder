@@ -89,10 +89,11 @@ def capture_script(records: bool = False, identity_timeout: Optional[int] = None
     :data:`IDENTITY_TIMEOUT`), so a hung controller costs only the identity;
     0 skips it (identity unavailable), for a budget too small to wait.  The
     controllers are the ``SlurmctldHost`` list, or ``ControlMachine`` before
-    Slurm 18.08.  The clock is read after squeue, which keeps a job start
-    computed from it no earlier than the true one, so the start check errs
-    toward leaving a record unmatched (up to the clock skew between login
-    and compute nodes).
+    Slurm 18.08.  The clock is read right after squeue, which keeps a job
+    start computed from it no earlier than the true one, so the start check
+    errs toward leaving a record unmatched (up to the clock skew between
+    login and compute nodes).  It is read before ``scontrol``, so a slow
+    controller does not shift every computed start later.
     """
     seconds = IDENTITY_TIMEOUT if identity_timeout is None else int(identity_timeout)
     probe = ("if command -v timeout >/dev/null 2>&1; then "
@@ -101,11 +102,12 @@ def capture_script(records: bool = False, identity_timeout: Optional[int] = None
     script = (
         "squeue --me --noheader -o " + shlex.quote(CAPTURE_SQUEUE_FORMAT) + "; "
         "printf '\\n\\037sucoder-squeue-rc %s\\n' \"$?\"; "
+        "t=$(date +%s); "
         + probe +
         "h=$(printf '%s\\n' \"$c\" | sed -n 's/^SlurmctldHost[^=]*= *//p' | tr '\\n' ' '); "
         "[ -n \"$h\" ] || h=$(printf '%s\\n' \"$c\" | sed -n 's/^ControlMachine *= *//p' | tr '\\n' ' '); "
         "printf '\\037sucoder-identity\\t%s\\t%s\\t%s\\t%s\\n' \"$(id -un 2>/dev/null)\" "
-        "\"$(printf '%s\\n' \"$c\" | sed -n 's/^ClusterName *= *//p')\" \"$h\" \"$(date +%s)\"; "
+        "\"$(printf '%s\\n' \"$c\" | sed -n 's/^ClusterName *= *//p')\" \"$h\" \"$t\"; "
     )
     if records:
         script += "printf '\\037sucoder-records\\n'; ( " + LIST_RECORDS_SH + " ); "

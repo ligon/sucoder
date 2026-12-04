@@ -393,7 +393,7 @@ def test_verified_merge_in_attention_one_round_trip_one_source(tmp_path):
 
 
 def test_unverified_aliases_sharing_a_query_are_one_ambiguous_row_per_job(tmp_path):
-    """Unverified stays apart, attention (M2): each job is one row under its
+    """Unverified stays apart, attention: each job is one row under its
     winner across the whole query group, or the query's label without one;
     the shared source is ambiguous and never complete; no per-alias copies."""
     cfg = config(tmp_path, brc_aliases())
@@ -461,7 +461,7 @@ START = CLOCK - 119018              # 42473000's start: remote clock minus 1-09:
     ("host mismatch", row(42473000, "LSMS_Library"), record(1796341982, "n0099.savio4"), "unmatched_hook"),
     ("start unknown (no elapsed)", row(42473000, "LSMS_Library", elapsed=None),
      record(1796341982, "n0074.savio4"), "unmatched_hook"),
-    # Pending is not running, so never bound, and never keeps a record live (R1).
+    # Pending is not running, so never bound, and never keeps a record live.
     ("its job is pending", row(42473000, "LSMS_Library", state="PENDING", node=""),
      record(1796341982, "n0074.savio4"), "history"),
 ])
@@ -490,7 +490,7 @@ def test_record_job_id_binds_its_own_job_not_one_on_its_host(tmp_path):
     (job,) = slurm_rows(statuses)
     assert job.classification == "probe_unknown"
     (hook,) = [s for s in statuses if s.row_kind != inv.SLURM]
-    # Its job is gone, but a job of its mirror runs: unresolved, not history (M4).
+    # Its job is gone, but a job of its mirror runs: unresolved, not history.
     assert (hook.row_kind, hook.job_id, hook.state) == ("unmatched_hook", "42000000", "idle")
 
 
@@ -599,7 +599,7 @@ def test_stale_record_is_unknown_under_incomplete_coverage(tmp_path, answer):
     (row(42480001, "K-Aggregators", node="n0101.savio4"), "history"),          # nothing of its mirror
 ])
 def test_record_of_an_ended_job_is_history_only_when_no_job_of_its_mirror_remains(tmp_path, running, kind):
-    """Stale hooks (M4): a record whose job is gone is history only when no
+    """Stale hooks: a record whose job is gone is history only when no
     job of its mirror is in the source at all, under any target or state."""
     cfg = config(tmp_path, {"carleton-htc": target("carleton-htc")})
     rec = record(CLOCK - 30, "n0074.savio4", job="41186399")
@@ -745,10 +745,10 @@ def test_old_caches_still_load_and_new_rows_round_trip():
 
 
 
-# -- red-team round 1 (PR 174) ------------------------------------------------------
+# -- edge cases from review, part 1 ------------------------------------------------------
 
 def test_lone_unverified_target_lists_as_before(tmp_path):
-    """M1: one unknown-account target, identity not reported, is complete and
+    """One unknown-account target, identity not reported, is complete and
     exit 0 as before the inventory: no ambiguity across targets it has not."""
     from sucoder.observation_cli import exit_code
     cfg = config(tmp_path, {"carleton-htc": target("carleton-htc")})
@@ -788,7 +788,7 @@ def _shared_home(tmp_path, event, *, login_at=None, at=None):
     ("SessionEnd", "run 0 | idle 1 | untracked 1", "untracked"),
 ])
 def test_login_target_sharing_home_keeps_its_rows_on_the_login_path(tmp_path, event, line, state):
-    """M3: a login-node target's record read by the capture stays on the login
+    """A login-node target's record read by the capture stays on the login
     path: one login_node row, and the tmux line as before the inventory."""
     statuses, now = _shared_home(tmp_path, event)
     assert att.render_tmux(statuses, now) == line
@@ -799,7 +799,7 @@ def test_login_target_sharing_home_keeps_its_rows_on_the_login_path(tmp_path, ev
 
 
 def test_a_login_copy_never_displaces_a_record_the_capture_bound(tmp_path):
-    """M3, the race: the login path's newer copy of a scheduler target's
+    """The race: the login path's newer copy of a scheduler target's
     record never replaces the capture's bound one."""
     targets = {"savio": RemoteConfig(gateway="brc"), "carleton-htc": target("carleton-htc")}
     cfg = config(tmp_path, targets)
@@ -814,7 +814,7 @@ def test_a_login_copy_never_displaces_a_record_the_capture_bound(tmp_path):
 
 
 def test_login_node_records_in_a_cluster_listing_are_never_history(tmp_path):
-    """M14m: complete coverage with no job of its mirror makes a login-node
+    """Complete coverage with no job of its mirror makes a login-node
     record neither a cluster row nor history; nor a record of a scheduler
     target whose own query failed."""
     targets = {"carleton-htc": target("carleton-htc"), "savio-node": target("savio-node", "down.example")}
@@ -829,7 +829,7 @@ def test_login_node_records_in_a_cluster_listing_are_never_history(tmp_path):
 
 
 def test_more_specific_sibling_does_not_turn_a_live_record_into_history(tmp_path):
-    """M4 (rt-binding finding 2): a job filed under a more specific sibling
+    """A job filed under a more specific sibling
     keeps its mirror's record unresolved, still waiting, never history."""
     targets = {"savio-a": RemoteConfig(gateway="brc", slurm=SlurmConfig(partition="savio3", account="fc_ligon")),
                "savio-b": RemoteConfig(gateway="brc", slurm=SlurmConfig(partition="savio3", account="fc_ligon",
@@ -846,7 +846,7 @@ def test_more_specific_sibling_does_not_turn_a_live_record_into_history(tmp_path
 
 @pytest.mark.parametrize("key", ["LSMS_Library--carleton-htc", "Thesis--carleton-htc"])
 def test_a_record_naming_a_pending_job_is_history_and_never_verified(tmp_path, key):
-    """M11m and R1 (superseding round 1's M6m): a record carrying a pending
+    """A record carrying a pending
     job's ID never binds, and a pending job never keeps a record live, so
     under complete coverage it is history."""
     cfg = config(tmp_path, {"carleton-htc": target("carleton-htc")})
@@ -861,7 +861,7 @@ def test_a_record_naming_a_pending_job_is_history_and_never_verified(tmp_path, k
 
 
 def test_a_bound_ended_record_is_tracked_and_shows_untracked(tmp_path):
-    """M10m: a record bound to a running job whose agent ended is classified
+    """A record bound to a running job whose agent ended is classified
     tracked and displayed untracked, as docs/attention.org says."""
     cfg = config(tmp_path, {"carleton-htc": target("carleton-htc")})
     rec = record(CLOCK - 3600, "n0074.savio4", harness="codex", job="42473000", event="SessionEnd")
@@ -889,7 +889,7 @@ def test_a_bound_ended_record_is_tracked_and_shows_untracked(tmp_path):
      "waiting", ["PriceRisk--savio-htc"]),
 ])
 def test_unresolved_records_are_never_promoted_and_unknown_never_notifies(tmp_path, answer, state, due):
-    """M5 and R4: an unmatched Codex Stop weeks old stays idle and never
+    """An unmatched Codex Stop weeks old stays idle and never
     notifies; a genuine waiting record still waits and notifies, under
     complete or incomplete coverage; incomplete coverage never promotes."""
     cfg = config(tmp_path, {"savio-htc": target("savio-htc")})
@@ -900,7 +900,7 @@ def test_unresolved_records_are_never_promoted_and_unknown_never_notifies(tmp_pa
 
 
 def test_a_failed_query_leaves_a_merged_source_partial(tmp_path):
-    """M6(a), rt-identity C: two gateways report one user and cluster name;
+    """Two gateways report one user and cluster name;
     one squeue fails, so the merged source is partial, and the failed side's
     record is unknown, not history."""
     cfg = config(tmp_path, {"carleton-htc": target("carleton-htc", "a.example"),
@@ -922,7 +922,7 @@ def test_a_failed_query_leaves_a_merged_source_partial(tmp_path):
 
 @pytest.mark.parametrize("controllers, sources", [(("ctl-a", "ctl-b"), 2), (("ctl-a", "ctl-a"), 1), (("", ""), 1)])
 def test_slurmctld_hosts_keep_two_clusters_of_one_name_apart(tmp_path, controllers, sources):
-    """M6(b): one ClusterName and login on two sites merge only when their
+    """One ClusterName and login on two sites merge only when their
     SlurmctldHost lists agree (or neither reports one)."""
     cfg = config(tmp_path, {"carleton-htc": target("carleton-htc", "a.example"),
                             "other-gpu": target("other-gpu", "b.example")})
@@ -935,7 +935,7 @@ def test_slurmctld_hosts_keep_two_clusters_of_one_name_apart(tmp_path, controlle
 
 
 def test_a_hung_scontrol_costs_the_identity_not_the_round_trip(tmp_path, monkeypatch):
-    """M6(c): a controller that does not answer gives identity unavailable,
+    """A controller that does not answer gives identity unavailable,
     within the budget, never a timed-out round trip."""
     import time as _time
     bin_dir = tmp_path / "bin"
@@ -966,7 +966,7 @@ def test_a_hung_scontrol_costs_the_identity_not_the_round_trip(tmp_path, monkeyp
 
 
 def test_a_job_id_record_binds_in_its_reading_source_when_its_alias_query_failed(tmp_path):
-    """M7, rt-identity F: carleton-htc's gateway is down, but brc reads the
+    """carleton-htc's gateway is down, but brc reads the
     shared $HOME and its verified answer holds the record's job."""
     cfg = config(tmp_path, brc_aliases(carleton_htc="hpc"))
     rec = record(CLOCK - 60, "n0074.savio4", job="42473000", event="Notification",
@@ -981,7 +981,7 @@ def test_a_job_id_record_binds_in_its_reading_source_when_its_alias_query_failed
 
 
 def test_a_narrowed_request_does_not_claim_a_job_an_unqueried_target_fits_better(tmp_path):
-    """S1, rt-identity D: -T savio-node does not present a job carleton-htc
+    """-T savio-node does not present a job carleton-htc
     claims more specifically as uniquely savio-node's."""
     targets = {"savio-node": RemoteConfig(gateway="brc", slurm=SlurmConfig(partition="savio4_htc", account=None)),
                "carleton-htc": target("carleton-htc", "hpc")}
@@ -995,7 +995,7 @@ def test_a_narrowed_request_does_not_claim_a_job_an_unqueried_target_fits_better
 
 
 def test_the_inventory_carries_codes_never_raw_text(tmp_path):
-    """S4: coverage reasons are fixed codes; no stderr, exception text or
+    """Coverage reasons are fixed codes; no stderr, exception text or
     unparsed squeue row reaches the inventory (contract :71)."""
     cfg = config(tmp_path, {"carleton-htc": target("carleton-htc"), "other-gpu": target("other-gpu", "b.example"),
                             "savio-htc": target("savio-htc", "c.example")})
@@ -1022,17 +1022,17 @@ def test_a_leading_zero_job_id_still_binds(tmp_path):
 
 
 def test_checker_pair_states_actionable_allocation_for_every_row(tmp_path):
-    """S2: every non-slurm row says actionable_allocation false, explicitly."""
+    """Every non-slurm row says actionable_allocation false, explicitly."""
     payload, pair = render_fixture()
     assert all(r["actionable_allocation"] is (r["kind"] == "slurm") for r in pair["attention"]["rows"])
     assert {r["kind"] for r in pair["attention"]["rows"] if not r["actionable_allocation"]} == {
         "local", "login_node", "unmatched_hook", "history"}
 
 
-# -- red-team round 2 (PR 174) ------------------------------------------------------
+# -- edge cases from review, part 2 ------------------------------------------------------
 
 def test_i_v1_configured_accounts_sharing_a_query_list_as_before(tmp_path):
-    """I-v1 (R3, X2b): configured-account targets that share a query keep
+    """I-v1: configured-account targets that share a query keep
     their sources and status, complete with exit 0, as when apart."""
     from sucoder.observation_cli import exit_code
     first = target("savio-htc", user="ligon")
@@ -1055,7 +1055,7 @@ def test_i_v1_configured_accounts_sharing_a_query_list_as_before(tmp_path):
 
 @pytest.mark.parametrize("narrow, rows", [(None, [["a"], ["b"]]), ("b", [["b"]]), ("a", [["a"]])])
 def test_i_v1_narrowing_unverified_equals_base(tmp_path, narrow, rows):
-    """I-v1 (R3, regress narrow_cmp): with or without --target, unverified
+    """I-v1: with or without --target, unverified
     sources list exactly as base 3ae485d did (recorded: complete, exit 0)."""
     from sucoder.observation_cli import exit_code
     cfg = config(tmp_path, {"a": RemoteConfig(gateway="g", remote_user="u1", slurm=SlurmConfig(partition="p",
@@ -1074,7 +1074,7 @@ def test_i_v1_narrowing_unverified_equals_base(tmp_path, narrow, rows):
 
 
 def test_i_display_unverified_across_gateways_equals_base(tmp_path):
-    """I-display (R2, X1c): one cluster through two gateways, no identity:
+    """Display rule: one cluster through two gateways, no identity:
     the rows attention always showed (one per gateway, each under the target
     it matches); the ambiguity is in the inventory only."""
     targets = {"savio-node": RemoteConfig(gateway="brc", slurm=SlurmConfig(partition="savio4_htc", account=None)),
@@ -1090,7 +1090,7 @@ def test_i_display_unverified_across_gateways_equals_base(tmp_path):
 
 
 def test_i_display_unresolved_aliases_match_among_the_gateways_targets(tmp_path):
-    """I-display (R2, regress A): with ssh -G unresolved and no identity, each
+    """Display rule: with ssh -G unresolved and no identity, each
     job is matched among all the gateway's targets, as before, never filed
     under a lone alias it does not fit."""
     cfg = config(tmp_path, brc_aliases())
@@ -1104,7 +1104,7 @@ def test_i_display_unresolved_aliases_match_among_the_gateways_targets(tmp_path)
 
 
 def test_a_lone_unknown_account_source_is_partial_when_others_are_configured(tmp_path):
-    """R2: an unknown-account unverified source, with another scheduler source
+    """An unknown-account unverified source, with another scheduler source
     configured, is partial with IDENTITY_AMBIGUOUS in the inventory, so the
     checker lists it as incomplete; v1 is unchanged (complete)."""
     cfg = config(tmp_path, {"carleton-htc": target("carleton-htc"), "other-gpu": target("other-gpu", "o.example")})
@@ -1124,7 +1124,7 @@ def test_a_lone_unknown_account_source_is_partial_when_others_are_configured(tmp
     (row(42473000, "LSMS_Library", elapsed="12-00:00:00"), "unmatched_hook"),             # one its target fits, older
 ])
 def test_a_pending_or_incompatible_job_never_revives_a_stale_prompt(tmp_path, rows, kind):
-    """R1: only a non-pending job of the record's mirror that its target could
+    """Only a non-pending job of the record's mirror that its target could
     hold keeps a stale prompt live; a watcher whose baseline saw it as
     history is not notified when a pending job appears."""
     cfg = config(tmp_path, {"carleton-htc": target("carleton-htc"), "savio-htc": target("savio-htc")})
@@ -1142,7 +1142,7 @@ def test_a_pending_or_incompatible_job_never_revives_a_stale_prompt(tmp_path, ro
 
 
 def test_a_verified_job_that_fits_a_failed_sibling_keeps_its_candidates(tmp_path):
-    """R3 (X3): a verified source's job that also fits a target whose query
+    """A verified source's job that also fits a target whose query
     failed keeps the full candidate list and IDENTITY_AMBIGUOUS, in v1 and in
     attention; it is never uniquely the queried target's."""
     targets = {"savio-node": RemoteConfig(gateway="brc", slurm=SlurmConfig(partition="savio4_htc", account=None)),
@@ -1158,7 +1158,7 @@ def test_a_verified_job_that_fits_a_failed_sibling_keeps_its_candidates(tmp_path
 
 @pytest.mark.parametrize("answer", ["rc1", "badrow", "ambiguous"])
 def test_incomplete_coverage_keeps_a_waiting_prompt_as_before(tmp_path, answer):
-    """R4 (amended charter): under incomplete coverage an unresolved prompt
+    """Under incomplete coverage an unresolved prompt
     keeps its state, shows WAIT and notifies, as before the inventory; it is
     neither tracked nor history (its host fits no job, so nothing binds it)."""
     live = record(CLOCK - 30, "n0099.savio4", event="Notification", notification_type="permission_prompt",
@@ -1185,7 +1185,7 @@ def test_incomplete_coverage_keeps_a_waiting_prompt_as_before(tmp_path, answer):
 
 
 def test_a_scheduler_record_seen_only_by_the_login_path_is_unresolved(tmp_path):
-    """R4 (capture timeout): a scheduler target's record that arrives only
+    """A scheduler target's record that arrives only
     through the login path, the capture having failed, is unresolved
     (unmatched_hook, state kept), not a login-node row."""
     targets = {"savio": RemoteConfig(gateway="brc"), "carleton-htc": target("carleton-htc")}
@@ -1203,7 +1203,7 @@ def test_a_scheduler_record_seen_only_by_the_login_path_is_unresolved(tmp_path):
 @pytest.mark.parametrize("case, promoted", [
     ("sibling", True), ("two_jobs_one_node", True), ("start_unknown", True), ("older_than_job", None)])
 def test_codex_idle_promotion_needs_a_job_that_could_be_its(tmp_path, case, promoted):
-    """S1: an unbound Codex idle record under complete coverage becomes a
+    """An unbound Codex idle record under complete coverage becomes a
     waiting request only when it postdates the start of a non-pending job of
     its mirror that its target fits (start unknown allows it)."""
     if case == "sibling":
@@ -1222,13 +1222,13 @@ def test_codex_idle_promotion_needs_a_job_that_could_be_its(tmp_path, case, prom
         key, host = "LSMS_Library--carleton-htc", "n0099.savio4" if case != "two_jobs_one_node" else "n0074.savio4"
     statuses, _, _, _ = collect(cfg, {"brc": reply(rows, records={key: record(CLOCK - 600, host, "codex")})})
     (hook,) = [s for s in statuses if s.row_kind != inv.SLURM]
-    # None: older than the only job that could be its, so history (round 4, item 3).
+    # None: older than the only job that could be its, so history.
     assert (hook.state, hook.kind) == {True: ("waiting", "idle"), None: ("ended", None)}[promoted]
     assert [s.key for s in att.due_notifications(statuses, set(), NOW)] == ([key] if promoted else [])
 
 
 def test_a_verified_binding_needs_the_jobs_mirror(tmp_path):
-    """S2 (mutant M16): a record carrying a job's ID but naming another
+    """A record carrying a job's ID but naming another
     mirror is not bound to that job."""
     cfg = config(tmp_path, {"carleton-htc": target("carleton-htc")})
     rec = record(CLOCK - 30, "n0074.savio4", job="42473000", event="Notification",
@@ -1240,7 +1240,7 @@ def test_a_verified_binding_needs_the_jobs_mirror(tmp_path):
 
 
 def test_controlmachine_stands_in_for_slurmctldhost(tmp_path):
-    """S3: before Slurm 18.08 the controller is ControlMachine."""
+    """Before Slurm 18.08 the controller is ControlMachine."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     for name, body in {"squeue": "true", "id": "echo ligon",
@@ -1253,7 +1253,7 @@ def test_controlmachine_stands_in_for_slurmctldhost(tmp_path):
 
 
 def test_a_tiny_budget_skips_the_identity_probe(tmp_path):
-    """S4: at --timeout 1 the identity probe is skipped (identity unavailable),
+    """At --timeout 1 the identity probe is skipped (identity unavailable),
     so the answer is base's, not TIMEOUT."""
     from sucoder.observation_cli import exit_code
     assert "scontrol" not in inv.capture_script(identity_timeout=0)
@@ -1277,7 +1277,7 @@ def test_a_tiny_budget_skips_the_identity_probe(tmp_path):
 
 
 def test_a_target_named_with_double_dash_resolves(tmp_path):
-    """S5: record keys resolve against the configured names, so a target
+    """Record keys resolve against the configured names, so a target
     named with "--" binds; a key that fits two (mirror, target) pairs is
     unresolved."""
     cfg = config(tmp_path, {"carleton--htc": target("carleton-htc")})
@@ -1292,7 +1292,7 @@ def test_a_target_named_with_double_dash_resolves(tmp_path):
     assert inv.resolve_key("A--b", ["A"], ["b"]) == ("A", "b")
 
 
-# -- red-team round 4 (PR 174) ------------------------------------------------------
+# -- edge cases from review, part 4 ------------------------------------------------------
 
 def _vantage(tmp_path, only=None):
     """The vantage topology: a login-node target and Slurm aliases on brc."""
@@ -1341,7 +1341,7 @@ def test_i_display_unverified_cases_equal_base(tmp_path, case, only, rows, recor
 
 
 def test_mixed_identity_on_one_gateway_shows_each_job_once(tmp_path):
-    """Round 4 item 2 (R3a): one query verified and one not, on one gateway
+    """One query verified and one not, on one gateway
     with differing ssh -G: the job shows once, under the target it fits, and
     no query label becomes a key."""
     cfg = config(tmp_path, {"savio-node": target("savio-node", "brc", user="ligon", HostName="brc-a"),
@@ -1357,7 +1357,7 @@ def test_mixed_identity_on_one_gateway_shows_each_job_once(tmp_path):
 
 
 def test_i_v1_lists_unverified_sources_in_configured_order(tmp_path):
-    """Round 4 item 1 (identity "order" case): sources, coverage and sessions
+    """Sources, coverage and sessions
     come in base order, by each source's first configured target, even when
     a shared query groups a and c ahead of b."""
     cfg = config(tmp_path, {"a": target("savio-node", "g1"), "b": target("carleton-htc", "g2"),
@@ -1377,7 +1377,7 @@ def test_i_v1_lists_unverified_sources_in_configured_order(tmp_path):
 
 @pytest.mark.parametrize("variant", ["pins_edited", "multinode", "start_unknown"])
 def test_a_job_on_the_records_host_keeps_it_live_though_its_pins_changed(tmp_path, variant):
-    """Round 4 item 3 (rt-binding round 3, finding 1): jobs launched under
+    """Jobs launched under
     pins since edited no longer fit their target, but one runs on the
     record's host and started before it, so the unbound prompt stays live
     (unmatched, waiting), never history.  Each variant keeps inference out:
@@ -1397,7 +1397,7 @@ def test_a_job_on_the_records_host_keeps_it_live_though_its_pins_changed(tmp_pat
 
 
 def test_a_stale_prompt_does_not_return_after_a_watcher_restart(tmp_path):
-    """Round 4 item 3 (rt-binding round 3, finding 2): a new job of the same
+    """A new job of the same
     mirror and target started after the record cannot have written it, so
     the record stays history; a watcher starting afresh is not notified."""
     cfg = config(tmp_path, {"carleton-htc": target("carleton-htc")})
@@ -1412,7 +1412,7 @@ def test_a_stale_prompt_does_not_return_after_a_watcher_restart(tmp_path):
 
 
 def test_no_idle_promotion_when_the_answer_is_partial(tmp_path):
-    """Round 4 item 4 (mutant M17): a live but unbound Codex idle record of a
+    """A live but unbound Codex idle record of a
     verified source is not promoted when the scheduler's answer is partial."""
     cfg = config(tmp_path, {"carleton-htc": target("carleton-htc")})
     rows = row(42473000, "LSMS_Library") + "not|a|row\n"
@@ -1425,7 +1425,7 @@ def test_no_idle_promotion_when_the_answer_is_partial(tmp_path):
 
 
 def test_a_record_naming_a_running_job_of_another_mirror_is_not_history(tmp_path):
-    """Round 4 item 4 (mutant M6): the job a record names still runs, under
+    """The job a record names still runs, under
     another mirror, so complete coverage does not make it history."""
     cfg = config(tmp_path, {"carleton-htc": target("carleton-htc")})
     rec = record(CLOCK - 30, "n0074.savio4", job="42473000", event="Notification",
@@ -1437,7 +1437,7 @@ def test_a_record_naming_a_running_job_of_another_mirror_is_not_history(tmp_path
 
 
 def test_a_history_record_never_hides_a_live_job(tmp_path):
-    """Round 4 item 4 (mutant M28): a job no single target claims is filed
+    """A job no single target claims is filed
     under its gateway; a history record under one of its candidate keys does
     not stand for it, so its untracked row shows."""
     cfg = config(tmp_path, {"carleton-htc": target("carleton-htc"), "savio-htc": target("savio-htc")})
@@ -1452,7 +1452,7 @@ def test_a_history_record_never_hides_a_live_job(tmp_path):
 
 
 def test_a_target_pinning_nothing_keeps_its_records_live(tmp_path):
-    """Round 4 item 4 (mutant M31): a target that pins no partition, account
+    """A target that pins no partition, account
     or qos could hold any job of its mirror, so its record stays live."""
     cfg = config(tmp_path, {"loose": RemoteConfig(gateway="brc", slurm=SlurmConfig(partition="", account=None))})
     job = row(42473000, "LSMS_Library", node="n0300.savio4", elapsed="2:00:00")
@@ -1466,7 +1466,7 @@ def test_a_target_pinning_nothing_keeps_its_records_live(tmp_path):
 # -- final narrow fix (PR 174): stale hooks whatever the identity ----------------
 
 def test_no_idle_promotion_in_an_unverified_source_after_a_failed_answer(tmp_path):
-    """Mutant M17u: an unverified record whose gateway's answer failed is
+    """An unverified record whose gateway's answer failed is
     unresolved, never promoted, though another gateway's job is live for it."""
     cfg = config(tmp_path, {"savio-node": target("savio-node", "brc"), "savio-htc": target("savio-htc", "hpc")},
                  mirrors=("Thesis",))
@@ -1495,7 +1495,7 @@ def test_an_unverified_record_is_live_for_a_job_in_any_captured_answer(tmp_path)
 
 
 def test_an_unreadable_host_list_keeps_a_record_live(tmp_path):
-    """Mutant M37: a %N host list the check cannot read cannot rule the
+    """A %N host list the check cannot read cannot rule the
     record's host out, so the record stays live, unresolved and waiting."""
     cfg = config(tmp_path, {"carleton-htc": target("carleton-htc"), "savio-htc": target("savio-htc")})
     job = row(42490000, "LSMS_Library", "savio-htc", node="n0[201-202].savio3,n1[001-002].savio3", elapsed="1:00:00")
@@ -1509,7 +1509,7 @@ def test_an_unreadable_host_list_keeps_a_record_live(tmp_path):
 
 @pytest.mark.parametrize("cluster", ["brc", None])
 def test_a_record_a_few_seconds_before_its_job_start_stays_live(tmp_path, cluster):
-    """Skew (rt-regress skew_case): a waiting record stamped 3 s before the
+    """Skew: a waiting record stamped 3 s before the
     computed start of its job, the compute clock running behind, is not
     inferred (strict) but is live within SKEW_TOLERANCE: it keeps its
     state and notifies; 30 s before, with nothing else, it is history."""
@@ -1611,9 +1611,9 @@ def test_recorded_fixture_cases():
     assert rows[("history", "CerealDemand--carleton-htc", None)]["state"] == "ended"
     assert rows[("slurm", "Thesis--other-gpu", "42473000")]["scheduler"] == other["source_id"]
     assert rows[("local", "SuCoder--local", None)]["state"] == "waiting"
-    # R1: Rho's weeks-old prompt is history; its only job is pending.
+    # Rho's weeks-old prompt is history; its only job is pending.
     assert rows[("history", "Rho--carleton-htc", "41100000")]["state"] == "ended"
-    # I-display: one cluster through two unverified gateways, a row each, as before.
+    # Display rule: one cluster through two unverified gateways, a row each, as before.
     lr = {s["targets"][0]: s for s in inventory["sources"] if s["targets"] in (["lr-a"], ["lr-b"])}
     assert {k: (v["identity"], coverage[v["source_id"]]) for k, v in lr.items()} == {
         "lr-a": ("unverified", "partial"), "lr-b": ("unverified", "partial")}

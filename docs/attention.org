@@ -178,7 +178,8 @@ The cluster check does not probe panes, so a job whose agent has exited (its pan
 
 *** One capture: allocations, bindings and history
 
-The cluster half of the listing, the watcher's cache and =--json= come from one capture (=sucoder/inventory.py=, issue 172), the same one =sessions --json= renders, so a running allocation has one identity, =(scheduler source, job ID)=, in both.
+The cluster half of the listing, the watcher's cache and =--json= come from one capture (=sucoder/inventory.py=, issue 172), built by the same code =sessions --json= uses.
+Once the scheduler's identity is verified, a running allocation has one identity, =(scheduler source, job ID)=, in both; while it is unverified, =sessions --json= keeps its per-alias sources and the inventory a combined one, so their source IDs differ.
 Per query group the round trip runs =squeue= in the capture's own format (=SQUEUE_FORMAT= plus =%M=, elapsed), then prints the remote's =id -un=, its =ClusterName= and controllers (=SlurmctldHost=, or =ControlMachine= before Slurm 18.08) from =scontrol show config= (under =timeout 5=, so a hung controller costs only the identity) and =date +%s=, then the records.
 Targets share a query when =ssh -G= resolves them identically, and share a scheduler source when their remote reports the same user, cluster name and controllers.
 A merged source's coverage is the worst of its queries'.
