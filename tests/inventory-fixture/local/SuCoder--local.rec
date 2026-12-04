@@ -1,0 +1,2 @@
+sucoder-attention-v1	1796342350	vantage	claude	
+{"hook_event_name": "Notification", "session_id": "sucoder-local", "cwd": "/w", "notification_type": "idle_prompt", "message": "Claude is waiting for your input"}

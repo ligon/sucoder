@@ -21,8 +21,7 @@ import yaml
 
 from .observation_process import Budget, Capture, ObservationFailure, capture
 from .session import RemoteSession
-from .sessions_report import (SQUEUE_FORMAT, SESSION_PANE_PROBE_SH,
-                              parse_squeue, parse_pane_status, match_target)
+from .sessions_report import SESSION_PANE_PROBE_SH, match_target, parse_pane_status
 from .mirror import _sanitize_session_token, confined_tmux_target
 
 VERSION = "1.0"
@@ -262,13 +261,14 @@ def source_id(authority, endpoint, account, target, kind):
 def endpoint_for(remote, target):
     # Options can alter routing (HostName, Port, ProxyCommand). Rather than
     # fingerprint secrets or assume equivalent aliases, isolate such targets.
-    distinct = any(k.lower() != "user" for k in remote.ssh_options)
+    # getattr: the attention collector also passes plain target objects.
+    distinct = any(k.lower() != "user" for k in getattr(remote, "ssh_options", None) or {})
     return [remote.gateway, target if distinct else None]
 
 
 def account_for(remote):
-    return remote.remote_user or next((v for k, v in remote.ssh_options.items()
-                                       if k.lower() == "user"), None)
+    return getattr(remote, "remote_user", None) or next(
+        (v for k, v in (getattr(remote, "ssh_options", None) or {}).items() if k.lower() == "user"), None)
 
 
 def pane_class(text):
@@ -326,6 +326,19 @@ class Transport:
         elif remote.cert_file:
             opts += ["-i", str(remote.cert_file)]
         return opts, lock_key
+
+    def resolve(self, remote, host):
+        """``ssh -G`` under this transport's own options; local, never connects.
+
+        Targets resolving identically share one capture query
+        (sucoder.inventory).  ``None`` on failure keeps them apart.
+        """
+        try:
+            options, _ = self.options(remote, host)
+            reply = self.runner(["ssh", "-G", *options, "--", host], self.budget)
+        except ObservationFailure:
+            return None
+        return reply.stdout if reply.returncode == 0 and reply.stdout else None
 
     def run(self, remote, host, script):
         from .tunnel import session_lock
@@ -449,7 +462,18 @@ def read_records(config, selected, result):
     return records
 
 
-def list_sessions(config, budget, *, target=None, fast=False, login_nodes=True, transport=None):
+def list_sessions(config, budget, *, target=None, fast=False, login_nodes=True, transport=None,
+                  resolver=None):
+    """Version 1.0 ``list_sessions`` from one inventory capture (issue 172).
+
+    Scheduler sources come from sucoder.inventory: aliases whose remote
+    reports the same user and Slurm cluster are one source, which is the
+    demonstrated equivalence the contract requires before merging (:89-90);
+    without that report each keeps today's source.  *resolver*
+    ``(remote, host) -> ssh -G text`` defaults to the transport's own.
+    """
+    from . import inventory
+
     result = Result("list_sessions", budget)
     selected = [target] if target else sorted(config.targets)
     data = dict(scope="configured_remote_targets", selected_targets=selected, sessions=[], records=[])
@@ -462,46 +486,64 @@ def list_sessions(config, budget, *, target=None, fast=False, login_nodes=True, 
         return result.finish()
     transport = transport or Transport(budget)
     records = read_records(config, selected, result)
-    groups = {}
+    resolve = resolver or getattr(transport, "resolve", None)
+
+    def run(query):
+        try:
+            # scontrol gets a third of what is left, so a slow controller
+            # costs the identity and never the request's budget; with under
+            # three seconds left it is skipped (identity unavailable), not
+            # waited for.
+            seconds = min(inventory.IDENTITY_TIMEOUT, int(budget.remaining() / 3))
+            return transport.run(query.remote, query.remote.gateway,
+                                 inventory.capture_script(identity_timeout=seconds))
+        except ObservationFailure as exc:
+            raise inventory.QueryFailed("timeout" if exc.code == "TIMEOUT" else "unavailable",
+                                        exc.code, exc.code) from None
+    queries = inventory.plan(config.targets, result.authority,
+                             resolve and (lambda name, remote: resolve(remote, remote.gateway)),
+                             selected=selected)
+    snapshot = inventory.take(queries, run, targets=config.targets, mirrors=list(config.mirrors),
+                              authority=result.authority, legacy_text=True)
     by_target = {}
     for name, remote in config.targets.items():
-        if not remote.slurm:
-            continue
-        sid = source_id(result.authority, endpoint_for(remote, name), account_for(remote), name, "scheduler")
-        groups.setdefault(sid, []).append(name)
-        by_target[name] = sid
+        if remote.slurm:
+            by_target[name] = source_id(result.authority, endpoint_for(remote, name), account_for(remote),
+                                        name, "scheduler")
+    # While the identity is unverified the listing is the pre-inventory one
+    # (I-v1); a verified source carries its own candidates (contract :103-104).
+    listings = inventory.sessions_listings(snapshot)
+    for listing in listings:
+        by_target.update(dict.fromkeys(listing.targets, listing.source_id))
     complete = set()
     # Reconciliation uses ALL live rows of a source, before target narrowing.
     live = {}
-    for sid, names in groups.items():
+    for listing in listings:
+        sid, names = listing.source_id, listing.targets
         if not set(names).intersection(selected):
             continue
-        remote = config.targets[names[0]]
-        result.source(sid, "scheduler", names, account_for(remote))
+        result.source(sid, "scheduler", names, listing.account)
         try:
-            output = transport.run(remote, remote.gateway,
-                                   "squeue --me --noheader -o " + shlex.quote(SQUEUE_FORMAT))
-            jobs, bad = parse_squeue(output)
-            if bad:
-                result.error("PROBE_FAILED", sid)
+            if listing.state not in ("complete", "partial"):
+                raise ObservationFailure(listing.reason)
+            if listing.state == "partial":
+                result.error(listing.reason or "PROBE_FAILED", sid)
             else:
                 complete.add(sid)
-            live[sid] = {str(j.job_id) for j in jobs}
-            result.coverage(sid, "scheduler", "partial" if bad else "complete", len(jobs))
+            live[sid] = {allocation.job_id for allocation, _, _ in listing.rows}
+            result.coverage(sid, "scheduler", listing.state, len(listing.rows))
             pane_scripts = []
             pane_rows = {}
-            for job in jobs:
+            for allocation, winner, targets in listing.rows:
                 budget.check()
-                winner = match_target(job, config.targets, names)
+                job, mirrors = allocation.job, allocation.mirrors
                 if winner and winner not in selected:
                     continue
-                targets = [winner] if winner else list(names)
-                mirrors = [m for m in config.mirrors if _sanitize_session_token(m) == job.token]
                 if winner is None or len(mirrors) > 1:
                     result.error("IDENTITY_AMBIGUOUS", sid)
-                row = dict(key=dict(source_id=sid, kind="slurm", job_id=str(job.job_id),
+                row = dict(key=dict(source_id=sid, kind="slurm", job_id=allocation.job_id,
                                     socket=None, session_name=None), targets=targets,
-                           mirror_candidates=mirrors, scheduler_state=job.state, node=job.node or None,
+                           mirror_candidates=list(mirrors), scheduler_state=job.state, node=job.node or None,
                            pane="not_probed" if fast else "unknown", record_keys=[])
                 data["sessions"].append(row)
                 if len(data["sessions"]) > 500:
@@ -516,8 +558,10 @@ def list_sessions(config, budget, *, target=None, fast=False, login_nodes=True, 
                     # Slurm jobs; never SSH to a scheduler nodelist.
                     script = "TMPDIR=/tmp srun --jobid=" + str(job.job_id) + " --overlap --quiet --chdir=/tmp " + script
                     pane_scripts.append("printf '%s\\t' " + shlex.quote(str(job.job_id)) + "; " + script + "; printf '\\n'")
-                    pane_rows[str(job.job_id)] = row
+                    pane_rows[allocation.job_id] = (row, allocation)
+                    allocation.pane = "unknown"  # asked; only an answer says more
             if pane_scripts:
+                remote = listing.remote
                 try:
                     panes = transport.run(remote, remote.gateway, "\n".join(pane_scripts))
                     seen = set()
@@ -529,12 +573,12 @@ def list_sessions(config, budget, *, target=None, fast=False, login_nodes=True, 
                             result.error("PROBE_FAILED", sid)
                             continue
                         seen.add(number)
-                        pane_rows[number]["pane"] = pane_class(status)
+                        pane_rows[number][0]["pane"] = pane_rows[number][1].pane = pane_class(status)
                 except ObservationFailure as exc:
                     result.error(exc.code, sid)
             unknown = sum(r["pane"] == "unknown" for r in data["sessions"] if r["key"]["source_id"] == sid)
             result.coverage(sid, "panes", "skipped" if fast else ("partial" if unknown else "complete"),
-                            None if fast else len(jobs) - unknown, "PROBE_FAILED" if unknown else None)
+                            None if fast else len(listing.rows) - unknown, "PROBE_FAILED" if unknown else None)
         except ObservationFailure as exc:
             result.coverage(sid, "scheduler", "timeout" if exc.code == "TIMEOUT" else "unavailable",
                             reason=exc.code)

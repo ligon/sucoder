@@ -145,9 +145,11 @@ def hook_shell_command(key: Optional[str], *, event: Optional[str] = None,
                        harness: str = CLAUDE) -> str:
     """The shell command a hook runs: payload on stdin -> record.
 
-    Writes a header line (format, epoch seconds, host, harness) and then the
-    payload to a temporary file beside the record and renames it into place,
-    so a reader never sees a torn record.  ``$SUCODER_ATTENTION_DIR``
+    Writes a header line (format, epoch seconds, host, harness, Slurm job)
+    and then the payload to a temporary file beside the record and renames
+    it into place, so a reader never sees a torn record.  The job field is
+    ``$SLURM_JOB_ID`` when it is all digits, else empty: it binds the record
+    to its allocation exactly (sucoder.inventory).  ``$SUCODER_ATTENTION_DIR``
     overrides the directory (tests; unusual homes).
 
     With *key* ``None`` the key is read from ``$SUCODER_ATTENTION_KEY`` at
@@ -172,9 +174,12 @@ def hook_shell_command(key: Optional[str], *, event: Optional[str] = None,
         body = f"cat >/dev/null; printf '{{\"hook_event_name\":\"{event}\"{extra}}}'"
     else:
         body = f"head -c {MAX_RECORD_BYTES}"
-    stamp = f'"%s\\t%s\\t%s\\t%s\\n" {RECORD_HEADER} "$(date +%s)" "$(hostname)" {harness}'
+    stamp = f'"%s\\t%s\\t%s\\t%s\\t%s\\n" {RECORD_HEADER} "$(date +%s)" "$(hostname)" {harness} "$j"'
     return (
         guard
+        # The local_tier guard: only an all-digit id is a job (ledger
+        # session-inventory, hook binding); anything else writes empty.
+        + 'case "${SLURM_JOB_ID:-}" in ""|*[!0-9]*) j="";; *) j="$SLURM_JOB_ID";; esac; '
         + f'd="${{{DIR_ENV}:-$HOME/{RECORD_DIR}}}"; '
         'mkdir -p "$d" 2>/dev/null || exit 0; '
         f't="$d/.{name}.$$"; '
@@ -221,7 +226,8 @@ def codex_overrides() -> List[str]:
     Identical for every launch -- the key comes from ``$SUCODER_ATTENTION_KEY``
     -- because Codex trusts a ``-c`` hook by a hash of its definition: one
     review per account, not one per mirror.  Changing anything here (the
-    command, a matcher, a timeout) asks every account to review again.
+    command, a matcher, a timeout) asks every account to review again; the
+    header's Slurm job field did, once (README, "Session inventory").
     """
     args: List[str] = []
     for event in CODEX_EVENTS:
@@ -254,6 +260,19 @@ class Status:
     transcript_path: Optional[str] = None
     source: str = "local"
     harness: Optional[str] = None
+    slurm_job_id: Optional[str] = None   # the header's fifth field, when the hook ran in a job
+    # The session inventory's row fields (sucoder.inventory).  ``kind``
+    # above is the kind of request, so the kind of row is ``row_kind``.
+    row_kind: Optional[str] = None       # slurm, local, login_node, unmatched_hook, history
+    scheduler: Optional[str] = None      # the inventory's scheduler source id
+    job_id: Optional[str] = None
+    classification: Optional[str] = None  # tracked, untracked, agent_absent, probe_unknown
+    hook_binding: Optional[str] = None   # verified, inferred, unmatched
+    pane_probe: Optional[str] = None     # not_probed, verified_present, verified_absent, unknown
+    scheduler_identity: Optional[str] = None  # verified, unverified, ambiguous
+    # False for a row the display leaves out as it always did (a job its
+    # record already stands for); the inventory keeps it (sucoder.inventory).
+    shown: bool = True
 
     def age(self, now: float) -> Optional[float]:
         return None if self.at is None else max(0.0, now - self.at)
@@ -277,6 +296,8 @@ def parse_record(key: str, text: str, *, source: str = "local") -> Status:
     status.host = fields[2].strip() or None
     harness = fields[3].strip() if len(fields) > 3 else ""
     status.harness = harness if harness in (CLAUDE, CODEX) else CLAUDE
+    job = fields[4].strip() if len(fields) > 4 else ""
+    status.slurm_job_id = job if job.isascii() and job.isdigit() else None
     try:
         payload = json.loads(body) if body.strip() else {}
     except ValueError:
@@ -421,6 +442,7 @@ def _one_line(text: Optional[str], width: int) -> str:
 
 
 def render_table(statuses: Sequence[Status], now: float) -> str:
+    statuses = [s for s in statuses if s.shown]
     if not statuses:
         return "No attention records. Sessions report once launched with attention.hooks enabled."
     rows = [("STATE", "AGE", "MIRROR", "TARGET", "HOST", "DETAIL")]
@@ -439,7 +461,7 @@ def render_table(statuses: Sequence[Status], now: float) -> str:
 
 def render_tmux(statuses: Sequence[Status], now: float, *, max_names: int = 4) -> str:
     """One short line for a tmux ``status-right``: who is waiting, and counts."""
-    ordered = sort_statuses(statuses, now)
+    ordered = sort_statuses([s for s in statuses if s.shown], now)
     waiting = [s for s in ordered if s.state == "waiting"]
     working = sum(1 for s in ordered if s.state == "working")
     idle = sum(1 for s in ordered if s.state == "idle")
@@ -468,11 +490,14 @@ def synthesize_idle_waits(statuses: Iterable[Status], now: float,
     ``idle``, dated when the minute ran out -- the same request a Claude
     session would have raised, so ``notify_kinds`` and
     ``notify_after_minutes`` treat both alike.  Its ``(key, at)`` is stable
-    across passes, so it notifies once.
+    across passes, so it notifies once.  A record no running allocation
+    claims (row_kind unmatched_hook or history) is not promoted: its idle
+    may be weeks old (sucoder.inventory).
     """
     out = []
     for s in statuses:
         if (s.harness == CODEX and s.state == "idle" and s.event in ("Stop", "Interrupt")
+                and s.row_kind not in ("unmatched_hook", "history")
                 and s.at is not None and now - s.at >= after):
             s = Status(**{**s.as_dict(), "state": "waiting", "kind": "idle",
                           "at": s.at + after, "message": "Codex is waiting for your input"})
@@ -490,7 +515,7 @@ def due_notifications(statuses: Sequence[Status], notified: Set[Tuple[str, Optio
     """
     due = []
     for s in statuses:
-        if s.state != "waiting" or (s.key, s.at) in notified:
+        if not s.shown or s.state != "waiting" or (s.key, s.at) in notified:
             continue
         if (s.kind or "other") not in kinds:
             continue
@@ -504,16 +529,22 @@ def due_notifications(statuses: Sequence[Status], notified: Set[Tuple[str, Optio
 
 def waiting_requests(statuses: Iterable[Status]) -> Set[Tuple[str, Optional[float]]]:
     """The requests already pending, for a watcher's baseline."""
-    return {(s.key, s.at) for s in statuses if s.state == "waiting"}
+    return {(s.key, s.at) for s in statuses if s.shown and s.state == "waiting"}
 
 
-def cache_payload(statuses: Sequence[Status], *, errors: Sequence[str], now: Optional[float] = None) -> Dict[str, object]:
-    return {
+def cache_payload(statuses: Sequence[Status], *, errors: Sequence[str], now: Optional[float] = None,
+                  inventory: Optional[Dict[str, object]] = None) -> Dict[str, object]:
+    """The watcher's cache and ``--json``.  *inventory* is the cluster
+    capture's sessions view (sucoder.inventory); additive, so still version 1."""
+    payload = {
         "version": 1,
         "collected_at": time.time() if now is None else now,
         "errors": list(errors),
         "sessions": [s.as_dict() for s in statuses],
     }
+    if inventory is not None:
+        payload["inventory"] = inventory
+    return payload
 
 
 def statuses_from_cache(payload: Dict[str, object]) -> List[Status]:
