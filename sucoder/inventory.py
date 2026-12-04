@@ -406,7 +406,8 @@ def take(queries: Sequence[Query], run: Callable[[Query], str], *, targets: Mapp
                 if controllers:
                     endpoint["slurmctld_hosts"] = list(controllers)
                 sid = source_id(authority, endpoint, user, None, "scheduler")
-                source = verified[identity] = Source(sid, [], user, [], cluster, label=query.label)
+                source = verified[identity] = Source(sid, [], user, [], cluster,
+                                                     label=str(cluster_key(query.remote) or query.targets[0]))
                 sources.append(source)
             source.queries.append(query)
             source.targets.extend(t for t in query.targets if t not in source.targets)
@@ -605,7 +606,8 @@ def sessions_listings(capture: Capture) -> List[Listing]:
                     rows.append((allocations[job.job_id], winner, [winner] if winner else list(names)))
                 listings.append(Listing(source, sid, names, account_for(capture.targets[names[0]]),
                                         query.state, query.reason, rows, query.remote))
-    return listings
+    order = {name: i for i, name in enumerate(capture.targets)}
+    return sorted(listings, key=lambda listing: min(order[t] for t in listing.targets))
 
 
 def classify(binding: Optional[str], pane: str = "not_probed") -> Tuple[str, str]:
@@ -655,13 +657,40 @@ def _newest(statuses: Iterable[Status]) -> List[Status]:
     return sorted(statuses, key=lambda s: -(s.at or 0.0))
 
 
+_HOSTLIST_RE = re.compile(r"^([^\[\],]*)\[([0-9,-]+)\]([^\[\],]*)$")
+
+
+def _on_host(nodes: str, host: Optional[str]) -> bool:
+    """Whether squeue's ``%N`` (a node, or a host list like ``n0[201-202].savio3``)
+    includes *host*.  A list it cannot read cannot rule the host out."""
+    if not nodes or not host:
+        return False
+    if nodes == host or host in nodes.split(","):
+        return True
+    if "[" not in nodes:
+        return False
+    match = _HOSTLIST_RE.match(nodes)
+    if not match:
+        return True
+    prefix, ranges, suffix = match.groups()
+    middle = host[len(prefix): len(host) - len(suffix)] if host.startswith(prefix) and host.endswith(suffix) else ""
+    for part in ranges.split(","):
+        low, _, high = part.partition("-")
+        if middle.isdigit() and len(middle) == len(low) and int(low) <= int(middle) <= int(high or low):
+            return True
+    return False
+
+
 def _live_for(capture: Capture, allocations: Iterable[Allocation], status: Status) -> List[Allocation]:
-    """Non-pending jobs of the record's mirror its target could hold (R1):
-    every field the target pins equals the job's.  A pending job never keeps
-    a record live; a job filed under a sibling target still does."""
+    """Jobs that could have written the record: non-pending, of its mirror,
+    fitting its target (every field the target pins equals the job's) or
+    running on its host, and started no later than the record (or start
+    unknown).  A job filed under a sibling, or launched under pins since
+    edited, still counts; a pending or later job never does."""
     remote = capture.targets.get(status.target)
     return [a for a in allocations if a.job.state != "PENDING" and _same_mirror(a, status)
-            and (remote is None or fits_target(a.job, remote))]
+            and (remote is None or fits_target(a.job, remote) or _on_host(a.job.node, status.host))
+            and (a.start is None or status.at is None or status.at >= a.start)]
 
 
 def _hook_row(status: Status, source: Optional[Source], kind: str) -> Status:
@@ -671,7 +700,7 @@ def _hook_row(status: Status, source: Optional[Source], kind: str) -> Status:
                   hook_binding=UNMATCHED, pane_probe=None,
                   scheduler_identity=source.identity if source else None)
     if kind == HISTORY:
-        # No job of its mirror can be its, under complete coverage: ended.
+        # No job that could be its runs, under complete coverage: ended.
         row.state = "ended"
         row.message = (f"job {number} is no longer running" if number is not None
                        else "no running job for this session")
@@ -680,31 +709,48 @@ def _hook_row(status: Status, source: Optional[Source], kind: str) -> Status:
     return row
 
 
-def _allocation_row(allocation: Allocation, bound: Optional[Tuple[Status, str]]) -> Status:
-    job = allocation.job
-    mirror = _mirror(allocation)
+def _filing_key(allocation: Allocation) -> str:
     if allocation.winner:
         target = allocation.winner
     elif len(allocation.targets) == 1:
         target = allocation.targets[0]
     else:  # no single target claims it: file it under its label, as before
         target = allocation.label
+    return attention_key(_mirror(allocation), target)
+
+
+def _allocation_row(allocation: Allocation, bound: Optional[Tuple[Status, str]]) -> Status:
+    job = allocation.job
+    mirror = _mirror(allocation)
+    key = _filing_key(allocation)
     classification, probe = classify(bound[1] if bound else None, allocation.pane)
     fields = dict(row_kind=SLURM, scheduler=allocation.source.source_id, job_id=allocation.job_id,
                   classification=classification, hook_binding=bound[1] if bound else UNMATCHED,
                   pane_probe=probe, source=allocation.label,
                   scheduler_identity=allocation.source.identity)
-    if bound:
-        row = replace(bound[0], **fields)
-        if row.state == "ended":
-            # Classification tracked (a record is bound), display untracked:
-            # the agent ended in a job that still runs (docs/attention.org).
-            row.state = "untracked"
-            row.message = f"agent session ended; job {job.job_id}, {job.time_left} left"
-        return row
-    return Status(key=attention_key(mirror, target), mirror=mirror, target=target, state="untracked",
-                  host=job.node or None, message=f"no status hooks; job {job.job_id}, {job.time_left} left",
-                  **fields)
+    untracked = Status(key=key, mirror=mirror, target=split_key(key)[1], state="untracked",
+                       host=job.node or None, message=f"no status hooks; job {job.job_id}, {job.time_left} left",
+                       **fields)
+    if not bound:
+        return untracked
+    if bound[0].state != "ended":
+        return replace(bound[0], **fields)
+    if not allocation.source.verified:
+        return untracked      # I-display: the ended record gives way to the job's own row
+    # Classification tracked (a record is bound), display untracked: the
+    # agent ended in a job that still runs (docs/attention.org).
+    row = replace(bound[0], **fields)
+    row.state = "untracked"
+    row.message = f"agent session ended; job {job.job_id}, {job.time_left} left"
+    return row
+
+
+def _promoted(row: Status, now: float) -> Status:
+    """``synthesize_idle_waits`` for one unmatched row (it skips them)."""
+    kind = row.row_kind
+    row = synthesize_idle_waits([replace(row, row_kind=None)], now)[0]
+    row.row_kind = kind
+    return row
 
 
 def attention_rows(capture: Capture, records: Iterable[Tuple[Query, Status]],
@@ -714,18 +760,24 @@ def attention_rows(capture: Capture, records: Iterable[Tuple[Query, Status]],
 
     - verified :: the record's job ID is a running allocation's of the same
       mirror, in the record's own source or, for a record whose own target's
-      query failed, in the verified source of the query that read it.
+      query failed, in the verified source of the query that read it.  In an
+      unverified source the record's key must also be one of the job's.
     - inferred :: no job ID, exactly one running job of the record's
       mirror--target on the record's host (``hostname`` == ``%N``, checked
       on BRC 2026-12-04), and the record no older than that job's start.
-    - unmatched :: otherwise, keeping its recorded state.  It is history only
-      when its source's coverage is complete, no non-pending job of its
-      mirror fits its target, and the job it names, if any, is not running.
+    - unmatched :: otherwise, keeping its recorded state.
 
-    The display (``shown``) is what attention showed before the inventory:
-    a job with no bound record is hidden behind any other non-ended record
-    under its candidate keys, an ended record is dropped for the job it
-    shadows, and one row stands per key.  The rows stay for the inventory.
+    Only a verified source resolves history and promotes by liveness: an
+    unbound record is history when the scheduler's answer is complete and no
+    job that could have written it runs (:func:`_live_for`); a Codex idle
+    record is promoted only for such a job.  While the identity is unverified
+    the display is the pre-inventory one (I-display): no history, and idle
+    records promoted as before unless the scheduler's answer failed.
+
+    ``shown`` follows the pre-inventory display (``mark_untracked``): a job
+    is left out when a live record sits under its candidate keys, an ended
+    record gives way to its job, one untracked row stands per key, and one
+    per job on each gateway.  The rows stay for the inventory.
     """
     now = time.time() if now is None else now
     by_source: Dict[str, List[Allocation]] = {}
@@ -743,23 +795,23 @@ def attention_rows(capture: Capture, records: Iterable[Tuple[Query, Status]],
     bound: Dict[int, Tuple[Status, str]] = {}
     grade: Dict[int, str] = {}
 
-    def verify(status: Status, allocations: Iterable[Allocation]) -> None:
+    def verify(status: Status, allocations: Iterable[Allocation], keyed: bool) -> None:
         number = _job_number(status.slurm_job_id)
         for a in allocations:
             if (a.job.job_id == number and a.job.state == "RUNNING" and id(a) not in bound
-                    and _same_mirror(a, status)):
+                    and _same_mirror(a, status) and (not keyed or status.key in _display_keys(a))):
                 bound[id(a)], grade[id(status)] = (status, VERIFIED), VERIFIED
                 return
 
     for source in capture.sources:
         for status in _newest(owned.get(source.source_id, [])):
             if status.slurm_job_id:
-                verify(status, by_source.get(source.source_id, []))
+                verify(status, by_source.get(source.source_id, []), keyed=not source.verified)
     for query, status in sorted(foreign, key=lambda pair: -(pair[1].at or 0.0)):
         if status.slurm_job_id and id(status) not in capture.unresolved:
             for source in capture.sources:
                 if source.verified and query in source.queries:
-                    verify(status, by_source.get(source.source_id, []))
+                    verify(status, by_source.get(source.source_id, []), keyed=False)
     hooks: List[Tuple[Status, Status]] = []          # (row, its record)
     allocation_rows: List[Tuple[Status, Allocation]] = []
     for source in capture.sources:
@@ -773,48 +825,69 @@ def attention_rows(capture: Capture, records: Iterable[Tuple[Query, Status]],
             if (len(here) == 1 and id(here[0]) not in bound and here[0].start is not None
                     and status.at is not None and status.at >= here[0].start):
                 bound[id(here[0])], grade[id(status)] = (status, INFERRED), INFERRED
-        complete = source.state == "complete"
+        # "Complete" is the scheduler's answer, never the identity: an
+        # unverified source's answer can be complete (red team round 4).
+        answered = source.answered_state == "complete"
         for status in newest:
             if id(status) in grade:
+                continue
+            if not source.verified:
+                row = _hook_row(status, source, UNMATCHED_HOOK)
+                hooks.append((_promoted(row, now) if answered else row, status))
                 continue
             number = _job_number(status.slurm_job_id)
             live = _live_for(capture, allocations, status)
             named = number is not None and any(a.job.job_id == number and a.job.state != "PENDING"
                                                for a in allocations)
-            gone = complete and not live and not named
+            gone = answered and not live and not named
             row = _hook_row(status, source, HISTORY if gone else UNMATCHED_HOOK)
-            # A synthesized idle wait only for a record no older than a job
-            # that could be its (start unknown counts), and never under
-            # incomplete coverage (S1; charter "Stale hooks").
-            if (not gone and complete and status.at is not None
-                    and any(a.start is None or status.at >= a.start for a in live)):
-                row = synthesize_idle_waits([replace(row, row_kind=None)], now)[0]
-                row.row_kind = UNMATCHED_HOOK
-            hooks.append((row, status))
+            hooks.append((_promoted(row, now) if answered and live else row, status))
         allocation_rows.extend((_allocation_row(a, bound.get(id(a))), a) for a in running)
     for _, status in foreign:
         if id(status) not in grade:
             # Its own target's source did not answer here: unresolved.
             hooks.append((_hook_row(status, None, UNMATCHED_HOOK), status))
-    # Display parity with attention before the inventory (mark_untracked).
-    by_key = {status.key: status for _, status in records}
-    history = {id(status) for row, status in hooks if row.row_kind == HISTORY}
-    taken: set = set()
-    for row, allocation in allocation_rows:
-        if id(allocation) in bound:
-            continue
-        keys = _display_keys(allocation)
-        # A history record never hides a live job: it is not that job's.
-        if any(k in by_key and by_key[k].state != "ended" and id(by_key[k]) not in history for k in keys):
-            row.shown = False                    # base: a record under its keys tracks it
-            continue
-        for hook, status in hooks:
-            if status.key in keys and status.state == "ended":
-                hook.shown = False               # base: an ended record gives way to the live job
-        if row.key in taken:
-            row.shown = False                    # base: one untracked row per key
-        taken.add(row.key)
+    _display(records, hooks, allocation_rows, bound)
     return [row for row, _ in hooks] + [row for row, _ in allocation_rows]
+
+
+def _display(records: List[Tuple[Query, Status]], hooks: List[Tuple[Status, Status]],
+             allocation_rows: List[Tuple[Status, Allocation]], bound: Dict[int, Tuple[Status, str]]) -> None:
+    """Set ``shown`` as attention displayed before the inventory
+    (``mark_untracked``), over the raw recorded states.  A history record
+    tracks no job: it is not that job's."""
+    by_key: Dict[str, List[Status]] = {}
+    for _, status in records:
+        by_key.setdefault(status.key, []).append(status)
+    history = {id(status) for row, status in hooks if row.row_kind == HISTORY}
+    rows_of = {id(status): row for row, status in hooks}
+    # One allocation stands for a job on each gateway: one filed under a
+    # target before one filed under the gateway's name.
+    stands: Dict[Tuple[Any, int], Allocation] = {}
+    for _, a in allocation_rows:
+        where = (cluster_key(a.query.remote), a.job.job_id)
+        if where not in stands or (stands[where].winner is None and a.winner):
+            stands[where] = a
+    added: set = set()
+    for row, a in allocation_rows:
+        keys = _display_keys(a)
+        tied = bound.get(id(a))
+        if tied is not None and (tied[0].state != "ended" or tied[0].key not in keys):
+            continue                             # its row is its record's, which was always shown
+        if stands[(cluster_key(a.query.remote), a.job.job_id)] is not a:
+            row.shown = False                    # the job's row on this gateway is another's
+            continue
+        if any(st.state != "ended" and id(st) not in history for k in keys for st in by_key.get(k, [])):
+            row.shown = False                    # a record under its keys stands for it
+            continue
+        for k in keys:
+            for st in by_key.get(k, []):
+                if id(st) in rows_of:
+                    rows_of[id(st)].shown = False    # an ended record gives way to the job
+        key = _filing_key(a)
+        if key in added:
+            row.shown = False                    # one untracked row per key
+        added.add(key)
 
 
 def inventory_payload(capture: Capture) -> Dict[str, Any]:

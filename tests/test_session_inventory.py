@@ -452,8 +452,9 @@ START = CLOCK - 119018              # 42473000's start: remote clock minus 1-09:
     ("record at the start second", row(42473000, "LSMS_Library"), record(START, "n0074.savio4"), "inferred"),
     ("two jobs on the host", row(42473000, "LSMS_Library") + row(42473001, "LSMS_Library"),
      record(1796341982, "n0074.savio4"), "unmatched_hook"),
+    # Older than the only job that could have written it: history (item 3, round 4).
     ("record older than the job", row(42473000, "LSMS_Library"), record(START - 1, "n0074.savio4"),
-     "unmatched_hook"),
+     "history"),
     ("host mismatch", row(42473000, "LSMS_Library"), record(1796341982, "n0099.savio4"), "unmatched_hook"),
     ("start unknown (no elapsed)", row(42473000, "LSMS_Library", elapsed=None),
      record(1796341982, "n0074.savio4"), "unmatched_hook"),
@@ -870,9 +871,9 @@ def test_a_bound_ended_record_is_tracked_and_shows_untracked(tmp_path):
 
 
 @pytest.mark.parametrize("answer, state, due", [
-    # Complete coverage, host mismatch: unmatched, its own state, never promoted.
+    # Complete coverage, older than every job that could be its: history, never promoted.
     (reply(row(42490000, "PriceRisk", "savio-htc", node="n0201.savio3"),
-           records={"PriceRisk--savio-htc": record(CLOCK - 86400 * 20, "n0200.savio3", "codex")}), "idle", []),
+           records={"PriceRisk--savio-htc": record(CLOCK - 86400 * 20, "n0200.savio3", "codex")}), "ended", []),
     (reply(row(42490000, "PriceRisk", "savio-htc", node="n0201.savio3"),
            records={"PriceRisk--savio-htc": record(CLOCK - 30, "n0200.savio3", event="Notification",
                                                    notification_type="permission_prompt", message="m")}),
@@ -891,7 +892,7 @@ def test_unresolved_records_are_never_promoted_and_unknown_never_notifies(tmp_pa
     cfg = config(tmp_path, {"savio-htc": target("savio-htc")})
     statuses, _, _, _ = collect(cfg, {"brc": answer})
     (hook,) = [s for s in statuses if s.row_kind != inv.SLURM]
-    assert (hook.row_kind, hook.state) == ("unmatched_hook", state)
+    assert (hook.row_kind, hook.state) == ("history" if state == "ended" else "unmatched_hook", state)
     assert [s.key for s in att.due_notifications(statuses, set(), NOW)] == due
 
 
@@ -1117,7 +1118,7 @@ def test_a_lone_unknown_account_source_is_partial_when_others_are_configured(tmp
 @pytest.mark.parametrize("rows, kind", [
     (row(42492914, "LSMS_Library", state="PENDING", node="", elapsed="0:00"), "history"),   # queued only
     (row(42490000, "LSMS_Library", "savio-htc", node="n0201.savio3"), "history"),          # incompatible target
-    (row(42473000, "LSMS_Library"), "unmatched_hook"),                                      # a job its target fits
+    (row(42473000, "LSMS_Library", elapsed="12-00:00:00"), "unmatched_hook"),             # one its target fits, older
 ])
 def test_a_pending_or_incompatible_job_never_revives_a_stale_prompt(tmp_path, rows, kind):
     """R1: only a non-pending job of the record's mirror that its target could
@@ -1197,7 +1198,7 @@ def test_a_scheduler_record_seen_only_by_the_login_path_is_unresolved(tmp_path):
 
 
 @pytest.mark.parametrize("case, promoted", [
-    ("sibling", True), ("two_jobs_one_node", True), ("start_unknown", True), ("older_than_job", False)])
+    ("sibling", True), ("two_jobs_one_node", True), ("start_unknown", True), ("older_than_job", None)])
 def test_codex_idle_promotion_needs_a_job_that_could_be_its(tmp_path, case, promoted):
     """S1: an unbound Codex idle record under complete coverage becomes a
     waiting request only when it postdates the start of a non-pending job of
@@ -1218,7 +1219,8 @@ def test_codex_idle_promotion_needs_a_job_that_could_be_its(tmp_path, case, prom
         key, host = "LSMS_Library--carleton-htc", "n0099.savio4" if case != "two_jobs_one_node" else "n0074.savio4"
     statuses, _, _, _ = collect(cfg, {"brc": reply(rows, records={key: record(CLOCK - 600, host, "codex")})})
     (hook,) = [s for s in statuses if s.row_kind != inv.SLURM]
-    assert (hook.state, hook.kind) == (("waiting", "idle") if promoted else ("idle", None))
+    # None: older than the only job that could be its, so history (round 4, item 3).
+    assert (hook.state, hook.kind) == {True: ("waiting", "idle"), None: ("ended", None)}[promoted]
     assert [s.key for s in att.due_notifications(statuses, set(), NOW)] == ([key] if promoted else [])
 
 
@@ -1285,6 +1287,167 @@ def test_a_target_named_with_double_dash_resolves(tmp_path):
     assert inv.resolve_key("LSMS_Library--carleton--htc", ["LSMS_Library", "LSMS_Library--carleton"],
                            ["carleton--htc", "htc"]) is None
     assert inv.resolve_key("A--b", ["A"], ["b"]) == ("A", "b")
+
+
+# -- red-team round 4 (PR 174) ------------------------------------------------------
+
+def _vantage(tmp_path, only=None):
+    """The vantage topology: a login-node target and Slurm aliases on brc."""
+    names = only or ["savio-node", "savio-htc", "carleton-htc"]
+    targets = {"savio": RemoteConfig(gateway="brc"), **{n: target(n) for n in names}}
+    return config(tmp_path, targets, mirrors=("Thesis", "Proj"))
+
+
+@pytest.mark.parametrize("case, only, rows, records, line, due", [
+    ("A1 stale Codex Stop, no jobs, aliases", None, "",
+     {"Thesis--savio-node": record(CLOCK - 600, "n1", "codex")}, "WAIT Thesis(9m) | run 0", [("Thesis--savio-node", "idle")]),
+    ("A2 same, one Slurm target", ["savio-node"], "",
+     {"Thesis--savio-node": record(CLOCK - 600, "n1", "codex")}, "WAIT Thesis(9m) | run 0", [("Thesis--savio-node", "idle")]),
+    ("A3 live job, Codex Stop host mismatch", None, row(5, "Thesis", "savio-node", node="n2", elapsed="2:00:00"),
+     {"Thesis--savio-node": record(CLOCK - 600, "n1", "codex")}, "WAIT Thesis(9m) | run 0", [("Thesis--savio-node", "idle")]),
+    ("A4 one target, stale Claude prompt", ["savio-node"], "",
+     {"Thesis--savio-node": record(CLOCK - 600, "n1", event="PermissionRequest", tool_name="Bash")},
+     "WAIT Thesis(10m) | run 0", [("Thesis--savio-node", "permission")]),
+    ("C1 two jobs, ended record naming one", None,
+     row(5, "Proj", node="n1", elapsed="2:00:00") + row(6, "Proj", node="n2", elapsed="2:00:00"),
+     {"Proj--carleton-htc": record(CLOCK - 600, "n1", job="5", event="SessionEnd")}, "run 0 | untracked 1", []),
+])
+def test_i_display_unverified_cases_equal_base(tmp_path, case, only, rows, records, line, due):
+    """I-display, round 4 root cause: an unverified source's display is base
+    3ae485d's (recorded from base on the same answers): no history, idle
+    waits promoted as before, one row per key including bound rows.  Its
+    answer is complete; only the identity is missing."""
+    cfg = _vantage(tmp_path, only)
+    names = only or ["savio-node", "savio-htc", "carleton-htc"]
+    statuses, _, inventory, _ = collect(cfg, {"brc": reply(rows, cluster=None, records=records)},
+                                        resolution=same_resolution(cfg, *names))
+    assert att.render_tmux(statuses, NOW) == line
+    assert [(s.key, s.kind) for s in att.due_notifications(statuses, set(), NOW)] == due
+    assert not [s for s in statuses if s.row_kind == inv.HISTORY]
+    assert {s["identity"] for s in inventory["sources"]} <= {"unverified", "ambiguous"}
+
+
+def test_mixed_identity_on_one_gateway_shows_each_job_once(tmp_path):
+    """Round 4 item 2 (R3a): one query verified and one not, on one gateway
+    with differing ssh -G: the job shows once, under the target it fits, and
+    no query label becomes a key."""
+    cfg = config(tmp_path, {"savio-node": target("savio-node", "brc", user="ligon", HostName="brc-a"),
+                            "savio-htc": target("savio-htc", "brc", HostName="brc-b")})
+    job = row(42490000, "PriceRisk", "savio-htc", node="n0201.savio3")
+    statuses, _, inventory, hosts = collect(cfg, {"brc-a": reply(job, controllers="ctl1", records={}),
+                                                  "brc-b": reply(job, cluster=None, records={})})
+    assert hosts == ["brc-a", "brc-b"]
+    assert [s.key for s in slurm_rows(statuses) if s.shown] == ["PriceRisk--savio-htc"]
+    assert len(slurm_rows(statuses)) == 2                    # both sources keep their allocation
+    assert not any("(" in s.key or "__" in s.key for s in statuses)
+    assert att.render_tmux(statuses, NOW) == "run 0 | untracked 1"
+
+
+def test_i_v1_lists_unverified_sources_in_configured_order(tmp_path):
+    """Round 4 item 1 (identity "order" case): sources, coverage and sessions
+    come in base order, by each source's first configured target, even when
+    a shared query groups a and c ahead of b."""
+    cfg = config(tmp_path, {"a": target("savio-node", "g1"), "b": target("carleton-htc", "g2"),
+                            "c": target("savio-htc", "g1")})
+    for name, remote in cfg.targets.items():
+        remote.slurm.partition, remote.slurm.account, remote.slurm.qos = TARGET_SLURM[
+            {"a": "savio-node", "b": "carleton-htc", "c": "savio-htc"}[name]]
+    answers = {"g1": row(42473000, "LSMS_Library") + row(42490000, "PriceRisk", "savio-htc", node="n0201.savio3"),
+               "g2": row(42473000, "LSMS_Library")}
+    shared = checked(list_sessions(cfg, Budget(3), fast=True, transport=Transport(answers),
+                                   resolver=lambda remote, host: "host " + host + "\n"))
+    apart = checked(list_sessions(cfg, Budget(3), fast=True, transport=Transport(answers)))
+    assert _v1(shared) == _v1(apart)
+    assert [s["targets"] for s in shared["sources"] if s["kind"] == "scheduler"] == [["a"], ["b"], ["c"]]
+    assert [r["targets"] for r in shared["data"]["sessions"]] == [["a"], ["a"], ["b"], ["c"], ["c"]]
+
+
+@pytest.mark.parametrize("variant", ["pins_edited", "multinode", "start_unknown"])
+def test_a_job_on_the_records_host_keeps_it_live_though_its_pins_changed(tmp_path, variant):
+    """Round 4 item 3 (rt-binding round 3, finding 1): jobs launched under
+    pins since edited no longer fit their target, but one runs on the
+    record's host and started before it, so the unbound prompt stays live
+    (unmatched, waiting), never history.  Each variant keeps inference out:
+    two jobs on the host, a node list, or an unknown start."""
+    cfg = config(tmp_path, {"savio-htc": RemoteConfig(gateway="brc", slurm=SlurmConfig(
+        partition="savio3_htc", account="fc_ligon", qos="savio_lowprio"))}, mirrors=("PriceRisk",))
+    jobs = {"pins_edited": row(42490000, "PriceRisk", "savio-htc", node="n0201.savio3", elapsed="4:00:00")
+                           + row(42490001, "PriceRisk", "savio-htc", node="n0201.savio3", elapsed="3:00:00"),
+            "multinode": row(42490000, "PriceRisk", "savio-htc", node="n0[201-202].savio3", elapsed="4:00:00"),
+            "start_unknown": row(42490000, "PriceRisk", "savio-htc", node="n0201.savio3", elapsed=None)}[variant]
+    rec = record(CLOCK - 30, "n0201.savio3", event="Notification", notification_type="permission_prompt",
+                 message="perm")
+    statuses, _, _, _ = collect(cfg, {"brc": reply(jobs, records={"PriceRisk--savio-htc": rec})})
+    (hook,) = [s for s in statuses if s.row_kind != inv.SLURM]
+    assert (hook.row_kind, hook.state) == ("unmatched_hook", "waiting")
+    assert [s.key for s in att.due_notifications(statuses, set(), NOW)] == ["PriceRisk--savio-htc"]
+
+
+def test_a_stale_prompt_does_not_return_after_a_watcher_restart(tmp_path):
+    """Round 4 item 3 (rt-binding round 3, finding 2): a new job of the same
+    mirror and target started after the record cannot have written it, so
+    the record stays history; a watcher starting afresh is not notified."""
+    cfg = config(tmp_path, {"carleton-htc": target("carleton-htc")})
+    stale = record(1795459200, "n0225.savio4", event="Notification", notification_type="idle_prompt",
+                   message="Claude is waiting for your input")
+    statuses, _, _, _ = collect(cfg, {"brc": reply(row(42499999, "LSMS_Library", node="n0300.savio4", elapsed="0:20"),
+                                                   records={"LSMS_Library--carleton-htc": stale})})
+    (hook,) = [s for s in statuses if s.row_kind != inv.SLURM]
+    assert (hook.row_kind, hook.state) == ("history", "ended")
+    assert att.due_notifications(statuses, set(), NOW) == []
+    assert [s.key for s in slurm_rows(statuses) if s.shown] == ["LSMS_Library--carleton-htc"]
+
+
+def test_no_idle_promotion_when_the_answer_is_partial(tmp_path):
+    """Round 4 item 4 (mutant M17): a live but unbound Codex idle record of a
+    verified source is not promoted when the scheduler's answer is partial."""
+    cfg = config(tmp_path, {"carleton-htc": target("carleton-htc")})
+    rows = row(42473000, "LSMS_Library") + "not|a|row\n"
+    rec = record(CLOCK - 600, "n0099.savio4", "codex")           # host differs: unbound, but its job fits
+    statuses, _, inventory, _ = collect(cfg, {"brc": reply(rows, records={"LSMS_Library--carleton-htc": rec})})
+    assert list(inventory["scheduler_coverage"].values()) == ["partial"]
+    (hook,) = [s for s in statuses if s.row_kind != inv.SLURM]
+    assert (hook.row_kind, hook.state) == ("unmatched_hook", "idle")
+    assert att.due_notifications(statuses, set(), NOW) == []
+
+
+def test_a_record_naming_a_running_job_of_another_mirror_is_not_history(tmp_path):
+    """Round 4 item 4 (mutant M6): the job a record names still runs, under
+    another mirror, so complete coverage does not make it history."""
+    cfg = config(tmp_path, {"carleton-htc": target("carleton-htc")})
+    rec = record(CLOCK - 30, "n0074.savio4", job="42473000", event="Notification",
+                 notification_type="permission_prompt", message="perm")
+    statuses, _, _, _ = collect(cfg, {"brc": reply(row(42473000, "LSMS_Library"),
+                                                   records={"CerealDemand--carleton-htc": rec})})
+    (hook,) = [s for s in statuses if s.row_kind != inv.SLURM]
+    assert (hook.row_kind, hook.state) == ("unmatched_hook", "waiting")
+
+
+def test_a_history_record_never_hides_a_live_job(tmp_path):
+    """Round 4 item 4 (mutant M28): a job no single target claims is filed
+    under its gateway; a history record under one of its candidate keys does
+    not stand for it, so its untracked row shows."""
+    cfg = config(tmp_path, {"carleton-htc": target("carleton-htc"), "savio-htc": target("savio-htc")})
+    job = "42473000|sucoder-LSMS_Library|savio2|fc_x|other|RUNNING|1:00:00|n0074.savio4|1:00:00\n"
+    stale = record(1795459200, "n0225.savio4", event="Notification", notification_type="permission_prompt",
+                   message="old")
+    statuses, _, _, _ = collect(cfg, {"brc": reply(job, records={"LSMS_Library--savio-htc": stale})},
+                                resolution=same_resolution(cfg, "carleton-htc", "savio-htc"))
+    rows = {s.row_kind: s for s in statuses}
+    assert rows["history"].key == "LSMS_Library--savio-htc"
+    assert (rows["slurm"].key, rows["slurm"].shown) == ("LSMS_Library--brc", True)
+
+
+def test_a_target_pinning_nothing_keeps_its_records_live(tmp_path):
+    """Round 4 item 4 (mutant M31): a target that pins no partition, account
+    or qos could hold any job of its mirror, so its record stays live."""
+    cfg = config(tmp_path, {"loose": RemoteConfig(gateway="brc", slurm=SlurmConfig(partition="", account=None))})
+    job = row(42473000, "LSMS_Library", node="n0300.savio4", elapsed="2:00:00")
+    rec = record(CLOCK - 30, "n0074.savio4", event="Notification", notification_type="permission_prompt",
+                 message="perm")
+    statuses, _, _, _ = collect(cfg, {"brc": reply(job, records={"LSMS_Library--loose": rec})})
+    (hook,) = [s for s in statuses if s.row_kind != inv.SLURM]
+    assert (hook.row_kind, hook.state) == ("unmatched_hook", "waiting")
 
 # -- the recorded fixture ------------------------------------------------------------
 
