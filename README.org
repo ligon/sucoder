@@ -1254,8 +1254,9 @@ A record binds to a running allocation of its own scheduler source:
   A record whose own target's query failed still binds this way in the verified source of the query that read it.
 - inferred :: it has no job ID, exactly one running job of its mirror and target is on the host it names, and it was written at or after that job's start (the remote clock minus =squeue='s elapsed time; clock skew between nodes can leave a record of a job's first seconds unmatched).
 - unmatched :: otherwise; it keeps its recorded state.
-  It is history, shown =ended= and never notifying, only when its source's coverage is complete, no job of its mirror that its target could hold is running (every field the target pins equals the job's; a pending job never counts), and the job it names, if any, is not running.
-  A Codex idle record becomes a waiting request only when it postdates the start of such a job; under incomplete coverage it is never promoted, but a genuine prompt still waits and notifies.
+  Only a verified source resolves history: when the scheduler's answer is complete, no non-pending job of the record's mirror that fits its target or runs on its host started before it, and the job it names, if any, is not running, the record is history, shown =ended= and never notifying.
+  A Codex idle record becomes a waiting request only for such a job; when the answer itself failed or was partial it is never promoted, but a genuine prompt still waits and notifies.
+  While the identity is unverified the display follows the pre-inventory rules exactly (I-display).
 A record of a login-node target that shares the cluster's =$HOME= (the =savio= example above) stays on the login path, exactly as before; a scheduler target's record seen only there, the capture having failed, is unmatched.
 Record keys resolve against the configured mirror and target names, so a target named with =--= parses.
 Only confined (=sbatch=) launches see =$SLURM_JOB_ID=; unconfined launches and older records rely on the inferred rule.
@@ -1270,7 +1271,7 @@ Each =RUNNING= allocation is exactly one =attention= row, =row_kind= =slurm=, wi
 =attention= runs no pane probe, so there an unbound allocation is =probe_unknown=.
 A bound record whose agent ended (=SessionEnd=) in a job that still runs has classification =tracked= and display state =untracked=.
 Other rows are =local=, =login_node=, =unmatched_hook= or =history= and name no allocation.
-The display shows the rows it showed before the inventory: a job with no bound record is left out (=shown= false) when another live record sits under one of its candidate keys, an ended record gives way to its job, and one untracked row stands per key; =--json= and the cache keep every row.
+The display shows the rows it showed before the inventory: a job is left out (=shown= false) when a live record sits under one of its candidate keys, an ended record gives way to its job, and one untracked row stands per key; =--json= and =--cached --json= keep every row, and adapters must not filter on =shown=.
 
 *No new wire version.*
 =sessions --json= stays schema 1.0 under the unchanged closed schema, and the relay's capability answer is unchanged: merging aliases with a verified identity is the equivalence the contract already allows.

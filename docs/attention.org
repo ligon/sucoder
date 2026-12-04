@@ -186,10 +186,14 @@ A verified source's job that also fits a target no verified source holds keeps t
 Source IDs are observation-scoped: a verified source's ID differs from its aliases' unverified IDs, so it can change between observations when the identity cannot be read.
 The watcher still uses warm connections only and the listing may still authenticate: each passes its own runner.
 
+Whether a source's identity is verified and whether its scheduler answered completely are separate questions.
+Incomplete coverage, in the rules below, means the answer itself failed or was partial: =squeue='s exit status, an unparseable row, a timeout or a failed query; never a missing identity.
+
 While the identity is unverified two invariants hold (tests state them):
 - I-v1 :: =sessions --json= is exactly what it was for the same =squeue= answers, with or without =--target=; a shared query only lowers the call count.
-- I-display :: the table, tmux line and notifications are what they were.
+- I-display :: the table, tmux line and notifications are what they were: no history, idle waits promoted as before (unless the answer itself failed), one row per key including bound rows.
   Unverified answers are grouped by gateway, as before: each job is matched among all the gateway's scheduler targets and filed under its winner or the gateway.
+  A job ID binds a record of an unverified source only when the record's key is one of the job's.
   The uncertainty shows only in the inventory: =scheduler_identity= =unverified= or =ambiguous= (several pre-inventory sources on the gateway), and coverage =partial= with =IDENTITY_AMBIGUOUS= when it is ambiguous, or has no configured account while other scheduler sources are configured.
 
 A record whose target is not a scheduler target (a login-node target sharing that =$HOME=) is left to the login path as before, and no login-path copy displaces a scheduler target's record the capture read; a scheduler target's record seen only through the login path, the capture having failed, is =unmatched_hook=.
@@ -207,14 +211,17 @@ Records bind within their own scheduler source, whose =$HOME= they were read fro
 
 A bound allocation is =tracked=.
 An unbound one is =probe_unknown= unless a completed pane probe decided it (=untracked= if it found an agent, =agent_absent= only if it found none); the listing and the watcher run no probe.
-An unbound record is =history= only when its source's coverage is complete, no non-pending job of its mirror that its target could hold is running (every field the target pins equals the job's, so a job =match_target= filed under a sibling still counts), and the job it names, if any, is not running: it reads =ended=, never notifies, and is not an allocation.
-That closes the audit's CerealDemand case, an idle record from a job ended weeks before, and a queued job of the same mirror does not revive it.
-A Codex idle record is promoted to a waiting request only when it postdates the start of such a job (start unknown allows it).
+Only a verified source resolves history.
+An unbound record is live when a non-pending job of its mirror either fits its target (every field the target pins equals the job's, so a job =match_target= filed under a sibling counts) or runs on the record's host (=%N= or its host list), and started no later than the record (or its start is unknown).
+It is =history= when its source's answer is complete, no job is live for it, and the job it names, if any, is not running: it reads =ended=, never notifies, and is not an allocation.
+That closes the audit's CerealDemand case, an idle record from a job ended weeks before; a queued job, or one started after the record, does not revive it, and a job launched under pins since edited does not hide it.
+A Codex idle record is promoted to a waiting request only when a job is live for it.
 Under incomplete coverage an unresolved record keeps its recorded state, so a genuine prompt still waits and notifies, but it is never tracked, history or promoted (charter "Stale hooks", amended 2026-12-04).
 A record bound to a job whose agent ended has classification =tracked= and display state =untracked=.
 
-The display shows the rows attention showed before the inventory (=mark_untracked=): a job with no bound record is left out when another live record sits under one of its candidate keys, an ended record gives way to its job, and one untracked row stands per key.
-Those rows stay in =--json= and the cache with =shown= false, so the inventory counts every running allocation.
+The display shows the rows attention showed before the inventory (=mark_untracked=): a job is left out when a live record sits under one of its candidate keys, an ended record gives way to its job, one untracked row stands per key (bound rows included), and one row per job on each gateway, so a job a verified and an unverified query both list shows once.
+Those rows stay in =--json= and =--cached --json= with =shown= false, so every running allocation is still accounted for: adapters (Coordinator's included) must not filter on =shown=.
+An older =sucoder= reading a cache a newer one wrote does not know the field and counts the hidden rows, during an upgrade only.
 Each row carries =row_kind= (=slurm=, =local=, =login_node=, =unmatched_hook=, =history=), =scheduler=, =scheduler_identity= (=verified=, =unverified=, =ambiguous=), =job_id=, =classification=, =hook_binding=, =pane_probe= and =shown=, and the cache's =inventory= object carries the capture ID, sources, per-source coverage (=complete=, =partial=, =unknown=, with fixed reason codes) and allocations.
 Old caches still load.
 

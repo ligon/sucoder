@@ -17,6 +17,13 @@ you authority to act on another session.
   `session_id`, `kind` and `message` per session. Plain
   `sucoder attention` collects afresh (about 10 s per cluster); use it
   only when the cache says it is stale.
+- The JSON (`--json` and `--cached --json`) also lists rows with
+  `"shown": false`: running jobs the table leaves out because another
+  row already stands for them. Do not filter on `shown` when counting
+  allocations; every running allocation has exactly one `row_kind`
+  `slurm` row, shown or not, and the `inventory` object lists them all.
+  During an upgrade an older `sucoder` reading a newer cache counts the
+  hidden rows too.
 - Cluster sessions (target other than `local`): `sucoder -T <target>
   peek <mirror> -n 60` reads the last 60 lines of the pane through the
   relay.
