@@ -1479,6 +1479,21 @@ def test_no_idle_promotion_in_an_unverified_source_after_a_failed_answer(tmp_pat
     assert att.due_notifications(statuses, set(), NOW) == []
 
 
+def test_an_unverified_record_is_live_for_a_job_in_any_captured_answer(tmp_path):
+    """The narrowed rule: an unverified record is judged on live jobs in any
+    captured answer; a job another gateway's query lists keeps it live
+    (unresolved, its state kept), though its own gateway answered complete."""
+    cfg = config(tmp_path, {"savio-node": target("savio-node", "brc"), "savio-htc": target("savio-htc", "hpc")},
+                 mirrors=("Thesis",))
+    rec = record(CLOCK - 30, "n0001.savio3", event="Notification", notification_type="permission_prompt",
+                 message="perm")
+    job = row(5, "Thesis", "savio-node", node="n0002.savio3", elapsed="2:00:00")
+    statuses, _, _, _ = collect(cfg, {"brc": reply("", cluster=None, records={"Thesis--savio-node": rec}),
+                                      "hpc": reply(job, cluster=None, records={})})
+    (hook,) = [s for s in statuses if s.key == "Thesis--savio-node" and s.row_kind != inv.SLURM]
+    assert (hook.row_kind, hook.state) == ("unmatched_hook", "waiting")
+
+
 def test_an_unreadable_host_list_keeps_a_record_live(tmp_path):
     """Mutant M37: a %N host list the check cannot read cannot rule the
     record's host out, so the record stays live, unresolved and waiting."""
