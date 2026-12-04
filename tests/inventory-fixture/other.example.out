@@ -1,0 +1,8 @@
+42473000|sucoder-Thesis|gpu|pc_ligon|normal|RUNNING|5:00:00|n0003.other|1:00:00
+
+sucoder-squeue-rc 0
+sucoder-identity	ligon	other	1796342397
+sucoder-records
+Thesis--other-gpu.rec
+sucoder-attention-v1	1796341000	n0003.other	claude	42473000
+{"hook_event_name": "UserPromptSubmit", "session_id": "thesis", "cwd": "/w"}

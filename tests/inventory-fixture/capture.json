@@ -1,0 +1,79 @@
+{
+  "about": [
+    "A recorded inventory capture, rendered offline by tests/test_session_inventory.py:render_fixture.",
+    "Each *.out file is the raw stdout of inventory.capture_script(records=True) for one query host,",
+    "recorded against stand-in squeue, scontrol, id and date in the format checked on BRC 2026-12-04",
+    "(id -un ligon, ClusterName brc, job 42473000 on n0074.savio4 at elapsed 1-09:03:38, date 1796342395).",
+    "savio-node and savio-htc share the gateway brc and one ssh -G resolution, so one query;",
+    "carleton-htc reaches the same Slurm through another gateway name, so a second query.",
+    "Both report (ligon, brc): one source with three targets, job 42473000 once.",
+    "other-gpu's cluster reuses job number 42473000; mendel.example does not answer.",
+    "Regenerate attention.json and pair.json: python -m tests.test_session_inventory --regenerate"
+  ],
+  "authority": "ligon@vantage",
+  "capture_id": "fixture-2026-12-04",
+  "now": 1796342400,
+  "mirrors": [
+    "LSMS_Library",
+    "K-Aggregators",
+    "PriceRisk",
+    "CerealDemand",
+    "Thesis",
+    "SuCoder"
+  ],
+  "targets": {
+    "savio-node": {
+      "gateway": "brc",
+      "slurm": {
+        "partition": "savio3",
+        "account": "fc_ligon",
+        "qos": "savio_normal"
+      }
+    },
+    "savio-htc": {
+      "gateway": "brc",
+      "slurm": {
+        "partition": "savio3_htc",
+        "account": "fc_ligon",
+        "qos": "savio_normal"
+      }
+    },
+    "carleton-htc": {
+      "gateway": "hpc.brc.berkeley.edu",
+      "slurm": {
+        "partition": "savio4_htc",
+        "account": "co_carleton",
+        "qos": "carleton_htc4_normal"
+      }
+    },
+    "other-gpu": {
+      "gateway": "other.example",
+      "slurm": {
+        "partition": "gpu",
+        "account": "pc_ligon",
+        "qos": "normal"
+      }
+    },
+    "mendel": {
+      "gateway": "mendel.example",
+      "slurm": {
+        "partition": "general",
+        "account": "acct"
+      }
+    }
+  },
+  "resolution": {
+    "savio-node": "host brc\nuser ligon\nhostname brc.berkeley.edu\nport 22\ncontrolpath /home/ligon/.sucoder/ssh/brc.sock\n",
+    "savio-htc": "host brc\nuser ligon\nhostname brc.berkeley.edu\nport 22\ncontrolpath /home/ligon/.sucoder/ssh/brc.sock\n"
+  },
+  "replies": {
+    "brc": "brc.out",
+    "hpc.brc.berkeley.edu": "hpc.brc.berkeley.edu.out",
+    "other.example": "other.example.out",
+    "mendel.example": {
+      "exit": 255,
+      "stderr": "ssh: connect to host mendel.example port 22: Connection timed out"
+    }
+  },
+  "local": "local"
+}

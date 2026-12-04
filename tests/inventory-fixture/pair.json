@@ -1,0 +1,188 @@
+{
+  "attention": {
+    "capture_id": "fixture-2026-12-04",
+    "rows": [
+      {
+        "classification": null,
+        "hook_binding": null,
+        "host": "vantage",
+        "job_id": null,
+        "key": "SuCoder--local",
+        "kind": "local",
+        "pane_probe": null,
+        "scheduler": null,
+        "state": "waiting"
+      },
+      {
+        "classification": null,
+        "hook_binding": "unmatched",
+        "host": "n0200.savio3",
+        "job_id": null,
+        "key": "PriceRisk--savio-htc",
+        "kind": "unmatched_hook",
+        "pane_probe": null,
+        "scheduler": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
+        "state": "idle"
+      },
+      {
+        "classification": null,
+        "hook_binding": "unmatched",
+        "host": "n0225.savio4",
+        "job_id": null,
+        "key": "CerealDemand--carleton-htc",
+        "kind": "history",
+        "pane_probe": null,
+        "scheduler": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
+        "state": "ended"
+      },
+      {
+        "classification": "tracked",
+        "hook_binding": "inferred",
+        "host": "n0074.savio4",
+        "job_id": "42473000",
+        "key": "LSMS_Library--carleton-htc",
+        "kind": "slurm",
+        "pane_probe": "not_probed",
+        "scheduler": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
+        "state": "waiting"
+      },
+      {
+        "classification": "probe_unknown",
+        "hook_binding": "unmatched",
+        "host": "n0101.savio4",
+        "job_id": "42480001",
+        "key": "K-Aggregators--carleton-htc",
+        "kind": "slurm",
+        "pane_probe": "not_probed",
+        "scheduler": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
+        "state": "untracked"
+      },
+      {
+        "classification": "tracked",
+        "hook_binding": "verified",
+        "host": "n0102.savio4",
+        "job_id": "42480002",
+        "key": "K-Aggregators--carleton-htc",
+        "kind": "slurm",
+        "pane_probe": "not_probed",
+        "scheduler": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
+        "state": "waiting"
+      },
+      {
+        "classification": "probe_unknown",
+        "hook_binding": "unmatched",
+        "host": "n0201.savio3",
+        "job_id": "42490000",
+        "key": "PriceRisk--savio-htc",
+        "kind": "slurm",
+        "pane_probe": "not_probed",
+        "scheduler": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
+        "state": "untracked"
+      },
+      {
+        "classification": "tracked",
+        "hook_binding": "verified",
+        "host": "n0003.other",
+        "job_id": "42473000",
+        "key": "Thesis--other-gpu",
+        "kind": "slurm",
+        "pane_probe": "not_probed",
+        "scheduler": "9c65e83d113e7325d503262ac723664a0e132143d94e38ee1583ec7963c1db09",
+        "state": "working"
+      }
+    ],
+    "scheduler_coverage": {
+      "74b54c279ce4438727bff95ee07284e43135b2f9d46b6766b9f18fc9d22a8799": "unknown",
+      "9c65e83d113e7325d503262ac723664a0e132143d94e38ee1583ec7963c1db09": "complete",
+      "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de": "complete"
+    }
+  },
+  "sessions": {
+    "capture_id": "fixture-2026-12-04",
+    "jobs": [
+      {
+        "job_id": "42473000",
+        "mirror_candidates": [
+          "LSMS_Library"
+        ],
+        "node": "n0074.savio4",
+        "scheduler": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
+        "start_epoch": 1796223377,
+        "state": "RUNNING",
+        "targets": [
+          "carleton-htc"
+        ]
+      },
+      {
+        "job_id": "42492914",
+        "mirror_candidates": [
+          "LSMS_Library"
+        ],
+        "node": null,
+        "scheduler": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
+        "start_epoch": 1796342395,
+        "state": "PENDING",
+        "targets": [
+          "carleton-htc"
+        ]
+      },
+      {
+        "job_id": "42480001",
+        "mirror_candidates": [
+          "K-Aggregators"
+        ],
+        "node": "n0101.savio4",
+        "scheduler": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
+        "start_epoch": 1796299195,
+        "state": "RUNNING",
+        "targets": [
+          "carleton-htc"
+        ]
+      },
+      {
+        "job_id": "42480002",
+        "mirror_candidates": [
+          "K-Aggregators"
+        ],
+        "node": "n0102.savio4",
+        "scheduler": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
+        "start_epoch": 1796335195,
+        "state": "RUNNING",
+        "targets": [
+          "carleton-htc"
+        ]
+      },
+      {
+        "job_id": "42490000",
+        "mirror_candidates": [
+          "PriceRisk"
+        ],
+        "node": "n0201.savio3",
+        "scheduler": "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de",
+        "start_epoch": 1796327995,
+        "state": "RUNNING",
+        "targets": [
+          "savio-htc"
+        ]
+      },
+      {
+        "job_id": "42473000",
+        "mirror_candidates": [
+          "Thesis"
+        ],
+        "node": "n0003.other",
+        "scheduler": "9c65e83d113e7325d503262ac723664a0e132143d94e38ee1583ec7963c1db09",
+        "start_epoch": 1796338797,
+        "state": "RUNNING",
+        "targets": [
+          "other-gpu"
+        ]
+      }
+    ],
+    "scheduler_coverage": {
+      "74b54c279ce4438727bff95ee07284e43135b2f9d46b6766b9f18fc9d22a8799": "unknown",
+      "9c65e83d113e7325d503262ac723664a0e132143d94e38ee1583ec7963c1db09": "complete",
+      "abb65f5c93a76119bfc6416d79cbb285bf6e1c4637c7ca6411ceb4aa691061de": "complete"
+    }
+  }
+}

@@ -1,0 +1,21 @@
+42473000|sucoder-LSMS_Library|savio4_htc|co_carleton|carleton_htc4_normal|RUNNING|1-14:56:22|n0074.savio4|1-09:03:44
+42492914|sucoder-LSMS_Library|savio4_htc|co_carleton|carleton_htc4_normal|PENDING|3-00:00:00||0:00
+42480001|sucoder-K-Aggregators|savio4_htc|co_carleton|carleton_htc4_normal|RUNNING|2-12:00:00|n0101.savio4|12:00:06
+42480002|sucoder-K-Aggregators|savio4_htc|co_carleton|carleton_htc4_normal|RUNNING|2-22:00:00|n0102.savio4|2:00:06
+42490000|sucoder-PriceRisk|savio3_htc|fc_ligon|savio_normal|RUNNING|20:00:00|n0201.savio3|4:00:06
+
+sucoder-squeue-rc 0
+sucoder-identity	ligon	brc	1796342401
+sucoder-records
+CerealDemand--carleton-htc.rec
+sucoder-attention-v1	1795459200	n0225.savio4	claude
+{"hook_event_name": "Stop", "session_id": "cereal", "cwd": "/w"}
+K-Aggregators--carleton-htc.rec
+sucoder-attention-v1	1796342300	n0102.savio4	claude	42480002
+{"hook_event_name": "Notification", "session_id": "k-agg-2", "cwd": "/w", "notification_type": "permission_prompt", "message": "Claude needs your permission to use Bash"}
+LSMS_Library--carleton-htc.rec
+sucoder-attention-v1	1796341982	n0074.savio4	codex
+{"hook_event_name": "Stop", "session_id": "019a-lsms", "cwd": "/global/home/users/ligon/mirrors/LSMS_Library"}
+PriceRisk--savio-htc.rec
+sucoder-attention-v1	1796300000	n0200.savio3	claude	
+{"hook_event_name": "Stop", "session_id": "price", "cwd": "/w"}
