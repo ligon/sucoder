@@ -88,11 +88,13 @@ Keep the exact tuple and canonicalization in service tests; clients must not rev
 Different remote accounts must not share a scheduler result even if the gateway name matches.
 Unknown SSH-account identity prevents cross-target deduplication; use separate source IDs and label the account unknown.
 Alias endpoints may remain separate until equivalence is demonstrated; no DNS or naming guess may collapse them.
-Verified remote identity is the demonstrated equivalence (issue 172): when a scheduler query's own round trip reports the remote account (=id -un=) and Slurm cluster name (=scontrol show config=), every alias reporting the same pair is one scheduler source.
-Its tuple puts ={"slurm_cluster": <name>}= in the endpoint position and the reported account in the account position, and its discovery account is that account.
-Without that report the configured-account rule above applies unchanged, and the jobs of a source whose account is unknown carry =IDENTITY_AMBIGUOUS=.
-Identical =ssh -G= resolution lets aliases share one query; it is not equivalence and merges no source.
+Verified remote identity is the demonstrated equivalence (issue 172): when a scheduler query's own round trip reports the remote account (=id -un=) and Slurm cluster name (=scontrol show config=), every alias reporting the same identity is one scheduler source.
+The identity includes the ordered =SlurmctldHost= list when =scontrol= reports one, so two clusters sharing a name and login stay apart.
+Its tuple puts ={"slurm_cluster": <name>}= (with ="slurmctld_hosts": [...]= when reported) in the endpoint position and the reported account in the account position, and its discovery account is that account.
+Without that report the rules above apply unchanged: a lone target or a configured account is listed as before.
+Identical =ssh -G= resolution lets aliases share one query; it is not equivalence and merges no source, and when aliases with no reported identity share one query, each keeps its own source and their jobs carry =IDENTITY_AMBIGUOUS=.
 The same job ID under two reported cluster names is two allocations.
+A verified source's ID differs from its aliases' unverified IDs, so source IDs can change between observations when the identity cannot be read; they were never durable.
 This changes no field, enum or capability, so the response stays version 1.0.
 
 The source catalog maps every source ID used by coverage, errors, records and sessions to discovery kind, candidate targets, configuration authority and discovery account (nullable when unknown).
