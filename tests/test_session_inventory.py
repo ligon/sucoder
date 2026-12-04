@@ -452,8 +452,11 @@ START = CLOCK - 119018              # 42473000's start: remote clock minus 1-09:
     ("record at the start second", row(42473000, "LSMS_Library"), record(START, "n0074.savio4"), "inferred"),
     ("two jobs on the host", row(42473000, "LSMS_Library") + row(42473001, "LSMS_Library"),
      record(1796341982, "n0074.savio4"), "unmatched_hook"),
-    # Older than the only job that could have written it: history (item 3, round 4).
-    ("record older than the job", row(42473000, "LSMS_Library"), record(START - 1, "n0074.savio4"),
+    # A second before the computed start: never inferred (strict), but live
+    # within SKEW_TOLERANCE, so unresolved; a minute before: history.
+    ("record a second older than the job", row(42473000, "LSMS_Library"), record(START - 1, "n0074.savio4"),
+     "unmatched_hook"),
+    ("record a minute older than the job", row(42473000, "LSMS_Library"), record(START - 60, "n0074.savio4"),
      "history"),
     ("host mismatch", row(42473000, "LSMS_Library"), record(1796341982, "n0099.savio4"), "unmatched_hook"),
     ("start unknown (no elapsed)", row(42473000, "LSMS_Library", elapsed=None),
@@ -1299,13 +1302,21 @@ def _vantage(tmp_path, only=None):
 
 
 @pytest.mark.parametrize("case, only, rows, records, line, due", [
+    # Stale: complete answers and no job that could be theirs, so history
+    # whatever the identity (charter "Stale hooks"; base promoted A1, A2).
     ("A1 stale Codex Stop, no jobs, aliases", None, "",
-     {"Thesis--savio-node": record(CLOCK - 600, "n1", "codex")}, "WAIT Thesis(9m) | run 0", [("Thesis--savio-node", "idle")]),
+     {"Thesis--savio-node": record(CLOCK - 600, "n1", "codex")}, "run 0", []),
     ("A2 same, one Slurm target", ["savio-node"], "",
-     {"Thesis--savio-node": record(CLOCK - 600, "n1", "codex")}, "WAIT Thesis(9m) | run 0", [("Thesis--savio-node", "idle")]),
+     {"Thesis--savio-node": record(CLOCK - 600, "n1", "codex")}, "run 0", []),
     ("A3 live job, Codex Stop host mismatch", None, row(5, "Thesis", "savio-node", node="n2", elapsed="2:00:00"),
      {"Thesis--savio-node": record(CLOCK - 600, "n1", "codex")}, "WAIT Thesis(9m) | run 0", [("Thesis--savio-node", "idle")]),
     ("A4 one target, stale Claude prompt", ["savio-node"], "",
+     {"Thesis--savio-node": record(CLOCK - 600, "n1", event="PermissionRequest", tool_name="Bash")},
+     "run 0", []),
+    # Live (its job fits the record's target): unresolved, displayed and
+    # promoted exactly as before the inventory.
+    ("A6 one target, live job elsewhere, Claude prompt", ["savio-node"],
+     row(5, "Thesis", "savio-node", node="n2", elapsed="2:00:00"),
      {"Thesis--savio-node": record(CLOCK - 600, "n1", event="PermissionRequest", tool_name="Bash")},
      "WAIT Thesis(10m) | run 0", [("Thesis--savio-node", "permission")]),
     ("C1 two jobs, ended record naming one", None,
@@ -1313,17 +1324,19 @@ def _vantage(tmp_path, only=None):
      {"Proj--carleton-htc": record(CLOCK - 600, "n1", job="5", event="SessionEnd")}, "run 0 | untracked 1", []),
 ])
 def test_i_display_unverified_cases_equal_base(tmp_path, case, only, rows, records, line, due):
-    """I-display, round 4 root cause: an unverified source's display is base
-    3ae485d's (recorded from base on the same answers): no history, idle
-    waits promoted as before, one row per key including bound rows.  Its
-    answer is complete; only the identity is missing."""
+    """The narrowed display rule: while the identity is unverified, rows,
+    keys and live or unresolved records display as base 3ae485d did on the
+    same answers (recorded from base), one row per key including bound rows;
+    a stale record (complete answers, no job that could be its) is history
+    whatever the identity (charter "Stale hooks")."""
     cfg = _vantage(tmp_path, only)
     names = only or ["savio-node", "savio-htc", "carleton-htc"]
     statuses, _, inventory, _ = collect(cfg, {"brc": reply(rows, cluster=None, records=records)},
                                         resolution=same_resolution(cfg, *names))
     assert att.render_tmux(statuses, NOW) == line
     assert [(s.key, s.kind) for s in att.due_notifications(statuses, set(), NOW)] == due
-    assert not [s for s in statuses if s.row_kind == inv.HISTORY]
+    stale = not due and case.startswith("A")
+    assert [s.row_kind for s in statuses if s.row_kind == inv.HISTORY] == (["history"] if stale else [])
     assert {s["identity"] for s in inventory["sources"]} <= {"unverified", "ambiguous"}
 
 
@@ -1448,6 +1461,69 @@ def test_a_target_pinning_nothing_keeps_its_records_live(tmp_path):
     statuses, _, _, _ = collect(cfg, {"brc": reply(job, records={"LSMS_Library--loose": rec})})
     (hook,) = [s for s in statuses if s.row_kind != inv.SLURM]
     assert (hook.row_kind, hook.state) == ("unmatched_hook", "waiting")
+
+
+# -- final narrow fix (PR 174): stale hooks whatever the identity ----------------
+
+def test_no_idle_promotion_in_an_unverified_source_after_a_failed_answer(tmp_path):
+    """Mutant M17u: an unverified record whose gateway's answer failed is
+    unresolved, never promoted, though another gateway's job is live for it."""
+    cfg = config(tmp_path, {"savio-node": target("savio-node", "brc"), "savio-htc": target("savio-htc", "hpc")},
+                 mirrors=("Thesis",))
+    rec = record(CLOCK - 600, "n0001.savio3", "codex")
+    job = row(5, "Thesis", "savio-node", node="n0001.savio3", elapsed="2:00:00")
+    statuses, _, _, _ = collect(cfg, {"brc": reply("", cluster=None, rc=1, records={"Thesis--savio-node": rec}),
+                                      "hpc": reply(job, cluster=None, records={})})
+    (hook,) = [s for s in statuses if s.key == "Thesis--savio-node" and s.row_kind != inv.SLURM]
+    assert (hook.row_kind, hook.state, hook.scheduler_identity) == ("unmatched_hook", "idle", "unverified")
+    assert att.due_notifications(statuses, set(), NOW) == []
+
+
+def test_an_unreadable_host_list_keeps_a_record_live(tmp_path):
+    """Mutant M37: a %N host list the check cannot read cannot rule the
+    record's host out, so the record stays live, unresolved and waiting."""
+    cfg = config(tmp_path, {"carleton-htc": target("carleton-htc"), "savio-htc": target("savio-htc")})
+    job = row(42490000, "LSMS_Library", "savio-htc", node="n0[201-202].savio3,n1[001-002].savio3", elapsed="1:00:00")
+    rec = record(CLOCK - 30, "n0201.savio3", event="Notification", notification_type="permission_prompt",
+                 message="perm")
+    statuses, _, _, _ = collect(cfg, {"brc": reply(job, records={"LSMS_Library--carleton-htc": rec})},
+                                resolution=same_resolution(cfg, "carleton-htc", "savio-htc"))
+    (hook,) = [s for s in statuses if s.row_kind != inv.SLURM]
+    assert (hook.row_kind, hook.state) == ("unmatched_hook", "waiting")
+
+
+@pytest.mark.parametrize("cluster", ["brc", None])
+def test_a_record_a_few_seconds_before_its_job_start_stays_live(tmp_path, cluster):
+    """Skew (rt-regress skew_case): a waiting record stamped 3 s before the
+    computed start of its job, the compute clock running behind, is not
+    inferred (strict) but is live within SKEW_TOLERANCE: it keeps its
+    state and notifies; 30 s before, with nothing else, it is history."""
+    cfg = config(tmp_path, {"carleton-htc": target("carleton-htc")})
+    for offset, kind in ((3, "unmatched_hook"), (30, "history")):
+        rec = record(CLOCK - 1800 - offset, "n0074.savio4", event="Notification",
+                     notification_type="permission_prompt", message="perm")
+        statuses, _, _, _ = collect(cfg, {"brc": reply(row(42473000, "LSMS_Library", elapsed="0:30:00"),
+                                                       cluster=cluster,
+                                                       records={"LSMS_Library--carleton-htc": rec})})
+        (hook,) = [s for s in statuses if s.row_kind != inv.SLURM]
+        assert hook.row_kind == kind
+        assert [s.key for s in att.due_notifications(statuses, set(), NOW)] == (
+            ["LSMS_Library--carleton-htc"] if kind == "unmatched_hook" else [])
+    assert inv.SKEW_TOLERANCE == 10
+
+
+def test_a_live_unbound_record_under_unverified_identity_notifies_as_base(tmp_path):
+    """The narrowed rule keeps base parity for a live record: unverified, its
+    job fits its target but runs elsewhere, so it is unbound and unresolved;
+    it waits and notifies, the job's row left out, as before the inventory."""
+    cfg = _vantage(tmp_path, ["savio-node"])
+    rec = record(CLOCK - 30, "n1", event="Notification", notification_type="permission_prompt", message="perm")
+    statuses, _, _, _ = collect(cfg, {"brc": reply(row(5, "Thesis", "savio-node", node="n2", elapsed="2:00:00"),
+                                                   cluster=None, records={"Thesis--savio-node": rec})})
+    assert att.render_tmux(statuses, NOW) == "WAIT Thesis(35s) | run 0"
+    assert [s.key for s in att.due_notifications(statuses, set(), NOW)] == ["Thesis--savio-node"]
+    (job,) = slurm_rows(statuses)
+    assert (job.shown, job.scheduler_identity, job.classification) == (False, "unverified", "probe_unknown")
 
 # -- the recorded fixture ------------------------------------------------------------
 

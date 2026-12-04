@@ -189,11 +189,13 @@ The watcher still uses warm connections only and the listing may still authentic
 Whether a source's identity is verified and whether its scheduler answered completely are separate questions.
 Incomplete coverage, in the rules below, means the answer itself failed or was partial: =squeue='s exit status, an unparseable row, a timeout or a failed query; never a missing identity.
 
-While the identity is unverified two invariants hold (tests state them):
+While the identity is unverified (tests state these):
 - I-v1 :: =sessions --json= is exactly what it was for the same =squeue= answers, with or without =--target=; a shared query only lowers the call count.
-- I-display :: the table, tmux line and notifications are what they were: no history, idle waits promoted as before (unless the answer itself failed), one row per key including bound rows.
-  Unverified answers are grouped by gateway, as before: each job is matched among all the gateway's scheduler targets and filed under its winner or the gateway.
+- Display :: live sessions display as they did: rows and keys as before (unverified answers are grouped by gateway, each job matched among all the gateway's scheduler targets and filed under its winner or the gateway; one row per key including bound rows; no phantom or duplicate row), and records that are live or unresolved display and notify as before.
   A job ID binds a record of an unverified source only when the record's key is one of the job's.
+- Stale hooks :: apply whatever the identity, on the answers actually captured.
+  An unverified record is history only when every query captured for the gateway it was read from answered completely and no non-pending job of its mirror in any captured answer is live for it (the liveness below); otherwise it is unresolved, keeps its state and is never promoted.
+  A synthesized idle wait follows the same rule as for a verified source.
   The uncertainty shows only in the inventory: =scheduler_identity= =unverified= or =ambiguous= (several pre-inventory sources on the gateway), and coverage =partial= with =IDENTITY_AMBIGUOUS= when it is ambiguous, or has no configured account while other scheduler sources are configured.
 
 A record whose target is not a scheduler target (a login-node target sharing that =$HOME=) is left to the login path as before, and no login-path copy displaces a scheduler target's record the capture read; a scheduler target's record seen only through the login path, the capture having failed, is =unmatched_hook=.
@@ -211,8 +213,8 @@ Records bind within their own scheduler source, whose =$HOME= they were read fro
 
 A bound allocation is =tracked=.
 An unbound one is =probe_unknown= unless a completed pane probe decided it (=untracked= if it found an agent, =agent_absent= only if it found none); the listing and the watcher run no probe.
-Only a verified source resolves history.
-An unbound record is live when a non-pending job of its mirror either fits its target (every field the target pins equals the job's, so a job =match_target= filed under a sibling counts) or runs on the record's host (=%N= or its host list), and started no later than the record (or its start is unknown).
+An unbound record is live when a non-pending job of its mirror either fits its target (every field the target pins equals the job's, so a job =match_target= filed under a sibling counts) or runs on the record's host (=%N= or its host list; a list it cannot read cannot rule the host out), and started no later than the record plus =SKEW_TOLERANCE= (10 s, for the clock skew between login and compute nodes), or its start is unknown.
+Inferred binding stays strict, so a record a few seconds early is unbound but live: it keeps its state and notifies.
 It is =history= when its source's answer is complete, no job is live for it, and the job it names, if any, is not running: it reads =ended=, never notifies, and is not an allocation.
 That closes the audit's CerealDemand case, an idle record from a job ended weeks before; a queued job, or one started after the record, does not revive it, and a job launched under pins since edited does not hide it.
 A Codex idle record is promoted to a waiting request only when a job is live for it.

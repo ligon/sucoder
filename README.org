@@ -1231,11 +1231,12 @@ Design and open items: [[file:docs/attention.org][docs/attention.org]].
 Per query the capture makes one round trip: =squeue --me=, then the remote's =id -un=, its Slurm =ClusterName= and controllers (=SlurmctldHost=, or =ControlMachine= before Slurm 18.08, from =scontrol show config= under =timeout=; skipped when =sessions --json= has under a second to spare) and its clock, and for =attention= the hook records.
 Each command keeps its own connections: =sessions --json= its bounded BatchMode SSH, an =attention= listing its tunnel, which may authenticate, and the watcher its warm connections only.
 
-Two invariants hold while a scheduler's identity is unverified, and tests state them:
+While a scheduler's identity is unverified, tests state these rules:
 - I-v1 :: =sessions --json= gives exactly what it gave before the inventory for the same =squeue= answers: the same sources, rows, targets, errors, status and exit code, with or without =--target=.
   A shared query only lowers the number of calls; the only intended change is a verified merge.
-- I-display :: the =attention= table, tmux line and notifications are what they were, with targets matched and rows filed by gateway as before.
-  The uncertainty shows only in the =inventory= object and the new row fields.
+- Display :: live sessions show in =attention= as before, with targets matched and rows filed by gateway; records that are live or unresolved display and notify as before.
+  A stale record is still not actionable (below): that does not wait for the identity.
+  The uncertainty shows in the =inventory= object and the new row fields.
 
 *Scheduler identity.*
 - Targets whose =ssh -G= resolution is identical share one query; that saves a round trip and merges nothing.
@@ -1243,7 +1244,7 @@ Two invariants hold while a scheduler's identity is unverified, and tests state 
   Aliases reporting the same identity are one source, so a job is listed once however many targets reach it, and the same job number on two clusters is two allocations.
   A merged source is complete only when every one of its queries answered completely.
   A verified source's job that also fits a target no verified source holds (its query failed, or =--target= left it out) keeps that target among its candidates, with =IDENTITY_AMBIGUOUS=.
-- Without that report (a failed query, no =scontrol=, a controller slower than the timeout) nothing is merged, and I-v1 and I-display hold.
+- Without that report (a failed query, no =scontrol=, a controller slower than the timeout) nothing is merged, and the rules above hold.
   The inventory groups the unverified answers by gateway, as =attention= always did: =scheduler_identity= =unverified=, or =ambiguous= when several pre-inventory sources share the gateway, and coverage =partial= with =IDENTITY_AMBIGUOUS= when it is ambiguous, or has no configured account while other scheduler sources are configured.
 - Source IDs are observation-scoped: a verified source's ID differs from the IDs its aliases have unverified, so an ID can change from one observation to the next when the identity cannot be read.
 
@@ -1254,9 +1255,9 @@ A record binds to a running allocation of its own scheduler source:
   A record whose own target's query failed still binds this way in the verified source of the query that read it.
 - inferred :: it has no job ID, exactly one running job of its mirror and target is on the host it names, and it was written at or after that job's start (the remote clock minus =squeue='s elapsed time; clock skew between nodes can leave a record of a job's first seconds unmatched).
 - unmatched :: otherwise; it keeps its recorded state.
-  Only a verified source resolves history: when the scheduler's answer is complete, no non-pending job of the record's mirror that fits its target or runs on its host started before it, and the job it names, if any, is not running, the record is history, shown =ended= and never notifying.
-  A Codex idle record becomes a waiting request only for such a job; when the answer itself failed or was partial it is never promoted, but a genuine prompt still waits and notifies.
-  While the identity is unverified the display follows the pre-inventory rules exactly (I-display).
+  It is history, shown =ended= and never notifying, when the answers it is judged on are complete, no non-pending job of its mirror that fits its target or runs on its host started before it (within a 10 s clock-skew tolerance), and the job it names, if any, is not running.
+  A verified source judges on its own answers; an unverified record on every answer captured for the gateway it was read from, and on jobs in any captured answer.
+  A Codex idle record becomes a waiting request only for such a job; when an answer failed or was partial it is unresolved and never promoted, but a genuine prompt still waits and notifies.
 A record of a login-node target that shares the cluster's =$HOME= (the =savio= example above) stays on the login path, exactly as before; a scheduler target's record seen only there, the capture having failed, is unmatched.
 Record keys resolve against the configured mirror and target names, so a target named with =--= parses.
 Only confined (=sbatch=) launches see =$SLURM_JOB_ID=; unconfined launches and older records rely on the inferred rule.

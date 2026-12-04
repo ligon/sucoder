@@ -19,10 +19,12 @@ reconciliation"; ledger session-inventory, section 5):
   ``SlurmctldHost`` list when present) belongs to the scheduler source they
   name, so aliases shown to be equivalent merge, and the same job number
   under two clusters stays two allocations.
-- Without that report the rule that predates the inventory stands for one
-  target, or one configured account.  Several such sources sharing a query
-  are, for the inventory, one ambiguous source: one row per job, never
-  complete coverage.  ``sessions --json`` still lists them per alias.
+- Without that report ``sessions --json`` lists exactly what it did before
+  the inventory (I-v1).  The inventory groups unverified answers by gateway,
+  as attention always did, so live sessions keep their rows; it never claims
+  complete coverage for aliases it cannot tell apart.  Stale hooks become
+  history whatever the identity, judged on the answers captured for the
+  record's gateway (:func:`attention_rows`).
 
 Everything after the runner is pure.
 """
@@ -48,6 +50,11 @@ CAPTURE_SQUEUE_FORMAT = SQUEUE_FORMAT + "|%M"
 # Seconds scontrol may take: a slow controller costs the identity, never the
 # round trip (an exit 124 would also send a listing to re-authenticate).
 IDENTITY_TIMEOUT = 5
+# Seconds a record may predate a job's computed start and still count as
+# that job's, for liveness and idle promotion only: the start is the login
+# node's clock minus elapsed, the record the compute node's.  Inferred
+# binding stays strict ("at or after that job's start", charter).
+SKEW_TOLERANCE = 10
 
 _RC_MARKER = "\x1fsucoder-squeue-rc "
 _IDENTITY_MARKER = "\x1fsucoder-identity\t"
@@ -413,7 +420,7 @@ def take(queries: Sequence[Query], run: Callable[[Query], str], *, targets: Mapp
             source.targets.extend(t for t in query.targets if t not in source.targets)
             continue
         # Unverified answers are grouped by gateway, as attention always
-        # grouped them, so the display keeps its rows (I-display).
+        # grouped them, so live sessions keep their rows and keys.
         gateway = cluster_key(query.remote) or query.targets[0]
         source = gateways.get(gateway)
         if source is None:
@@ -684,13 +691,14 @@ def _on_host(nodes: str, host: Optional[str]) -> bool:
 def _live_for(capture: Capture, allocations: Iterable[Allocation], status: Status) -> List[Allocation]:
     """Jobs that could have written the record: non-pending, of its mirror,
     fitting its target (every field the target pins equals the job's) or
-    running on its host, and started no later than the record (or start
-    unknown).  A job filed under a sibling, or launched under pins since
-    edited, still counts; a pending or later job never does."""
+    running on its host, and started no later than the record, within
+    :data:`SKEW_TOLERANCE` (or start unknown).  A job filed under a sibling,
+    or launched under pins since edited, still counts; a pending or later
+    job never does."""
     remote = capture.targets.get(status.target)
     return [a for a in allocations if a.job.state != "PENDING" and _same_mirror(a, status)
             and (remote is None or fits_target(a.job, remote) or _on_host(a.job.node, status.host))
-            and (a.start is None or status.at is None or status.at >= a.start)]
+            and (a.start is None or status.at is None or status.at >= a.start - SKEW_TOLERANCE)]
 
 
 def _hook_row(status: Status, source: Optional[Source], kind: str) -> Status:
@@ -736,7 +744,7 @@ def _allocation_row(allocation: Allocation, bound: Optional[Tuple[Status, str]])
     if bound[0].state != "ended":
         return replace(bound[0], **fields)
     if not allocation.source.verified:
-        return untracked      # I-display: the ended record gives way to the job's own row
+        return untracked      # as before: the ended record gives way to the job's own row
     # Classification tracked (a record is bound), display untracked: the
     # agent ended in a job that still runs (docs/attention.org).
     row = replace(bound[0], **fields)
@@ -767,12 +775,15 @@ def attention_rows(capture: Capture, records: Iterable[Tuple[Query, Status]],
       on BRC 2026-12-04), and the record no older than that job's start.
     - unmatched :: otherwise, keeping its recorded state.
 
-    Only a verified source resolves history and promotes by liveness: an
-    unbound record is history when the scheduler's answer is complete and no
-    job that could have written it runs (:func:`_live_for`); a Codex idle
-    record is promoted only for such a job.  While the identity is unverified
-    the display is the pre-inventory one (I-display): no history, and idle
-    records promoted as before unless the scheduler's answer failed.
+    An unbound record is history when the answers it is judged on are
+    complete and no job that could have written it runs (:func:`_live_for`);
+    a Codex idle record is promoted only for such a job and only on complete
+    answers; otherwise it is unresolved and keeps its state.  A verified
+    source judges on its own answers.  While the identity is unverified the
+    record is judged on every answer captured for the gateway it was read
+    from, and on live jobs in any captured answer, so a stale record is not
+    actionable whatever the identity (charter "Stale hooks"); live and
+    unresolved records display as before the inventory.
 
     ``shown`` follows the pre-inventory display (``mark_untracked``): a job
     is left out when a live record sits under its candidate keys, an ended
@@ -785,8 +796,10 @@ def attention_rows(capture: Capture, records: Iterable[Tuple[Query, Status]],
         by_source.setdefault(allocation.source.source_id, []).append(allocation)
     owned: Dict[str, List[Status]] = {}
     foreign: List[Tuple[Query, Status]] = []
+    read_by: Dict[int, Query] = {}
     records = list(records)
     for query, status in records:
+        read_by[id(status)] = query
         source = _owner(capture, query, status)
         if source is None:
             foreign.append((query, status))
@@ -825,20 +838,21 @@ def attention_rows(capture: Capture, records: Iterable[Tuple[Query, Status]],
             if (len(here) == 1 and id(here[0]) not in bound and here[0].start is not None
                     and status.at is not None and status.at >= here[0].start):
                 bound[id(here[0])], grade[id(status)] = (status, INFERRED), INFERRED
-        # "Complete" is the scheduler's answer, never the identity: an
-        # unverified source's answer can be complete (red team round 4).
-        answered = source.answered_state == "complete"
         for status in newest:
             if id(status) in grade:
                 continue
-            if not source.verified:
-                row = _hook_row(status, source, UNMATCHED_HOOK)
-                hooks.append((_promoted(row, now) if answered else row, status))
-                continue
+            # "Complete" is the scheduler's answers, never the identity.  An
+            # unverified record is judged on every answer from its $HOME's
+            # gateway and on any captured job (operator, 2026-12-04).
+            if source.verified:
+                answered, pool = source.answered_state == "complete", allocations
+            else:
+                gateway = cluster_key(read_by[id(status)].remote)
+                answered = all(q.state == "complete" for q in capture.queries if cluster_key(q.remote) == gateway)
+                pool = capture.allocations
             number = _job_number(status.slurm_job_id)
-            live = _live_for(capture, allocations, status)
-            named = number is not None and any(a.job.job_id == number and a.job.state != "PENDING"
-                                               for a in allocations)
+            live = _live_for(capture, pool, status)
+            named = number is not None and any(a.job.job_id == number and a.job.state != "PENDING" for a in pool)
             gone = answered and not live and not named
             row = _hook_row(status, source, HISTORY if gone else UNMATCHED_HOOK)
             hooks.append((_promoted(row, now) if answered and live else row, status))
