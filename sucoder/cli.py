@@ -4194,7 +4194,7 @@ _BUSY_RETRY_DELAY = 0.5
 
 def _run_remote_capture(
     control, host: str, command: str, *, debug: bool = False, timeout: int = 30,
-    sleep=time.sleep,
+    sleep=time.sleep, retry_busy: bool = True,
 ) -> subprocess.CompletedProcess:
     """Run *command* on *host* over an established ControlMaster socket.
 
@@ -4213,8 +4213,9 @@ def _run_remote_capture(
     return-code handling covers it.
 
     Returns the :class:`subprocess.CompletedProcess` (``check=False``);
-    the caller decides what a non-zero exit means.  ``sleep`` is injectable
-    for tests.
+    the caller decides what a non-zero exit means. Set ``retry_busy=False``
+    for a command that must never be repeated after it could have run.
+    ``sleep`` is injectable for tests.
     """
     from .tunnel import is_session_busy_error, session_lock
 
@@ -4280,7 +4281,7 @@ def _run_remote_capture(
         # (5.4s + 5.3s + 5.2s plus backoff, ~17s for a 5s query), and the
         # contention is the normal case: an attached agent holds the slot.
         # Only a command that actually FAILED is worth asking again.
-        if (result.returncode == 0
+        if (not retry_busy or result.returncode == 0
                 or attempt == _BUSY_RETRY_ATTEMPTS
                 or not is_session_busy_error(result.stderr or "")):
             return result
@@ -5727,6 +5728,7 @@ def message(
     for r in chosen:
         by_host.setdefault(r.host, []).append(r)
     failures = 0
+    delivery_unknown = False
     unreachable = bool(unseen and everyone)   # a broadcast that missed a cluster
     delivered = []
     sent_at: List[float] = []                 # per delivered recipient, taken before its trip
@@ -5749,13 +5751,23 @@ def message(
             continue
         stamp = time.time()
         try:
-            result = _capture_over_tunnel(
-                control, host, script, logger=logger, config=config, debug=debug_ssh, timeout=90,
+            # Discovery already used these connections. Neither reconnect nor a
+            # busy-mux retry may replay a script that could have typed a frame.
+            result = _run_remote_capture(
+                control, host, script, debug=debug_ssh, timeout=90, retry_busy=False,
             )
+            problem = f"SSH send exited {result.returncode}" if result.returncode else None
         except Exception as exc:  # noqa: BLE001 -- report and go on to the next host
-            typer.echo(f"! {host}: could not connect ({exc}); delivery unavailable", err=True)
-            failures += len(recipients)
-            unreachable = True
+            problem = f"SSH send raised {type(exc).__name__}"
+        if problem is not None:
+            # Partial output does not confirm the batch. In particular a frame
+            # may have been typed but not submitted. Do not log or wait on it.
+            delivery_unknown = True
+            for r in recipients:
+                typer.echo(
+                    f"! delivery unknown to {r.label} (message {ids[id(r)]}, {problem}). "
+                    "Check the pane before sending again.", err=True,
+                )
             continue
         sent, failed = parse_send_output(result.stdout)
         stale = stale_sends(result.stdout)
@@ -5839,6 +5851,8 @@ def message(
         codes.append(EXIT_UNAVAILABLE)
     if failures:
         codes.append(1)
+    if delivery_unknown:
+        raise typer.Exit(code=EXIT_DELIVERY_UNKNOWN)
     worst = _replies.worst_exit(codes)
     if worst:
         raise typer.Exit(code=worst)
@@ -6100,6 +6114,7 @@ def _report_reply(w, msg_id: str, *, within: str, peek_hint: str) -> int:
 # 52): the outcome is unknown, which a caller must not read as exit 1's
 # "inspected, and no live session found".
 EXIT_UNAVAILABLE = 3
+EXIT_DELIVERY_UNKNOWN = 5
 
 
 def _uninspected_clusters(config, report, target_name) -> List[str]:

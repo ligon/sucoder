@@ -113,7 +113,7 @@ def test_sessions_exits_unavailable_when_a_cluster_was_not_inspected(run, monkey
     assert f"not inspected: {GATEWAY}" in result.output
 
 
-def test_a_send_that_cannot_connect_is_unavailable_not_undelivered(run, monkeypatch):
+def test_a_send_that_raises_is_unknown_not_undelivered(run, monkeypatch):
     target = Recipient(label="sample (job 7)", host="ln001.brc", session="sucoder-sample",
                        job_id=7, target="fake-slurm", pane="codex", pane_id="%0")
     monkeypatch.setattr(cli, "_plan_session_recipients", lambda config, **kw: ([target], [], Report(), {}))
@@ -121,9 +121,9 @@ def test_a_send_that_cannot_connect_is_unavailable_not_undelivered(run, monkeypa
 
     def refuse(*a, **k):
         raise RuntimeError("Failed to establish SSH connection")
-    monkeypatch.setattr(cli, "_capture_over_tunnel", refuse)
+    monkeypatch.setattr(cli, "_run_remote_capture", refuse)
     result = run("message", "sample", "hello")
-    assert result.exit_code == cli.EXIT_UNAVAILABLE and "delivery unavailable" in result.output
+    assert result.exit_code == cli.EXIT_DELIVERY_UNKNOWN and "delivery unknown" in result.output
 
 
 def test_a_delivered_message_exits_zero(run, monkeypatch):
@@ -132,7 +132,7 @@ def test_a_delivered_message_exits_zero(run, monkeypatch):
     monkeypatch.setattr(cli, "_plan_session_recipients", lambda config, **kw: ([target], [], Report(), {}))
     monkeypatch.setattr(cli, "_control_for_recipient", lambda *a: object())
     monkeypatch.setattr("sucoder.messaging.parse_send_output", lambda out: ({"sucoder-sample"}, set()))
-    monkeypatch.setattr(cli, "_capture_over_tunnel",
+    monkeypatch.setattr(cli, "_run_remote_capture",
                         lambda *a, **k: SimpleNamespace(stdout="", stderr="", returncode=0))
     result = run("message", "sample", "hello")
     assert result.exit_code == 0 and "sent to sample (job 7)" in result.output

@@ -5036,6 +5036,7 @@ def _run_message(monkeypatch, report, *, recipient, text=None, everyone=False,
         out = send_stdout if send_stdout is not None else "SENT\tsucoder-M\nSENT\tsucoder-L\n"
         return SimpleNamespace(returncode=0, stdout=out, stderr="")
     monkeypatch.setattr(cli, "_capture_over_tunnel", _fake)
+    monkeypatch.setattr(cli, "_run_remote_capture", _fake)
     monkeypatch.setattr(cli, "_control_for_host", lambda remote, host, debug, **kw: control)
     ctx = SimpleNamespace(obj={"config": harness.config, "target_name": target}, params={})
     code = 0
@@ -5094,6 +5095,78 @@ def test_message_reports_a_failed_delivery_and_exits_nonzero(monkeypatch, capsys
     err = capsys.readouterr().err
     assert code == 1 and len(trips) == 1
     assert "not delivered to M (job 41 on n0035, t0)" in err
+
+
+def _run_message_transport(monkeypatch, tmp_path, failure, *, broadcast=False):
+    """Exercise both real SSH retry layers, but never run a subprocess."""
+    from sucoder import replies
+    from sucoder.messaging import Recipient
+    from sucoder.sessions_report import Report
+
+    recipients = [Recipient("M (job 41)", "ln001.brc", "sucoder-M", job_id=41,
+                            pane="claude", pane_id="%0")]
+    if broadcast:
+        recipients.extend([
+            Recipient("N (job 42)", "ln001.brc", "sucoder-N", job_id=42, pane="claude", pane_id="%1"),
+            Recipient("L (login session)", "ln003.brc", "sucoder-L", pane="claude", pane_id="%3"),
+        ])
+    control = SimpleNamespace(ssh_options=lambda **kw: [], socket_path=tmp_path / "ssh-control")
+    config = SimpleNamespace(targets={"t0": object()}, log_dir=tmp_path)
+    ctx = SimpleNamespace(obj={"config": config, "target_name": "t0"}, params={})
+    trips, reconnects, sent = [], [], []
+
+    def run(argv, **kw):
+        assert argv[0] == "ssh" and "send-keys" in argv[-1]
+        host = argv[-2]
+        trips.append(host)
+        if trips == ["ln001.brc"]:
+            if isinstance(failure, Exception):
+                raise failure
+            return failure
+        stdout = "SENT\tsucoder-M\nSENT\tsucoder-N\n" if host == "ln001.brc" else "SENT\tsucoder-L\n"
+        return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(cli, "_plan_session_recipients", lambda *a, **kw: (recipients, [], Report(), {}))
+    monkeypatch.setattr(cli, "_control_for_recipient", lambda *a: control)
+    monkeypatch.setattr(cli, "_connect_with_retry", lambda control, host, *a, **kw: reconnects.append(host))
+    monkeypatch.setattr(cli, "_reply_identity", lambda *a: None)
+    monkeypatch.setattr(replies, "append_sent", sent.append)
+    monkeypatch.setattr(subprocess, "run", run)
+    code = 0
+    try:
+        cli.message(ctx, recipient="status?" if broadcast else "M", text=None if broadcast else "status?",
+                    everyone=broadcast, sender="test", wait=0, force=False, dry_run=False, verbose=False)
+    except typer.Exit as exc:
+        code = exc.exit_code
+    return code, trips, reconnects, sent
+
+
+@pytest.mark.parametrize("failure", [
+    SimpleNamespace(returncode=255, stdout="SENT\tsucoder-M\n", stderr="Connection reset"),
+    subprocess.TimeoutExpired("ssh", 90, output=b"SENT\tsucoder-M\n", stderr=_BUSY_STDERR.encode()),
+    SimpleNamespace(returncode=1, stdout="", stderr="Connection reset by peer"),
+    OSError("could not determine whether SSH started"),
+], ids=["ssh-255", "timeout-after-mux-fallback", "transient-stderr", "exception"])
+def test_message_does_not_retry_uncertain_transport(monkeypatch, tmp_path, capsys, failure):
+    code, trips, reconnects, sent = _run_message_transport(monkeypatch, tmp_path, failure)
+    out = capsys.readouterr()
+    assert trips == ["ln001.brc"] and reconnects == []
+    assert code == 5 and sent == []
+    assert "delivery unknown to M (job 41)" in out.err
+    assert "Check the pane before sending again" in out.err
+    assert "  sent to " not in out.out and "not delivered to" not in out.err
+
+
+def test_message_marks_the_interrupted_host_batch_unknown_but_continues(monkeypatch, tmp_path, capsys):
+    failure = SimpleNamespace(returncode=255, stdout="SENT\tsucoder-M\n", stderr="Connection reset")
+    code, trips, reconnects, sent = _run_message_transport(monkeypatch, tmp_path, failure, broadcast=True)
+    out = capsys.readouterr()
+    assert trips == ["ln001.brc", "ln003.brc"] and reconnects == []
+    assert code == 5
+    assert [entry["recipient"]["session"] for entry in sent] == ["sucoder-L"]
+    assert "delivery unknown to M (job 41)" in out.err
+    assert "delivery unknown to N (job 42)" in out.err
+    assert "sent to L (login session)" in out.out
 
 
 def test_message_all_with_two_positionals_is_a_usage_error(monkeypatch, capsys):

@@ -1384,6 +1384,11 @@ mode was not probed, and never stands in for a verified pane.  The
 message is one line: a newline sent literally is an Enter, and would
 submit half of it.
 
+If a host's SSH send is interrupted or times out, delivery to that host is unknown and =message= exits 5, even when another host confirms delivery.
+The failed host's send is never replayed or logged as sent.
+Check the recipient's pane, including its input line, before deciding whether to send again.
+=--wait= polls for replies only from recipients whose sends were confirmed.
+
 A reply cannot be pushed back --- a cluster has no route to a laptop
 behind NAT --- so it is pulled.  The default system prompt asks an agent
 to answer as soon as it sees the message with a line =REPLY <id>: ...=
@@ -1428,8 +1433,7 @@ SuCoder never deletes mailbox files.  Because a mailbox file is named by
 the id alone, a message sent to several sessions gives each recipient
 its own id, so one agent's mailbox answer is never credited to another.
 
-Each recipient ends with one status, and =--wait= (and =peek --reply=)
-exit with the worst of them, in the order 3, 1, 4, 0:
+For confirmed sends, =--wait= (and =peek --reply=) rank reply statuses in the order 3, 1, 4, 0:
 
 | status         | meaning                                                         | exit |
 |----------------+-----------------------------------------------------------------+------|
