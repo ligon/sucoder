@@ -287,6 +287,8 @@ def test_project_server_gets_attention_hooks_from_operator_config(project_env, m
     launches = []
     monkeypatch.setattr(project_cli.MirrorManager, "_exec_agent",
                         lambda self, command, cwd, env: launches.append((command, cwd)))
+    # The worker normally runs in its own process. Restore cwd after this in-process call.
+    monkeypatch.chdir(tmp_path.parent)
     assert project_cli._agent_main() == 0
     ((argv, cwd),) = launches
     assert cwd == projects / "Example_agent"
@@ -415,6 +417,7 @@ cli.run_startup_checks = lambda *args, **kwargs: None
 cli.app()
 """
     argv = [sys.executable, "-c", bootstrap, "--config", str(cfg), "project", "Example"]
+    source_root = Path(__file__).resolve().parents[1]
     env = {"PATH": os.environ["PATH"], "HOME": str(home), "CODEX_HOME": str(account), "NO_PROXY": "127.0.0.1"}
     state = project_cli.project_state_root(home)
     probe = mirrors / "tools" / "sandbox-probe"
@@ -431,7 +434,8 @@ cli.app()
                 cfg.write_text(yaml.safe_dump(raw))
             with (home / (attempt + ".log")).open("w+") as log:
                 master, slave = pty.openpty()
-                proc = subprocess.Popen(argv, env=env, stdin=slave, stdout=log, stderr=log, start_new_session=True)
+                proc = subprocess.Popen(argv, cwd=source_root, env=env, stdin=slave,
+                                        stdout=log, stderr=log, start_new_session=True)
                 os.close(slave)
                 try:
                     deadline = time.monotonic() + 25
@@ -491,7 +495,8 @@ cli.app()
                     attach_master, attach_slave = pty.openpty()
                     try:
                         os.write(attach_master, b"y\n\n")
-                        attached = subprocess.run(argv, env=env, stdin=attach_slave, capture_output=True, timeout=15)
+                        attached = subprocess.run(argv, cwd=source_root, env=env, stdin=attach_slave,
+                                                  capture_output=True, timeout=15)
                         assert attached.returncode == 0, attached.stderr
                     finally:
                         os.close(attach_master)
