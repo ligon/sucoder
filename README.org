@@ -1073,9 +1073,14 @@ stale session records (the job is gone; the record is not):
   MetricsMiscellany--carleton-htc  -> 38999103   mirror not configured; edit the record by hand
 #+end_example
 
-Targets sharing a gateway share a =$HOME= and a scheduler, so they are
-queried once between them and sorted out afterwards by
-partition/account/qos.  That one query runs on a login node the session
+Targets that share a gateway and resolve to the same SSH route and account
+are queried once and sorted afterwards by partition/account/qos.
+If the routes differ or cannot be verified, the text listing reports that
+gateway as not inspected (exit 3).
+=message= and =peek= do not route to the uninspected group, even with
+=message --force=.  The structured =sessions --json= uses its own transport
+and reports its own coverage.
+The shared query runs on a login node the session
 records already pin when there is one, falling back to the gateway ---
 both answer =squeue= identically, and the login node is the cheaper and
 less contended hop (see [[*What a remote command costs][What a remote command costs]]).  When the same host
