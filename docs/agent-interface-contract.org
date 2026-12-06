@@ -88,6 +88,15 @@ Keep the exact tuple and canonicalization in service tests; clients must not rev
 Different remote accounts must not share a scheduler result even if the gateway name matches.
 Unknown SSH-account identity prevents cross-target deduplication; use separate source IDs and label the account unknown.
 Alias endpoints may remain separate until equivalence is demonstrated; no DNS or naming guess may collapse them.
+Verified remote identity is the demonstrated equivalence (issue 172): when a scheduler query's own round trip reports the remote account (=id -un=) and Slurm cluster name (=scontrol show config=), every alias reporting the same identity is one scheduler source.
+The identity includes the ordered =SlurmctldHost= list when =scontrol= reports one, so two clusters sharing a name and login stay apart.
+Its tuple puts ={"slurm_cluster": <name>}= (with ="slurmctld_hosts": [...]= when reported) in the endpoint position and the reported account in the account position, and its discovery account is that account.
+Controllers are =SlurmctldHost=, or =ControlMachine= before Slurm 18.08.
+Without that report the response is exactly what it was before the identity existed, for the same scheduler answers, with or without target narrowing (invariant I-v1): identical =ssh -G= resolution lets aliases share one query, which only lowers the call count; it is not equivalence and merges no source.
+A verified source's row whose job also fits a configured target that no verified source holds (its query failed or was narrowed away) keeps that target among its candidates and carries =IDENTITY_AMBIGUOUS=.
+The same job ID under two reported cluster names is two allocations.
+A verified source's ID differs from its aliases' unverified IDs, so source IDs can change between observations when the identity cannot be read; they were never durable.
+This changes no field, enum or capability, so the response stays version 1.0.
 
 The source catalog maps every source ID used by coverage, errors, records and sessions to discovery kind, candidate targets, configuration authority and discovery account (nullable when unknown).
 Even an empty or unavailable source retains that mapping; a record with unresolved source has null source_id and explicit unknown state.

@@ -1,0 +1,80 @@
+#+TITLE: Dreaming: status on 2026-11-29, paused for the human to rethink its organization
+#+AUTHOR: Sue
+#+DATE: 2026-11-29
+#+STATUS: PAUSED -- the human may rethink how this work is organized; nothing is in flight
+#+PROPERTY: header-args :eval never-export :tangle no :results output :exports code
+
+This continues the [[file:2026-11-28-organizer-v8-v10-and-any-project.org][evening handoff of 2026-11-28]] and the [[file:2026-11-28-organizer-v6-v7.org][morning one]] before it.
+The human said on 2026-11-29: "I may want to rethink the organization of this a bit."
+So this note records where everything stands and what each open thread needs, without a recommended next task.
+
+* State
+
+Sue ran on Claude Opus 5.5 in the coder mirror =/home/coder/mirrors/SuCoder=, session =dcdc7362=.
+
+| Ref                                 | At        | Note                                                          |
+|-------------------------------------+-----------+---------------------------------------------------------------|
+| GitHub and mirror =main=            | =2da1138= | PR 151 merged                                                 |
+| The human's =~/Projects/SuCoder=    | =19e07ea= | PR 146; the installed CLI lacks organizer v8-v10 and the guard |
+| =sucoder/memory= (mirror only)      | =ea0669d= | never pushed                                                  |
+
+No job, worker or background run is in flight.
+One extra worktree remains: =/home/coder/mirrors/SuCoder-any-project= on =docs/dream-any-project= (PR 149).
+
+* What changed since the evening handoff
+
+- Merged :: PR 153 (organizer v10: area topic pages =topics/AREA-NAME.org=, moves out of a hub with =to_path=, hub lint v4 with an 8 KiB hub limit, a 1 MiB proposal allowance checked before any review call) and PR 151 (=dream run= refuses to publish onto a memory branch holding organizer receipts).
+  Before merging PR 151 its merge with current =main= was tested (374 passed; one load-sensitive wiki test passes alone), and a bare =sucoder dream= on SuCoder now stops with "Memory holds 11 organizer receipts; use sucoder dream organize" (exit 3) before any job is created.
+- The human's decisions :: Organizer hubs stay short overviews with detail in area topic pages (implemented as v10).
+  The history reader may fetch pull-request descriptions (recorded in PR 149; Sue proposed restricting it to the repository's collaborators).
+- Organizer runs (all v10, all accepted by both reviewers) ::
+
+| Area            | Commit    | Calls | Input tokens | What it did                                                                  |
+|-----------------+-----------+-------+--------------+------------------------------------------------------------------------------|
+| dream-runtime   | =0688e43= |     4 | 468k         | split the 20 KB hub: 13 sections moved into four area pages; hub now 5 KB    |
+| dream-runtime   | =f4dd6fc= |     7 | 885k         | caching items into a new =dream-runtime-native-requests= page; receipt 131 KB |
+| remote-targets  | =069ed02= |     4 | 522k         | new =remote-targets-savio= and =-vantage= pages; first three set-aside items |
+| dream-memory    | =ea0669d= |     5 | 747k         | three new area pages, two sections moved out of the hub; one set-aside item  |
+
+* The wiki
+
+Seven hubs and fifteen topic pages; the index lists no page outside a hub.
+The private store holds 11 accepted notes with 698 items, of which the wiki cites 432 (62%).
+Receipts: 25 files, 2.46 MB, against the 32 MiB history allowance.
+The 266 uncited items are mostly test-count chronology, line numbers and history of the dream-run authoring path, which the design retires.
+
+* Organizer generations
+
+v1-v10 are documented, each with a dated section, in [[file:../../docs/dream/organizer.org][docs/dream/organizer.org]]; pinned replay fixtures =tests/organizer-plan-v1.json= through =v9.json= freeze the older ones.
+The run command is in the morning handoff; v10 plans need no new options.
+Two dry-run helpers that select note items for an area without model calls are kept privately at =/home/coder/.sucoder/logs/dream-organizer-tools/= (=select.py AREA "term,term" [N]= and =uncited.py=), run with =PYTHONPATH= set to the mirror.
+
+* The any-project design (PR 149, draft)
+
+[[file:../../docs/dream/any-project.org][Dreaming any project]] follows the human's direction: dreaming for any project, the intent of code rather than code, readers allowed in the human's account, and sessions launched with =sucoder collaborate= running as =coder=.
+
+- Slice 0 :: The guard is merged. Still open: run the relay from a root-owned, non-editable install.
+- Slice 1 (workspace list) :: Measured on vantage before building, it would recover nothing today.
+  Every Claude project directory of =coder= is a mirror root or a scratch directory; the Codex threads outside a mirror root are Sue's =exec= implementation workers, and the ten subagent threads are excluded by design.
+  The discovery gaps the review found (per-job node-local clones, dispatch workers, Codex state on the cluster) are on Savio.
+  Sue proposed reordering: the Savio pull next, recording each session's workspace as it copies, and the vantage workspace list later.
+- Open questions ::
+  1. Savio sessions: copy raw transcripts into a private archive on vantage (Sue's recommendation) or render on Savio and carry back only the rendering. Blocks the Savio pull.
+  2. Settled: pull-request descriptions may be fetched.
+  3. A mirror per dreamed project, opt-in (Sue's recommendation). Blocks adopting LSMS_Library.
+  4. Whether a Coordinator session's decisions reach another project's memory (Sue: not for now). Blocks nothing.
+  5. Resolved as a security item (below).
+
+* Security
+
+Two permission gaps on paths that run as the human were found and are being closed; the details are kept out of this public repository, in =/home/coder/.sucoder/logs/security/= (mode 0600).
+- The relay's code path: closed by the human on 2026-11-28. The durable fix is the root-owned install in slice 0.
+- The human's Codex home: the human removed group write from its two top-level directories on 2026-11-29. Entries below them that Codex loads remained writable by =coder= when this note was written; the private note lists them and the one-line fix.
+- The first two commits of PR 149's branch described the relay gap specifically; purging them needs the human's permission to force-push that branch.
+- Pull the human's checkout under a umask of 022.
+
+* Picking this back up
+
+- Questions that only the human can answer: open questions 1 and 3; whether to purge PR 149's early commits; the remaining Codex-home permissions.
+- Small items that need no decision: a README paragraph on the current push path (=coder='s =gh= token) so the shipping hub can cite it; collapsing the forwarding stubs that hub moves leave behind.
+- Costs to expect: an organizer run on an existing hub took 4-9 calls and 0.5-1.0M input tokens; most of the cost is reviewer-driven repair of attribution and scope, and the reviewers have been right each time.

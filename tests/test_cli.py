@@ -19,24 +19,7 @@ from typer.testing import CliRunner
 
 from sucoder import cli
 from sucoder.config import BranchPrefixes, Config, MirrorSettings
-
-
-_ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
-_BOX_DRAWING = re.compile(r"[\u2500-\u257f]")
-
-
-def _plain_output(result) -> str:
-    """CLI output with styling, panel borders, and line wraps removed.
-
-    typer renders ``BadParameter`` through a rich panel and forces terminal
-    mode when ``GITHUB_ACTIONS`` (or ``FORCE_COLOR``) is set, so under CI the
-    message is coloured and wrapped at 80 columns even though no terminal is
-    attached.  A substring assertion on the raw output therefore depends on
-    the console width; assert against this normalised text instead.
-    """
-    text = _ANSI_ESCAPE.sub("", result.output)
-    text = _BOX_DRAWING.sub(" ", text)
-    return " ".join(text.split())
+from tests.cli_output import plain_output as _plain_output
 
 try:
     from click.shell_completion import CompletionItem as ClickCompletionItem
@@ -122,7 +105,7 @@ def test_list_harnesses_shows_builtins_and_configured_default(tmp_path, monkeypa
     )
 
     assert result.exit_code == 0, (result.output, result.exception)
-    for harness in ("aider", "claude", "codex", "gemini", "goose", "kimi", "opencode"):
+    for harness in ("agy", "aider", "claude", "codex", "gemini", "goose", "kimi", "opencode"):
         assert harness in result.stdout
     for capability in (
         "Shell", "Files", "Skills", "MCP", "Subagents", "Providers", "Approval",
@@ -4886,6 +4869,7 @@ class _SnapshotsHarness:
     def __init__(self, *, times=("24:00:00", "12-00:00:00"), roots=None):
         roots = roots or {}
         self.config = SimpleNamespace(
+            agent_user="sucoder-remote-only-test-account",
             targets={
                 f"t{i}": self._Remote("hpc.brc", self._Slurm(t), roots.get(f"t{i}", "~/mirrors"))
                 for i, t in enumerate(times)
@@ -5023,8 +5007,9 @@ def _message_report(*, pane="claude", token="M"):
     entry = SessionEntry(
         job=JobRow(41, f"sucoder-{token}", "p", "a", "q", "RUNNING", "1:00", "n0035"),
         mirror=token, target="t0", session_keys=(f"{token}--t0",), pane=pane,
+        panes=(("%0", pane),) if pane else (),
     )
-    login = LoginSession("ln003.brc", "sucoder-L", "t0", pane="claude")
+    login = LoginSession("ln003.brc", "sucoder-L", "t0", pane="claude", panes=(("%3", "claude"),))
     return Report(groups=[TargetGroup("t0", "p / a / q", [entry])], logins=[login])
 
 
@@ -5071,7 +5056,7 @@ def test_message_types_a_framed_line_into_the_mirrors_job(monkeypatch, capsys):
     assert host == "ln001.brc"
     assert "srun --jobid=41 --overlap" in script
     # Nested inside bash -c, so the quoting is doubled; check the content.
-    assert "tmux -L sucoder-M send-keys -t sucoder-M -l " in script
+    assert "tmux -L sucoder-M send-keys -t %0 -l " in script        # the probed pane, not the session
     assert " from me@lyn via sucoder, " in script and "] ln001 is wedged" in script
     assert "sucoder-L" not in script                      # the login session was not asked for
     assert "sent to M (job 41 on n0035, t0)" in out
@@ -5160,7 +5145,8 @@ def test_message_without_wait_never_reads_a_pane(monkeypatch):
     assert code == 0 and not any("capture-pane" in c for _, c in trips)
 
 
-def _run_peek(monkeypatch, report, *, mirror, lines=40, pane="rows\n", target=None):
+def _run_peek(monkeypatch, report, *, mirror, lines=40, pane="rows\n", target=None,
+              active="%0 bash"):
     import logging as _logging
     harness = _SnapshotsHarness(times=("12-00:00:00",))
     monkeypatch.setattr(cli, "setup_logger", lambda *a, **k: _logging.getLogger("t"))
@@ -5171,7 +5157,9 @@ def _run_peek(monkeypatch, report, *, mirror, lines=40, pane="rows\n", target=No
 
     def _fake(ctl, host, command, **kw):
         trips.append((host, command))
-        return SimpleNamespace(returncode=0, stdout=pane, stderr="")
+        # A read with no agent pane bound names the active pane it took first.
+        named = f"{active}\n" if "display-message" in command else ""
+        return SimpleNamespace(returncode=0, stdout=named + pane, stderr="")
     monkeypatch.setattr(cli, "_capture_over_tunnel", _fake)
     monkeypatch.setattr(cli, "_control_for_host", lambda remote, host, debug, **kw: control)
     ctx = SimpleNamespace(obj={"config": harness.config, "target_name": target}, params={})
@@ -5189,7 +5177,7 @@ def test_peek_shows_the_tail_of_the_pane_through_the_allocation(monkeypatch, cap
     out = capsys.readouterr().out
     assert code == 0, out
     assert len(trips) == 1 and "srun --jobid=41 --overlap" in trips[0][1]
-    assert "capture-pane -p -S -200 -t sucoder-M" in trips[0][1]
+    assert "capture-pane -p -S -200 -t %0" in trips[0][1]          # the agent's pane
     assert "--- M (job 41 on n0035, t0) (claude)" in out
     assert out.rstrip().endswith("b\nc")
 

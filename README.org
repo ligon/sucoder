@@ -5,7 +5,7 @@
 * Project Overview
 Unix user and group permissions have been battle-tested for over fifty years.  When you bring on a new collaborator you give them their own account, set group read on shared files, and let the filesystem enforce the boundaries.  Why should an AI coding agent be any different?
 
-=sucoder= treats an LLM agent (running through a harness such as Codex, Claude, Gemini, Aider, OpenCode, Goose, or Kimi) as a collaborator with its own unix account.  The human's canonical repository is group-readable but not group-writable; the agent works in a sandboxed mirror clone where it has full write access.  No custom container runtimes, no bespoke sandboxing daemons---just =chown=, =chmod=, and =git=.
+=sucoder= treats an LLM agent (running through a harness such as Codex, Claude, Antigravity, Gemini, Aider, OpenCode, Goose, or Kimi) as a collaborator with its own unix account.  The human's canonical repository is group-readable but not group-writable; the agent works in a sandboxed mirror clone where it has full write access.  No custom container runtimes, no bespoke sandboxing daemons---just =chown=, =chmod=, and =git=.
 
 * Quick Start
 
@@ -17,7 +17,7 @@ cd ~/Projects/my-project  # any git repo
 sucoder collaborate --harness claude
 #+end_src
 
-No config file needed.  =sucoder= detects the git repo, mirrors it under =/var/tmp/coder-mirrors/=, and launches Claude (the default harness).  Use =--harness/-H= to pick a different harness (=codex=, =gemini=, =aider=, =opencode=, =goose=, or =kimi=), and =--model/-m= to choose its LLM independently.  The old =--agent/-a= spelling remains a compatibility alias for =--harness=.  Add =--task fix-login= to start on a dedicated branch.
+No config file needed.  =sucoder= detects the git repo, mirrors it under =/var/tmp/coder-mirrors/=, and launches Claude (the default harness).  Use =--harness/-H= to pick a different harness (=codex=, =agy=, =gemini=, =aider=, =opencode=, =goose=, or =kimi=), and =--model/-m= to choose its LLM independently.  The old =--agent/-a= spelling remains a compatibility alias for =--harness=.  Add =--task fix-login= to start on a dedicated branch.
 
 For example, the same Aider harness can run models from different providers:
 
@@ -104,7 +104,7 @@ For multi-repo setups, skills, and system prompts, see [[*Configuration][Configu
 - sudo
 - make (optional; you can run the setup commands by hand)
 - bash
-- At least one supported harness CLI on the agent user's PATH: =claude=, =codex=, =gemini=, =aider=, =opencode=, =goose=, or =kimi=
+- At least one supported harness CLI on the agent user's PATH: =claude=, =codex=, =agy=, =gemini=, =aider=, =opencode=, =goose=, or =kimi=
 
 ** Installing on a cluster account
 
@@ -163,7 +163,7 @@ If the mirror does not exist under =/var/tmp/coder-mirrors/<repo>/=, clone it fr
 - With =--task fix-login=: create a branch =coder/fix-login-<timestamp>= in the mirror, based on the default base branch (or =--base=).
 
 ** 5. Compose the agent launch command /auto/
-Detect the harness type (Claude, Codex, Gemini, Aider, OpenCode, Goose, Kimi) from the command name and inject the appropriate flags: model, write-access (=--dangerously-skip-permissions=, =--sandbox danger-full-access=, =--yolo=, =--yes-always=, =--auto=), writable directories, skills paths, and system prompt.  Aider receives the composed context through a private read-only file so it remains interactive.  Kimi receives a private custom-agent file which includes its native base prompt before the SuCoder context; other harnesses use their native prompt flag or trailing text.
+Detect the harness type (Claude, Codex, Antigravity, Gemini, Aider, OpenCode, Goose, Kimi) from the command name and inject the appropriate flags: model, write-access (=--dangerously-skip-permissions=, =--sandbox danger-full-access=, =--yolo=, =--yes-always=, =--auto=), writable directories, skills paths, and system prompt.  Aider receives the composed context through a private read-only file so it remains interactive.  Kimi receives a private custom-agent file which includes its native base prompt before the SuCoder context; other harnesses use their native prompt flag or trailing text.
 
 ** 6. Launch the agent /human/
 The agent process starts inside the mirror working tree.  From here, *you are talking to the agent*.  It has full write access to the mirror but cannot write to your canonical repo.  The agent commits its work to the task branch.
@@ -293,6 +293,79 @@ enable forced publication or bypass initialization checks.
 Likewise =pull= exits non-zero when it could not read the mirror,
 instead of reporting =Pull complete.= after pulling nothing.
 
+** Local projects with several repositories
+
+Use =sucoder project NAME= to create or reopen a local Linux workspace shared by the agent and its Unix group.
+Setgid directories and a default POSIX ACL give the configured shared Unix group access to ordinary project files, including =project.yaml= and newly written handoffs.
+Project directories use mode =2770= and ordinary files use =0660=. Codex maintains owner-only runtime databases under =.sucoder-state/=.
+The harness starts in =~AGENT/projects/NAME_agent/=, where =AGENT= is the configured agent account.
+The project has its own Git history for instructions, skills, handoffs, prior-art ledgers, transcripts and wiki material.
+The source repositories are accessible by name from that directory.
+Each keeps its own working tree, commits and publication workflow.
+Use a standalone checkout for the agent project so its member links have private Git exclusions.
+A member can itself be a linked Git worktree.
+
+=sucoder project SuCoder= starts local Codex remote control with a persistent home for this project and host.
+Run it from the operator account; SuCoder switches to the configured agent account for project work.
+An explicit remote-control setting of =off= or an API-key launcher retains its configured behavior.
+=--no-private-home= selects the earlier launcher for one invocation.
+The runner keeps the active home and databases under =~AGENT/.sucoder-project-state/HOST/= and publishes database checkpoints and transcript replicas under the usual private state directory.
+On first launch it copies the agent account's Codex settings, named profile files and global instructions once.
+At an interactive first launch, complete Codex's device login in the browser; the same command continues into the session.
+The project keeps its own credentials through restarts.
+Reopen with the same project name to attach to its live server or start its successor.
+The terminal offers the most recent project conversation, the Codex picker and a fresh conversation.
+Press Enter to confirm continuation.
+With no terminal, reopening a live project reports its server status.
+Each new server receives its own relay identity.
+
+Choose the harness with =--harness= (=-H=), or use its legacy alias =--agent=.
+For a new Codex launch, =--sandbox= (=-s=) accepts =read-only=, =workspace-write=, or =danger-full-access=.
+Without the flag, the launcher defaults to =workspace-write= and supplies the project member directories as writable roots, unless the launcher or a local Codex configuration already selects a sandbox or profile, or marks the project untrusted.
+The default does not change approval settings.
+Use =sucoder project NAME --sandbox danger-full-access= to explicitly opt out of filesystem sandboxing for a new launch.
+Remove any competing sandbox flags from the configured launcher before passing =--sandbox=.
+If the project server is already running, omit =--sandbox= to attach or end the existing launch normally before requesting a different setting.
+
+For example, initialize an agent project without starting a model:
+
+#+begin_src sh
+sucoder project Analysis --apply
+#+end_src
+
+Edit its =project.yaml= as the agent. A manifest for co-developing two existing mirror checkouts could read:
+
+#+begin_src yaml
+version: 1
+repos:
+  Analysis:
+    mirror: Analysis
+  DataTools:
+    mirror: DataTools
+#+end_src
+
+From inside the agent project run =sucoder project --apply=, or run =sucoder project Analysis --apply= by name.
+Use the named form when your shell is inside a linked member: its physical working directory belongs to that repository.
+Apply reads the working copy of the manifest, including uncommitted edits.
+Each member key is a single directory name. Use =mirror= for a configured mirror or an existing checkout by name under =mirror_root=.
+Use =url= in place of =mirror= to clone a member, for example =url: https://github.com/ligon/sucoder-skills.git= with the agent's own access.
+Unpinned URL members use a normal named checkout under the mirror root, which another project can reuse.
+An optional =commit= on either source pins a full Git commit ID. Quote the hash as a YAML string.
+Without a pin, the project follows that checkout's current branch and working edits.
+Apply leaves an existing working checkout at its current revision. A pin gets a separate detached checkout, and a dirty pinned checkout requires attention.
+
+Inspect the physical checkout with =readlink -f DataTools= and its work with =git -C DataTools status=.
+Change or remove a binding by editing the manifest and applying it again.
+SuCoder recognizes the links it installed and preserves the underlying repositories when a binding changes.
+A collision with an existing file, directory, or user-created link is reported for the caller to resolve.
+To reproduce a completed run while continuing development, record the member commits and any necessary uncommitted changes in a handoff.
+
+Start the session with =sucoder project Analysis=, or choose a harness and model with =-H= and =-m=.
+Relaunch a sandboxed harness after adding a member or changing its pin so it receives the new writable checkout paths.
+The harness and Git operations run as the agent account. Use a native harness login or other configuration available to that account; project launch does not switch to the human account to read a pass-backed API key.
+The project manifest is portable. Materialized links belong to this checkout.
+Creating a local project initializes its template in Git. Add a private publication remote separately if the project owner chooses one.
+
 ** Headless workers on Slurm
 
 =sucoder dispatch= lets a coordinating agent submit independent headless
@@ -332,7 +405,7 @@ Configuration is stored in YAML (default =~/.sucoder/config.yaml=).  To set it u
    #+end_src
 2. Update =~/.sucoder/config.yaml= so that:
    - =human_user= matches your login (for example =ligon=).
-   - =agent_user= and =agent_group= match the agent Unix account (default =coder=).  This is a shared account used by any supported agent (Codex, Claude Code, Gemini CLI, etc.)---it is not tied to a specific agent binary.
+   - =agent_user= and =agent_group= match the agent Unix account (default =coder=).  This is a shared account used by any supported agent (Codex, Claude Code, Antigravity CLI, etc.)---it is not tied to a specific agent binary.
    - =mirror_root= points to the directory where agent mirrors will live.
    - =mirrors.<name>.canonical_repo= points at the human-owned repository.
 3. Ensure the agent can read (but not write) the configuration directory and file.
@@ -960,6 +1033,7 @@ Parsing errors before dispatch may have only stderr; interrupted requests need n
 Read =sources=, =coverage=, =errors= and =truncated= before interpreting the rows.
 Fast mode skips login and pane probes; it does not establish their absence.
 Job IDs are scoped by source and account, and session keys identify only this observation.
+Aliases whose remote reports the same user and Slurm cluster are one source; see [[*Session inventory][Session inventory]].
 Uninspected records remain unknown; mixed replacement holders are never reported as wholly absent.
 
 The JSON route uses one monotonic budget (context 1-30 seconds, sessions 1-45), bounded output and owned subprocess cleanup.
@@ -1117,8 +1191,13 @@ sucoder attention --tmux        # one line from the cache, for status-right
 A session with no record (launched before =attention.hooks= was on, or
 by a harness without hooks) is still listed, as =untracked=: running,
 state unknown.  Local ones are found in the process table, cluster ones
-by =squeue= in the same round trip as the records.  Restart such a
-session through SuCoder to track it.
+by =squeue= in the same round trip as the records.
+For a local Codex project, a live managed server is enough to show the
+project as =untracked= if its record is missing or older than the server.
+For event status, launch the project with a configuration that enables
+=attention.hooks= and review the Codex hooks in that project's home.
+Running =project= from a separate agent login uses that login's settings,
+not the operator watcher's settings.
 
 =--watch= uses warm connections only and never prompts, so it can run
 unattended in a tmux window beside the tunnel keeper.  It writes
@@ -1145,6 +1224,69 @@ run as the relay's user (=sucoder relay attention=), like =sessions=;
 =--watch= and =--cache= are refused there.  A coordinator agent that
 triages waiting sessions and suggests replies: =examples/coordinator/=.
 Design and open items: [[file:docs/attention.org][docs/attention.org]].
+
+*** Session inventory
+
+=sessions --json= and =attention= build their cluster view from the same capture code (=sucoder/inventory.py=, issue 172); =attention --json= carries both views of one capture.
+Once a scheduler's identity is verified, each running allocation has one identity, =(scheduler source, job ID)=, in both views; while it is unverified the two may file it under different source IDs (below).
+Per query the capture makes one round trip: =squeue --me=, then the remote's =id -un=, its Slurm =ClusterName= and controllers (=SlurmctldHost=, or =ControlMachine= before Slurm 18.08, from =scontrol show config= under =timeout=; skipped when =sessions --json= has under three seconds of budget left) and its clock, and for =attention= the hook records.
+Each command keeps its own connections: =sessions --json= its bounded BatchMode SSH, an =attention= listing its tunnel, which may authenticate, and the watcher its warm connections only.
+
+While a scheduler's identity is unverified, tests state these rules:
+- I-v1 :: =sessions --json= gives exactly what it gave before the inventory for the same =squeue= answers: the same sources, rows, targets, errors, status and exit code, with or without =--target=.
+  A shared query only lowers the number of calls; the only intended change is a verified merge.
+- Display :: live sessions show in =attention= as before, with targets matched and rows filed by gateway; records that are live or unresolved display and notify as before.
+  A stale record is still not actionable (below): that does not wait for the identity.
+  The uncertainty shows in the =inventory= object and the new row fields.
+
+*Scheduler identity.*
+- Targets whose =ssh -G= resolution is identical share one query; that saves a round trip and merges nothing.
+- A query whose remote reports its user and cluster belongs to the scheduler source those name, with the controller list when =scontrol= gives one, so two sites that share a cluster name and login stay apart.
+  Aliases reporting the same identity are one source, so a job is listed once however many targets reach it, and the same job number on two clusters is two allocations.
+  A merged source is complete only when every one of its queries answered completely.
+  A verified source's job that also fits a target no verified source holds (its query failed, or =--target= left it out) keeps that target among its candidates, with =IDENTITY_AMBIGUOUS=.
+- Without that report (a failed query, no =scontrol=, a controller slower than the timeout) nothing is merged, and the rules above hold.
+  The inventory groups the unverified answers by gateway, as =attention= always did: =scheduler_identity= =unverified=, or =ambiguous= when several pre-inventory sources share the gateway, and coverage =partial= with =IDENTITY_AMBIGUOUS= when it is ambiguous, or has no configured account while other scheduler sources are configured.
+- Source IDs are observation-scoped: a verified source's ID differs from the IDs its aliases have unverified, so an ID can change from one observation to the next when the identity cannot be read.
+
+*Hook binding.*
+New hook commands write =$SLURM_JOB_ID=, empty outside a job, as a fifth header field; older records still parse.
+A record binds to a running allocation of its own scheduler source:
+- verified :: its job ID is the allocation's and the job is of its mirror.
+  A record whose own target's query failed still binds this way in the verified source of the query that read it.
+- inferred :: it has no job ID, exactly one running job of its mirror and target is on the host it names, and it was written at or after that job's start (the remote clock minus =squeue='s elapsed time; clock skew between nodes can leave a record of a job's first seconds unmatched).
+- unmatched :: otherwise; it keeps its recorded state.
+  It is history, shown =ended= and never notifying, when the answers it is judged on are complete, no non-pending job of its mirror that fits its target or runs on its host started before it (within a 10 s clock-skew tolerance), and the job it names, if any, is not running.
+  A verified source judges on its own answers; an unverified record on every answer captured for the gateway it was read from, and on jobs in any captured answer.
+  A Codex idle record becomes a waiting request only for such a job; when an answer failed or was partial it is unresolved and never promoted, but a genuine prompt still waits and notifies.
+A record of a login-node target that shares the cluster's =$HOME= (the =savio= example above) stays on the login path, exactly as before; a scheduler target's record seen only there, the capture having failed, is unmatched.
+Record keys resolve against the configured mirror and target names, so a target named with =--= parses.
+Only confined (=sbatch=) launches see =$SLURM_JOB_ID=; unconfined launches and older records rely on the inferred rule.
+With one record file per mirror and target, at most one of two concurrent jobs on that pair can be bound.
+
+*Classifications.*
+Each =RUNNING= allocation is exactly one =attention= row, =row_kind= =slurm=, with its =scheduler= source, =job_id=, =hook_binding= and =classification=:
+- tracked :: a record is bound to it, verified or inferred.
+- untracked :: no record, and a completed pane probe found an agent.
+- agent_absent :: no record, and a completed pane probe found only a shell.
+- probe_unknown :: no record and no completed probe; a failed or skipped probe never says absent.
+=attention= runs no pane probe, so there an unbound allocation is =probe_unknown=.
+A bound record whose agent ended (=SessionEnd=) in a job that still runs has classification =tracked= and display state =untracked=.
+Other rows are =local=, =login_node=, =unmatched_hook= or =history= and name no allocation.
+The display shows the rows it showed before the inventory: a job is left out (=shown= false) when a live record sits under one of its candidate keys, an ended record gives way to its job, and one untracked row stands per key; =--json= and =--cached --json= keep every row, and adapters must not filter on =shown=.
+
+*No new wire version.*
+=sessions --json= stays schema 1.0 under the unchanged closed schema, and the relay's capability answer is unchanged: merging aliases with a verified identity is the equivalence the contract already allows.
+=attention --json= and the watcher's cache, still version 1, add an =inventory= object (capture ID, sources, =scheduler_coverage= of =complete=, =partial= or =unknown=, and allocations) and the row fields above.
+The row's kind is =row_kind=, since =kind= already names a request's kind, and =scheduler_identity= says whether its source is =verified=, =unverified= or =ambiguous=.
+The =inventory= object holds fixed codes and parsed fields only, never stderr or raw =squeue= rows; the =errors= lines for people keep their detail.
+=python -m sucoder.inventory ATTENTION.json= prints both views in the shape Coordinator's =coordinator_inventory_check.py= reads, stating =actionable_allocation= for every row; =tests/inventory-fixture/= is a recorded capture rendered both ways.
+
+*One-time Codex hook re-review.*
+Writing the job ID changed the Codex hook command, so Codex treats all eight SuCoder hooks as new.
+On each account's Codex home (vantage's agent account, your Savio account) the next interactive hooked launch shows "Hooks need review" once more; choose "Trust all and continue".
+Until then, Codex launches without a TUI (=codex_remote_control: server=) run without attention hooks, and their sessions show as untracked.
+Claude's hooks need nothing: they are passed afresh on every launch.
 
 *** Listing and retiring WIP snapshots
 
@@ -1190,25 +1332,36 @@ snapshot rewritten in between is left alone.
 
 *** Messaging a running session
 
-Two agents working one mirror --- one in a job, one on the laptop ---
-have no channel to each other; on 2026-09-21 the only link was a human
-copying between terminals, and a wrong diagnosis was overturned only
-because of it.  =sucoder message= types a line into a running agent's
-session from wherever you are.
+A named message first looks on this host for a top-level conversation in the selected mirror or agent project, served by a SuCoder-managed Codex app server.
+For example, an agent can ask the local SuCoder project to acknowledge a handoff:
+
+#+begin_src shell
+sucoder message SuCoder "The local project is ready for review." --wait 30
+#+end_src
+
+The agent account delivers directly through the owned socket. The operator uses the configured agent account to access the same socket.
+An idle conversation receives a new turn; a busy conversation receives input for its current turn.
+Use =local:SuCoder_agent= to require a local recipient. If several top-level conversations match, the command lists their =local:THREAD-UUID@RUN-ID= addresses and asks you to select one. A thread UUID alone suffices when it is unique.
+A message sent from Codex includes the sender's exact thread address for a separate return message.
+The usual =REPLY <id>= convention also works with =--wait= and =peek --reply=.
+
+An unqualified name with no local match falls back to cluster discovery. Use =-T= to select a cluster directly.
 
 #+begin_src shell
 sucoder message LSMS_Library "ln001's Lustre client is wedged; read from dtn, stop repairing"
 sucoder message --all "ln001 is wedged; stop repairing"     # every live session, every cluster
-sucoder message LSMS_Library --dry-run "..."                # who would get it, and the exact line
+sucoder message LSMS_Library --dry-run "..."                # who would get it, in which pane, and the exact line
 sucoder -T carleton-htc message LSMS_Library "..."          # one target, when a mirror runs on two
 #+end_src
 
 For a terminal agent stdin is the API and tmux owns it, so the line is
-=tmux send-keys= into the session's pane --- through =srun --overlap=
+=tmux send-keys= into the agent's pane --- through =srun --overlap=
 for a job, where the tmux server lives inside the allocation, exactly
-as the pane probe reaches it.  Recipients are the sessions =sucoder
-sessions= shows, enumerated from the scheduler and the login nodes, so
-a job whose record was lost can still be reached.
+as the pane probe reaches it, and over the same host that answered the
+scheduler query (the gateway, when a pinned login node did not).  Cluster
+recipients are the sessions =sucoder sessions= shows, enumerated from the
+scheduler and the login nodes, so a job whose record was lost can still
+be reached.
 
 The text arrives framed, =[message <id> from you@laptop via sucoder,
 <time>] ...=, because it lands with the same authority as you typing; the
@@ -1216,9 +1369,20 @@ system prompt's bulletin convention tells the agent to treat it as a
 peer's report to check, not an instruction from the human.  A session
 whose pane is a bare shell --- an agent that has exited, leaving the
 =exec bash -l= behind --- is never sent to, since Enter there runs the
-text as a command; one whose pane could not be probed is skipped unless
-=--force=.  The message is one line: a newline sent literally is an
-Enter, and would submit half of it.
+text as a command.  The probe names the agent's pane by its tmux id
+(=%0=), and both the text and the Enter go to that pane, never to the
+session name, which resolves to whichever window is active; a =top= in
+another window does not compete with it.  At delivery the pane is checked
+again, on the same server and in the same session, and a pane that is
+gone, now runs something else, or is one of several agent panes is not
+typed into.  A pane is the agent's only if a recognized agent runs in it,
+as its own process or below it (so a managed Codex, under its runner,
+counts); a session whose panes could not be probed, with no such pane
+(say =top= beside the shell an exited agent left), or with two, is
+skipped.  =--force= admits only an agent pane whose interaction
+mode was not probed, and never stands in for a verified pane.  The
+message is one line: a newline sent literally is an Enter, and would
+submit half of it.
 
 A reply cannot be pushed back --- a cluster has no route to a laptop
 behind NAT --- so it is pulled.  The default system prompt asks an agent
@@ -1312,7 +1476,7 @@ it.
 =peek= is the read half on its own, for looking at a session without
 sending anything; unlike =message= it will happily show a pane that is
 a bare shell.  Whether an agent acts on a message is still up to it.
-For a Codex remote-control service, =peek= shows server logs and =message= refuses terminal delivery, including with =--force=.
+For a cluster Codex remote-control service, =peek= shows server logs and =message= refuses terminal delivery, including with =--force=.
 Read and steer its chats through the connected Codex client.
 The cheaper half of the same fix is the bulletin,
 =~/.sucoder/bulletin.org= on the host the mirror lives on, which the
@@ -1326,6 +1490,251 @@ unavailable=, =delivery unavailable=, or =sessions='s =not inspected=)
 means a cluster could not be reached --- an expired certificate, a
 failed OTP, a dead tunnel --- so nothing is known either way.  Scripts
 and agents should treat 3 as "retry or ask", never as "absent".
+
+**** Local project messaging from a distinct account
+
+An attention-cache entry does not authorize sending.
+For an already-loaded local Codex project, or a Claude Code session the project launcher started (see [[*Claude Code sessions][Claude Code sessions]] below), the operator can opt into the separate Linux local message broker in [[file:examples/local-message-broker/][the sample systemd units]].
+The listener runs under the system manager and the per-connection service runs as the configured local agent, not as root.
+The socket mode controls reachability, but only the configured peer UID can submit a request.
+The service owns a fixed allowlist of =NAME_agent= projects and does not accept caller-supplied paths, thread IDs, or arbitrary Codex operations.
+
+Before enabling, review both units, adapt the account, UID, group, allowlist and absolute Python path, and use an operator-owned SuCoder installation and unit files outside agent-writable directories.
+Keep the listener on =/run/sucoder-local-message.sock= and leave =PrivateTmp= off so the service sees the existing local Codex sockets.
+The broker does not use the cluster relay, and it does not need Coordinator to have sudo, transcripts, credentials, or app-server socket access.
+It does not rely on Coordinator being unable to read or write the agent's project trees; see the trust assumption under resume below.
+After installing the reviewed units, the operator can load them with =systemctl daemon-reload= and start =sucoder-local-message.socket=.
+Do not enable the route before verifying it from the intended Coordinator runtime.
+
+From a Coordinator login on the same host, with =agent_user: coder= and the sample allowlist, test a dry run against one loaded top-level Codex conversation:
+
+#+begin_src sh
+cd "$HOME"
+sucoder --no-agent-sudo message local:SuCoder_agent 'Review the pinned handoff' --dry-run
+#+end_src
+
+The expected output is =would send to local:SuCoder_agent=, with no message delivered.
+An actual send prints =sent ID to local:SuCoder_agent= only after Codex acknowledges the request.
+This does not mean the recipient read or answered it.
+The broker uses the verified account name in the message header instead of =--from=.
+To preserve the operator approval workflow, send only the text the operator approved.
+An absent or ambiguous session exits 1, while an unconfigured route, refusal, or unconfirmed delivery exits 3; a Claude session that holds the message exits 4 (below).
+Do not automatically resend after an unconfirmed delivery.
+The broker retains the message ID and verified caller UID under =/var/lib/sucoder-local-message= for a one-shot reply lookup.
+This service-owned directory is private and does not use the possibly shared =~/.sucoder= directory.
+After an acknowledged send, look up that ID from the same Coordinator runtime.
+
+#+begin_src sh
+cd "$HOME"
+sucoder --no-agent-sudo peek --reply local:01234567
+#+end_src
+
+If the receipted conversation received the message and wrote =REPLY 01234567: reviewed= as an assistant line before the next input or turn end, the command prints exactly that line.
+Only the recorded caller UID can retrieve it, and the project must still be allowlisted.
+A missing, foreign, or revoked receipt all exit 1.
+An owned receipt without a tagged answer exits 4, and an unavailable lookup exits 3.
+The broker returns at most one sanitized line and does not expose a transcript path or other transcript content.
+It reads replies only from transcript copies no other account can write: every directory from the run's or the durable root's own directory down belongs to the agent and is opened without following links, and group or other write is accepted only below a directory that grants no group or other access at all, as the launcher's run directories do, so a Codex umask of 002 is harmless there.
+That seal trusts what was written before it, so the run, home and sessions directories must never have been loosened; the runner creates them owner-only.
+A copy under the run's own directory, live or archived, that fails these checks makes the lookup unavailable: the runner copies its bytes into the durable replica, so the replica cannot vouch for them either.
+An unsafe durable replica alone is skipped and logged, and the run's own copies answer.
+The read budget is shared by the recorded rollout copies that pass these checks.
+For a large rollout the broker checks the thread metadata and a bounded recent window.
+If that window does not cover the original delivery, lookup is unavailable rather than reporting no answer.
+For every unavailable answer, of a reply or a resume, and for every resume refusal (=not_logged_in=, =pending_work=, =uncertain=, =missing=, =busy=, =no_user_manager=, =failed=, =stopped=), the broker logs a short fixed-vocabulary reason, the project and the error's class and message to its service's journal (=journalctl -u 'sucoder-local-message@*'), never a frame, reply text or conversation UUID; the caller's answer stays as opaque as before.
+It does not read reply mailboxes, poll, resend, or start a Codex turn.
+Delegated =message --wait= is still unsupported.
+Direct local sends and cluster messaging continue to use their existing routes.
+
+***** Claude Code sessions
+
+The same broker, request and client reach a running Claude Code session of an allowlisted project through Claude Code's per-session inbox socket ([[https://code.claude.com/docs/en/cross-session-messaging.md][cross-session messaging]]), never through pane input ([[https://github.com/ligon/sucoder/issues/167][issue 167]]).
+The broker never starts, resumes or relaunches a Claude session.
+A project's target is the one live session among its loaded Codex conversations and its recorded Claude sessions: none is =absent=, more than one is =ambiguous=, and the dry run reports =would send to local:NAME= for either harness.
+
+What makes a session reachable:
+
+- The session was started by =sucoder project NAME= on this host.
+  Its launch adds three things to the single =--settings= value SuCoder already passes to =claude= (merged with attention hooks and the API-key helper, whether or not =attention.hooks= is on): =crossSessionInbound: accept=, and a =SessionStart= and a =SessionEnd= hook that run =python -I -m sucoder.claude_sessions hook DIR PROJECT=.
+- The =SessionStart= hook writes one private record per session, and =SessionEnd= marks it retired:
+  #+begin_example
+  ~/.sucoder-project-state/<host>/state/claude/<scope>/sessions/<pid>.json
+  #+end_example
+  =<scope>= is the project's managed scope digest, as for Codex.
+  Every directory from =~/.sucoder-project-state= down is the agent's own, mode 0700, and the record is 0600.
+  It holds the Claude process's PID and start time, the session ID, the transcript and inbox socket paths, and the Claude Code version.
+  After =/clear= the next =SessionStart= rewrites it with the new session ID.
+  The record of a session that exited or crashed stays until the next session start in that project prunes it, because its PID is gone; the broker ignores retired and dead records meanwhile.
+- The broker trusts nothing else.
+  It ignores a record that is not the agent's, is group- or world-accessible, sits under a linked or shared directory, names a socket other than =<pid>.sock= or =<pid>-<8 hex>.sock= (the PID's own) in the agent's own 0700 =cc-socks= or =cc-socks-<uid>= directory, or names another project, working directory or transcript path.
+  It then requires the PID to be alive with the recorded start time, and the socket's =SO_PEERCRED= to name that PID and the agent's UID.
+  For that check it connects and closes without writing anything; Claude Code's debug log shows a client that connected and disconnected.
+  A record directory the broker cannot use (unsafe, unreadable, more than 32 records, or liveness checks over their time budget) counts as no Claude session and is logged; a send to the project's Codex conversation goes ahead exactly as before.
+  The group-shared attention directory (=~/.sucoder/attention=) is never consulted: the caller may be in the agent's group.
+- An operator's own =--settings= replaces SuCoder's, so that session has no record.
+  The launch logs that the broker cannot reach it, and a send answers =absent= with the reason "missing session hooks".
+  The same holds for a session started outside =sucoder project=, or by a SuCoder older than this route.
+  When the project's records exist but none is usable (unsafe, not live, retired by =/clear= or an exit in progress, or unreadable), a running Claude session gets the neutral reason "no usable session record" instead, and the broker's journal names each ignored record.
+- A project running another harness, Antigravity (=agy=) for example, is reported as unavailable naming that harness.
+
+Delivery writes one JSON line, ={"type":"user","session_id":ID,"message":{"role":"user","content":FRAME},"from":"uds:REPLY"}=, then waits for the session to close the connection.
+The =session_id= is the record's, so a line meant for a conversation that =/clear= has ended is dropped by Claude Code rather than delivered to the next one.
+=sent ID= means the line was written and the session closed the connection in order; that the model took it in is shown only by the transcript, which =peek --reply= reads.
+Any failure after the first byte, including a session that has not closed the connection within 12 seconds, is reported as unknown (exit 3) and never resent.
+The broker still saves the receipt, marked unknown, and the client names the ID: =peek --reply local:ID= then settles it from the transcript, where only the broker's own peer entry counts as the delivery.
+
+Inbound policy.
+=--settings= outranks user settings, but managed settings, and a stricter =crossSessionInbound= in the project's or the local settings, still win.
+The broker sends anyway.
+For the bounded wait of 2 seconds it listens on a status socket for Claude Code's =peer_message_status= receipt.
+That socket is created beside the session's own socket, in the agent's 0700 =cc-socks= directory, under a short random name, =s-<8 hex>.sock=, which is never a session's =<pid>.sock= or =<pid>-<8 hex>.sock=, and removed when the send ends.
+If it cannot be created (a socket directory whose path leaves no room for the name within the 107-byte limit, or a failed bind), the broker logs =no status socket= with the reason and sends without a reply address: a holding or refusing session then cannot be told apart, and the answer is =sent=.
+Claude Code sends receipts only to an address in its own socket directory (or its default =cc-socks= directories), and only to the process it verified as the sender.
+That directory is the agent's own, so no other account can reach or replace the socket.
+The receipt also has to come from the session's PID.
+
+| Exit | Answer | Meaning |
+|------+--------+---------|
+| 0 | =sent ID=, =would send= | Written and closed in order, and no receipt said otherwise; or a dry run found one session |
+| 1 | absent, ambiguous | No live session (including missing session hooks or no usable session record), or more than one |
+| 3 | refused, unavailable, unknown | Not allowlisted; the session refused the message (its =crossSessionInbound=, the user declined it, or it expired or was dropped), which was not delivered; an unsupported harness; or a delivery that could not be confirmed (=peek --reply local:ID= settles a Claude one) |
+| 4 | =held ID= | The session holds the message for its user's approval. Do not resend: if approved, it is delivered, and =peek --reply local:ID= finds the reply |
+
+Precondition: delivery integrity assumes no other account can run code as the agent.
+The broker trusts what the agent's own processes wrote: the session records, the sessions' sockets and their transcripts.
+Anyone who can make Claude Code or a hook run as the agent can forge all of them.
+On a host where a group the caller belongs to can write the agent's =~/.claude/settings.json=, =~/.claude= itself, a project's =.claude/= directory or =~/.local/bin=, a member of that group can add hooks or replace the =claude= binary and so run code as the agent; on vantage those paths are group-writable and =coordinator= is in the =coder= group.
+Close those paths, or restrict the group, before relying on the route's integrity.
+
+Token handling.
+The broker never sends an auth line and never reads, stores or logs the session's messaging token.
+On Linux the inbox socket is the agent's own 0600 socket in a 0700 directory, and Claude Code documents the auth line as optional there.
+The token is not in the Claude process's environment anyway (Claude Code exports it only to its children), and the hook never reads it.
+A future Claude Code version that requires a token on Linux shows up as the pinned CI test failing at its transcript check, not as an =unavailable= answer: such a version would drop the line and close the connection as it does after a delivery, so the broker could still answer =sent=.
+Such a version needs the operator's decision before it is pinned.
+
+Replies.
+=peek --reply local:ID= reads the receipt's transcript, =<config>/projects/<cwd as dashes>/<session>.jsonl=.
+It reads it only below =<config>/projects=, Claude Code's own 0700 directory, because =~/.claude= itself can be group-writable; the descriptor rules are those of the Codex reader above.
+Only the broker's own delivery counts: the peer entry that Claude Code verified as coming from the broker's process (its PID and start time, recorded in the receipt) and that holds exactly the receipt's frame.
+A typed or pasted copy of the frame does not count.
+The answer is the first =REPLY ID:= line of the session's assistant text after that delivery, before the next input or turn end; an entry the pinned reader does not know is unavailable rather than a guess.
+
+Version tracking.
+Each Claude receipt, and its journal line (=send accepted (claude X.Y.Z) for local:NAME=), records the receiving session's Claude Code version, read from the running executable's path.
+The inbox line, the transcript's peer entries and the status receipts are internal to Claude Code.
+CI pins the tested version (=CLAUDE_CODE_VERSION= in =.github/workflows/ci.yml= and =PINNED= in =tests/claude_fixture.py=), and bumping it is a deliberate step.
+Auto-update can stay on: the version in each receipt shows what was running when something changes.
+
+Limits.
+This route is Linux only.
+It was exercised with idle sessions, =/clear= and =/exit=; mid-turn delivery, =--resume=, =claude -p= workers and sessions in =bypassPermissions= were not exercised.
+A project path whose transcript directory name Claude Code would shorten (over 200 characters) is not supported.
+A delivered message starts a turn in the receiving session and counts toward its usage.
+Resume brings back Codex conversations only: =resume local:ID= with a Claude receipt answers unavailable.
+
+**** Resuming a local project conversation from a distinct account
+
+When the Codex conversation of an allowlisted project has ended, the same caller can bring it back through the same broker, with no operator relay.
+The caller names only a receipt ID it already owns; the broker resumes the conversation recorded in that receipt, as the agent account, as a headless owned Codex server that the operator can attach to and the broker can message.
+Resume never starts a fresh conversation, sends a message or starts a turn, and it never reveals the conversation's UUID, transcript or paths.
+Admission is unchanged: the broker's single caller UID and its =--project= allowlist, with the same hidden answer as =peek --reply local:= for a foreign or unknown ID.
+
+#+begin_src sh
+cd "$HOME"
+sucoder --no-agent-sudo resume local:01234567 --dry-run
+sucoder --no-agent-sudo resume local:01234567 --json
+sucoder --no-agent-sudo resume local:01234567 --retry
+#+end_src
+
+The outcome depends on the project's owned server:
+
+- The conversation is already loaded: =live=, and nothing is started.
+- The server runs with no conversation loaded, the normal state in server mode: after the same checks as a start (below, except the user manager), the broker loads the receipt's conversation into it and answers =live=, without starting a unit.
+- The server has a different conversation loaded, or another conversation's resume unit for the project is starting or running: =busy=.
+- No server runs: the broker checks the preconditions below, writes a resume receipt, records the start attempt and starts the agent's =sucoder-resume@= user unit, then answers =starting=.
+  Repeat the same request, with the same ID, until it answers =live=.
+  A repeat while the unit is starting or running never starts a second one.
+- Once a receipt has a recorded start, a plain request never starts the unit again, because it cannot tell a replay from a new request and an inactive unit does not prove that the start never happened.
+  A real request that finds the unit already starting or running, started for another receipt of the same conversation, records that it joined that start, so the same rule applies to it.
+  If that unit has failed it answers =failed=, and if it has ended it answers =stopped=, both with reason =retry=.
+  Only =--retry= starts it again, clearing a failed unit first; a retry while the unit starts or runs still starts nothing.
+  A resume record the broker cannot read soundly (oversized, corrupt or unreadable) is =unavailable= (=store=), never taken for a receipt that started nothing.
+
+| Exit | States | Meaning |
+|------+--------+---------|
+| 0 | =live= | The receipt's conversation is loaded on a live owned server |
+| 1 | =not_found=, =busy= | Unknown or foreign receipt, or the project has a different conversation loaded or starting |
+| 2 | | Invalid arguments or a malformed ID; nothing was sent |
+| 3 | =denied=, =unavailable=, =not_logged_in=, =missing=, =uncertain=, =pending_work=, =no_user_manager=; =failed=, =stopped= | Denied, unavailable, or refused before anything was placed; or this receipt's recorded start failed or ended, and only =--retry= starts it again |
+| 4 | =starting=, =launch_unknown=, a successful dry run's =would_load= or =would_start=, and any answer the client does not recognize after a real request | Pending: repeat the same ID, without =--retry=, to check |
+
+=launch_unknown= means the resume may have been placed and could not be confirmed: =systemctl= failed ambiguously, loading into an idle server failed after =thread/resume= was sent or the resume receipt was written, the broker's reply was lost after a real request was sent, or the client did not recognize the broker's answer to a real request.
+Repeat the same request, without =--retry=, rather than creating a new receipt; the repeat answers =starting=, =live=, or a definite =failed= or =stopped=.
+Exit 3 for =unavailable= applies only when nothing was placed: no socket, a refused connection, a listener that is not root-owned, a denied caller, a broker check that could not run, or an unrecognized answer to a dry run.
+=failed= with reason =start_limit= means systemd's start limit stopped a crash loop of the unit (three starts in ten minutes) for a receipt that has not started it; =--retry= clears it, and the operator can inspect it with =journalctl --user -u UNIT= as the agent.
+With =--json= the client prints one object with =state=, =id=, =project=, =receipt=, =attempt= when the receipt has started the unit, and, for refusals, =reason=.
+=receipt= holds =requested_at= and =unit= from the first real request for that ID and is returned unchanged on every repeat.
+=attempt= is the current start: =count= is how many starts this receipt has asked for or joined, and =started_at= when the last one was, so a caller can tell a replay from a new start.
+The record keeps only that count and the last attempt, however often a receipt retries.
+A dry run reports what a real request would do, with exit 4 when it would load or start, and creates or changes nothing; a dry run with =--retry= reports =would_start= where a retry would start the unit.
+
+Before starting a unit the broker checks, cheapest first and the login last:
+
+1. =no_user_manager=: the agent account has no lingering systemd user manager (reachable on =/run/user/UID/systemd/private= or the user bus).
+2. =unavailable= (=unit_template=, =unit_state=): the template is not installed, or the unit's state cannot be read; =failed= (=start_limit=) after a crash loop.
+3. =uncertain=: the receipt's run is not the launcher's own private-home run that the runner would reuse in place.
+   The broker applies the runner's own =reusable_run= and =check_reusable= rules: the run is the scope's =latest-run=, has =db/= and =owner.json=, both recorded processes are dead, and its =run.json= and durable run match.
+   =uncertain= (=scope=) is reported earlier when the receipt's run is not in the project's own managed scope, and =uncertain= (=receipt=) when a resume receipt left for a reused message ID names another conversation.
+4. =missing=: the conversation's rollout is not under that run's =home/sessions=, or the project directory is gone.
+5. =pending_work=: the run's stores hold an active goal or a queued item, which loading the conversation would run (=active_goal=, =queued=).
+   The rule is the runner's own =pending_work=, as for an unattended renewal.
+   The operator pauses the goal or clears the queue in Codex first.
+6. =busy=: another conversation's resume unit for the project is starting, running or stopping.
+7. =not_logged_in=: =codex login status= in the run's private home does not report a sign-in other than an API key, the launcher's existing rule.
+
+The broker runs the login check itself: =codex login status= opens no socket, so it works inside the AF_UNIX-only broker service.
+It reads the home's sign-in and writes only Codex's own scratch under the home's =tmp/=, which is why it runs last.
+The unit start itself cannot happen in the broker service, which is limited to 25 seconds, confined to AF_UNIX and killed with its control group.
+
+The socket unit accepts one connection at a time, so a connection made just after another (a send, then at once its reply lookup or a resume) can be closed before the broker greets it.
+The client retries such a connection, or a refused one, a few times within about three seconds; nothing has been sent at that point.
+It never retries once the request is written.
+
+Operator setup, beyond the broker above:
+
+- Linger for the agent account, so its user manager runs without a login and outlives the operator's sessions: =loginctl enable-linger coder=.
+- An interactive sign-in once per project home: open the project in a terminal (=sucoder project NAME=) and complete the Codex device sign-in.
+  A headless launch skips the sign-in, so a resume of a home that is not signed in is refused with =not_logged_in=.
+- A fixed, operator-owned launch configuration for resume, for example =/etc/sucoder/resume.yaml=, readable but not writable by the agent.
+  It names the agent and its Codex launcher, as the agent's ordinary configuration does.
+  Its remote-control and launch modes do not matter: resume relaunches every run headless, in server mode with no client, unattended, and with the runner as the helper's own child.
+- The user unit template [[file:examples/local-message-broker/sucoder-resume@.service][sucoder-resume@.service]], installed root-owned as =/etc/systemd/user/sucoder-resume@.service=, followed by =systemctl --user daemon-reload= as the agent.
+  Adapt its Python path, configuration path, =--codex= path and resource limits; keep =KillMode=mixed= and the start limit, and leave =PrivateTmp= off, because the owned server socket lives in =/tmp=.
+  Keep =TimeoutStopSec= above 130 seconds plus the runner's checkpoint timeout, the longest a stop may take (below): 160 seconds for a project launch's 30-second timeout, which the template's 180 seconds covers.
+  Never enable it: only a broker resume request starts an instance.
+- The broker's =--codex= option in [[file:examples/local-message-broker/sucoder-local-message@.service][the broker service]], naming the Codex binary for the login check; without it the broker uses =codex= on the service's =PATH=.
+
+Any launcher-owned private-home run is resumable, whether it last ran with a terminal client or as a headless server.
+The unit's instance is =NAME_agent.DIGEST=, where =DIGEST= is the first 16 hex digits of the SHA-256 of the conversation UUID, so each conversation has exactly one unit and the UUID never appears in unit names.
+The unit runs =python -I -m sucoder.local_resume run=, which repeats the broker's checks and relaunches the project through =project_cli.resume_relaunch=: the ordinary project launch with the operator's configuration, forced to server mode with no client, =exec= launch mode, =--unattended= (pending work refuses, as for a renewal) and =--require-run=, so the runner reuses exactly the recorded run or starts nothing.
+It then waits for the owned server, checks for pending work again, loads the conversation over its socket and stays alive while the server runs.
+Stopping the unit sends SIGTERM to that helper, which forwards it to the launch and waits for the runner's final checkpoint and every process of the launch to exit.
+The wait is bounded by the runner's own =--checkpoint-timeout= plus 60 seconds.
+Before forwarding, the helper may wait: during startup at most 30 seconds, until the runner has recorded its Codex child in =owner.json= (the runner installs its SIGTERM forwarder only then, and killed earlier it would leave an =owner.json= that no later launch reuses), and during a conversation load at most 70 seconds, until the load ends.
+A requested stop exits 0 only when the launch stopped in order; one that needed SIGKILL fails the unit.
+An end nobody asked for returns the launch's own exit code: an unrequested SIGTERM such as =pkill codex= exits 143 and fails the unit, so the broker reports =failed=; an unrequested exit 0, even one whose leftover processes needed SIGKILL, ends it cleanly, and the broker reports =stopped=.
+Both answers exit 3 with reason =retry=.
+The broker keeps resume receipts and the unit's target under =/var/lib/sucoder-local-message/resume/=, apart from the message receipts, and allocates no message ID that still has a resume receipt.
+
+Operator trust assumption: the caller may be in the agent's group.
+On a host where agent project trees are group-writable for shared workspaces, as =~coder/projects/*_agent= are on vantage, such a caller can edit files inside a project, including project-level Codex configuration, that the relaunch then uses as the agent.
+Resume adds no access of its own here: any later launch of the project uses the same files, and resume lets the caller choose only when the launch happens.
+Restrict the group, or the project tree's permissions, if that is not acceptable.
+
+Limitations: resume covers only conversations the caller has already messaged through the broker; a receipt the operator has removed answers =not_found=.
+A conversation continued directly in a terminal with =codex resume= is not detected; resuming it as well would give it two writers.
+Claude sessions are not resumed (a Claude receipt answers unavailable), and Antigravity is not covered.
 
 **** Messaging from the agent account
 
@@ -1813,8 +2222,9 @@ host or SLURM allocation remains available. Reconnect with:
 sucoder -T savio attach
 #+end_src
 
-If the ControlMaster socket expires (default 12 hours), =sucoder=
-detects the stale socket and re-prompts for authentication.
+If the ControlMaster socket expires (after =control_persist=, default
+=7d=, or sooner under the cluster's own idle policy), =sucoder= detects
+the stale socket and re-prompts for authentication.
 
 For SLURM targets, a failed or timed-out scheduler probe reports the
 allocation as unknown/unreachable and preserves the session record.
@@ -2068,7 +2478,7 @@ mirrors:
       # Harness executable and optional default model can be configured independently.
       command: [aider]
       model: openrouter/deepseek/deepseek-chat
-      # Alternatives: [opencode], [goose, run, --interactive], or [kimi].
+      # Alternatives: [agy], [opencode], [goose, run, --interactive], or [kimi].
       # Remote Codex service: [codex, remote-control] (start is normalized to foreground).
       # Optional: map generic intents to agent-specific flags
       needs_yolo: true
@@ -2095,6 +2505,7 @@ per-mirror > global > profile > UNKNOWN.
 |----------+------------------+------------------------------------------------------+-------------------------------+----------------------+---------------+---------------------|
 | Claude   | --model {model}  | --dangerously-skip-permissions                       | --add-dir {path}              | --system-prompt      | (none)        | --mcp-config {path} |
 | Codex    | --model {model}  | --sandbox danger-full-access --ask-for-approval never| (none)                        | trailing text        | (none)        | (none)              |
+| Agy      | --model {model}  | --dangerously-skip-permissions                       | --add-dir {path}              | --prompt-interactive | (none)        | native config       |
 | Gemini   | --model {model}  | --yolo                                               | --include-directories {path}  | --prompt-interactive | (none)        | (none)              |
 | Aider    | --model {model}  | --yes-always                                         | (none)                        | (none)               | --read {path} | (none)              |
 | OpenCode | --model {model}  | --auto                                               | (none)                        | --prompt             | (none)        | native config       |
@@ -2106,6 +2517,17 @@ means OpenCode, Goose, and Kimi do not need a =skills= flag.  Goose launches as
 =goose run --interactive= so the injected =--text= context is processed before
 the interactive session begins.  Kimi's generated custom-agent file includes
 =${base_prompt}= so its native tools and skills remain available.
+
+=agy= is the Antigravity CLI, Google's successor to the Gemini CLI.
+It has its own profile because it rejects Gemini's =--yolo= and =--include-directories=.
+When both are on =PATH=, auto-detection considers only =agy=; =gemini= remains a supported harness when selected explicitly (=--harness=, =$SUCODER_AGENT=, =~/.sucoder/agent= or =agent_launcher.command=), for the accounts that Google still serves through it.
+A saved =gemini= in =~/.sucoder/agent= therefore stays in force until it is changed.
+The Gemini CLI's login is not enough: sign in once as the agent user by running =agy=, which over SSH prints a URL and asks for the code it returns.
+Without a D-Bus session bus the token is kept in =~/.gemini/antigravity-cli/antigravity-oauth-token=, so hosts sharing a home directory share the login.
+agy asks once per folder whether to trust it, and trusting a parent does not cover its subfolders, so a new mirror or node-local clone would show that dialog on first launch.
+With =--dangerously-skip-permissions= the dialog gates nothing: agy 1.5.16 submitted the injected context and ran tool calls while it was still unanswered.
+SuCoder therefore trusts the launch directory for that session with =--settings=, which agy does not save; it leaves the dialog alone when that flag is absent or the command already passes =--settings=.
+MCP servers belong in agy's own configuration (=~/.gemini/config/mcp_config.json=, or =.agents/mcp_config.json= in the repository).
 
 If you change any defaults, update =AGENT_PROFILES= in =sucoder/config.py= alongside the
 README so the documentation stays in sync.
@@ -2187,15 +2609,15 @@ The core =sucoder= workflow (mirror, sync, permissions, branch management) is
 fully agent-agnostic.  The table below summarises where agents differ in
 features that =sucoder= can exploit.
 
-| Capability                   | Claude                          | Codex                          | Gemini                  | Aider                 | OpenCode       | Goose                     | Kimi                   |
-|------------------------------+---------------------------------+--------------------------------+-------------------------+-----------------------+----------------+---------------------------+------------------------|
-| Native =--worktree= flag     | Yes (=claude --worktree NAME=) | No                             | No                      | No                    | No             | No                        | No                     |
-| Subagent worktree isolation  | Yes (=isolation: worktree=)    | No                             | No                      | No                    | No             | No                        | No                     |
-| Session resume               | Yes (=claude --resume=)        | Yes                            | Yes                     | Chat history support  | Yes            | Yes (=--resume=)          | Yes (=--session=)      |
-| System prompt mechanism      | =--system-prompt=               | Trailing text                  | =--prompt-interactive=  | Private =--read= file | =--prompt=     | =run --interactive --text= | Private =--agent-file=|
-| Write-access flag            | =--dangerously-skip-permissions=| =--sandbox danger-full-access= | =--yolo=                | =--yes-always=        | =--auto=       | Native policy             | =--auto=               |
-| TTY requirement              | Works with subprocess           | Works with subprocess          | Requires =exec= (TTY)   | Works with subprocess | Subprocess     | Subprocess                | Subprocess             |
-| Default harness              | *Yes*                           | Supported                      | Supported               | Supported             | Supported      | Supported                 | Supported              |
+| Capability                   | Claude                          | Codex                          | Agy                              | Gemini                  | Aider                 | OpenCode       | Goose                     | Kimi                   |
+|------------------------------+---------------------------------+--------------------------------+----------------------------------+-------------------------+-----------------------+----------------+---------------------------+------------------------|
+| Native =--worktree= flag     | Yes (=claude --worktree NAME=) | No                             | No                               | No                      | No                    | No             | No                        | No                     |
+| Subagent worktree isolation  | Yes (=isolation: worktree=)    | No                             | Unverified                       | No                      | No                    | No             | No                        | No                     |
+| Session resume               | Yes (=claude --resume=)        | Yes                            | Yes (=--conversation=)           | Yes                     | Chat history support  | Yes            | Yes (=--resume=)          | Yes (=--session=)      |
+| System prompt mechanism      | =--system-prompt=               | Trailing text                  | =--prompt-interactive=           | =--prompt-interactive=  | Private =--read= file | =--prompt=     | =run --interactive --text= | Private =--agent-file=|
+| Write-access flag            | =--dangerously-skip-permissions=| =--sandbox danger-full-access= | =--dangerously-skip-permissions= | =--yolo=                | =--yes-always=        | =--auto=       | Native policy             | =--auto=               |
+| TTY requirement              | Works with subprocess           | Works with subprocess          | Requires =exec= (TTY)            | Requires =exec= (TTY)   | Works with subprocess | Subprocess     | Subprocess                | Subprocess             |
+| Default harness              | *Yes*                           | Supported                      | Supported                        | Supported               | Supported             | Supported      | Supported                 | Supported              |
 
 Agents without native =--worktree= support can still use git worktrees
 manually.  The agent just needs to run =git worktree add= inside the mirror;
@@ -2360,7 +2782,16 @@ agent_launcher:
 #+end_src
 
 =--auth subscription|apikey= overrides configuration for one launch and works
-for terminal and remote-control codex launches alike. The deprecated flat keys
+for terminal and remote-control codex launches alike. For codex, though, the
+file the launch rewrites is shared: after =--auth apikey= the key stays in
+=auth.json= until something restores the login. A local codex launch whose mode
+is =subscription= (from =--auth= or =agent_launcher.auth.codex=) does so when it
+finds an API key there, so =sucoder auth apikey= lasts only until the next such
+launch. Where no mode is configured, launches leave =auth.json= as they find it.
+If no login can be restored, =--auth subscription= fails and a configured mode
+warns and launches with the key. Do not mix modes in concurrent sessions.
+
+The deprecated flat keys
 =codex_auth= / =codex_auth_credential= (and =--codex-auth=) still map onto the
 generic codex settings. See [[*Provider credentials from =pass=][Provider credentials]].
 
@@ -2751,6 +3182,7 @@ After the elapsed window expires, =sucoder dream --job JOB_ID --attempt 2 --retr
 The original policy and cumulative call ceiling stay unchanged; failed and unknown calls remain charged.
 The retry window is recorded once in the shared budget: repeating the command does not reset its deadline, and another extension requires a later attempt.
 The publication base is the memory branch (the launch branch when =memory_branch= is empty); if it moves while work is underway, the job returns an explicit conflict and retains its private work, while evidence stays pinned to the launch commit.
+Once the memory branch holds an organizer receipt, a dream run refuses to publish there. Use =sucoder dream organize= to maintain that branch.
 Output includes the private job/plan paths, examined navigation, selected evidence and important open questions, with a reviewed candidate or independently reviewed =unchanged= result when editorial work completes.
 =no_selection= records a discovery decision with no selected evidence and no reviewed wiki proposal; exhaustion retains a private checkpoint without publishing unchecked work.
 Default status/budget lookup selects the latest job for the exact project path; explicit =--job= inspection works independently of later configuration defaults.
@@ -2795,6 +3227,7 @@ A wiki-only branch holds no project files, so SuCoder keeps a read-only copy of 
 A local launch refreshes the copy in the mirror as the agent account before composing its context, and the =PROJECT MEMORY= block then points into it; a reviewed in-place dream refreshes it in the checkout it ran from.
 =sucoder dream checkout [PATH]= writes one in any checkout that has the memory branch; in your own clone, run =git fetch MIRROR sucoder/memory:sucoder/memory= first.
 The copy carries a marker naming the branch commit, is listed in the repository's local =info/exclude=, and is replaced whole when the branch moves, so edits made there are lost; a checkout that tracks files under =.sucoder/wiki/=, or holds a directory there that SuCoder did not write, is left alone and reported.
+Before reusing a copy SuCoder compares its files with the branch, since the marker sits beside the pages and cannot vouch for them, and rewrites a copy that was edited; mirror permission maintenance leaves the copy's read-only modes alone instead of granting the agent group write access.
 Set =checkout: false= to stop the automatic copies; remote sessions never get one.
 A dream page may link any regular file of the project commit the dream inventoried, while citations still need admitted evidence; =sucoder dream read= lists the links that leave the wiki as project paths, each with whether that file exists at =HEAD=.
 See [[file:docs/dream/essay-alignment.org][the essay-alignment charter]].
@@ -2803,6 +3236,13 @@ See [[file:docs/dream/essay-alignment.org][the essay-alignment charter]].
 A =claude-view= unit admits a rendered window of a Claude session instead of raw JSONL: its locator names the transcript =path=, =thread_id= and a complete-line raw range =byte_start=/=byte_end=.
 Rendering keeps user and assistant text, clips tool calls and results to a head and tail with an omission marker, drops thinking and metadata records, labels sidechains and compaction summaries, and redacts high-confidence credential patterns.
 Each block starts with =[@OFFSET]=, the raw byte offset of its record; quotes are checked against the rendered text, and the plan records both the raw and the rendered digests, so a changed window is refused before any model call.
+Rendering is versioned so saved plans replay byte for byte.
+A unit without =render_contract= uses =claude-view-v1=; ="render_contract": "claude-view-v2"= selects version 2, which clips a tool call to its head instead of also keeping its whole input (issue 119).
+Version 3 also records who wrote each block: text Claude Code marks as typed by the human is =USER=, its system reminders, task notifications, meta records and command echoes are =HARNESS=, and a user-turn record with no recorded origin is =USER (origin not recorded)=.
+Only =USER= text can support a recorded human decision in a version 3 window.
+Version 3 redacts each block whole before clipping it, so a cut cannot leave a credential's tail, and widens the high-confidence patterns (labels after an underscore, cloud and package-registry token shapes, JWTs, bearer tokens, URL credentials and private keys without an END line).
+Version 4 labels a leading =sucoder message= frame in human or unattributed user text as =AGENT (sucoder relay)=. Its words cannot support a human decision.
+Exploratory jobs freeze the version current when they were prepared in their job header and render their session windows with it; jobs prepared before version 2 keep version 1.
 Receipts record the raw range but not the private path; rendered windows require wiki mode.
 For configured local-tier projects, experience discovery also recognizes Claude project directories for earlier =<local_disk>/job<ID>/mirrors/<token>= clones, even after those working directories disappear.
 It scans directory names only within Claude's project-directory catalog, then requires matching native session id, working directory and branch metadata before admitting a historical session.
@@ -2844,6 +3284,18 @@ Only an explicit =--file= creates missing issues through authenticated =gh=, add
 Tasks citing sessions, other repositories or missing provenance are withheld unless =--allow-private= explicitly permits disclosure after human review.
 The exporter omits LOGBOOK history and descendant task text, makes no model calls and does not write back to memory.
 Questions remain Talk leads rather than exported correction issues; closing an issue does not itself mark the memory task DONE.
+
+=sucoder dream organize plan MIRROR --area ID --title TITLE --group GROUP --summary TEXT= freezes an organizer job for one feature area of the memory wiki: the wiki at the memory tip with its receipt history, the private store's accepted session notes, and the headings of =README.org= and =docs/=; it makes no model call and writes no git state.
+A later job for the same area may omit the title, group and summary to reuse the recorded ones.
+Repeat =--term= to choose which session-note items match the area, for example =--term reader --term "memory branch"=. By default, terms come from the area ID, title and summary.
+=sucoder dream organize run MIRROR --plan PLAN --harness claude --model MODEL --cross-harness codex --cross-model MODEL= writes the area's hub at =.sucoder/wiki/hubs/ID.org=, leaves dated forwarding sections where sections moved, carries their receipt-backed citations to the new path and anchor, applies reviewed corrections, and marks contradicted claims retracted or superseded.
+The organizer keeps each hub short and puts detailed sections in linked topic pages named after the area, such as =topics/dream-runtime-limits.org=.
+Delivered note items the organizer sets aside with a recorded reason are never delivered again.
+The coordinator regenerates =index.org= from the area records, one line per hub plus any topic pages not yet in a hub, within =dream.inject_bytes=; no model writes it.
+Hubs are linted for URLs, commands, instructions to agents and claims of human decisions without a human-origin session note.
+An independent reviewer and a second reviewer on the other harness must both accept, and publication is the same in-place compare-and-swap as dreams: if another writer moved the memory branch, nothing is published and the job must be planned again.
+=sucoder dream organize status MIRROR --plan PLAN= replays the run without model calls and compares its receipt byte for byte.
+See [[file:docs/dream/organizer.org][the organizer milestone]].
 
 =sucoder dream run --harness fixture= exercises complete chunk delivery and prepares an attributed-quotation candidate with output-bound receipts; =sucoder dream status --plan= checks its candidate ref and integration bindings.
 The fixture invokes no model and establishes quotation fidelity only.
@@ -2926,6 +3378,46 @@ The quotation fixture and legacy notes mode remain append-only.
 Use =--attempt 2= to explicitly start a new native run after inspecting a failed attempt, spending from the same persisted job budget; completed role results are otherwise reused without another provider call.
 When a plan has multiple native runs, status requires =--run RUN_ID=.
 Planning and snapshots remain inference-free; generic harness adapters remain subsequent work.
+
+** Reading whole sessions into private notes
+
+=sucoder dream read-session= reads the unread part of one finished Claude session or Codex user thread of this mirror into the private session-note store (=<log_dir>/dream-notes/<repository_uuid>/=), never the memory branch, a wiki page or a project file.
+It is milestone R1 of the [[file:docs/dream/read-and-organize.org][reading-and-organizing design]]; [[file:docs/dream/session-reader.org][the session reader specification]] gives its contracts, checks and limits.
+The job cuts the session's =claude-view-v4= or =codex-view-v1= rendering into turn-aligned chunks of at most =dream.reader_chunk_bytes= rendered bytes (default 131072, from 1024 to 1048576), asks the native reader for cited items chunk by chunk with earlier items carried forward, and has an independent reviewer check the note.
+Before anything is written it checks each quote against the admitted rendering, each citation's origin against the render map, that a human decision's support cites only the human's own words, and that a =worked= or =failed= command outcome cites tool output.
+New jobs freeze reader contract =session-reader-v5=: kind-specific fields an item's kind does not use (=by=, =command=, =outcome=, =target=) are blanked first, an item that fails a check is dropped, never stored, carried or reviewed, and recorded with its reason in the job directory (=dropped-*.json=), and the result counts accepted and dropped items per chunk.
+If more than half of a chunk's items, or all of them, are dropped, the job stops and the store is unchanged.
+The reviewer must judge every item exactly once as supported, overstated or unsupported; only supported items enter the stored note, in their original order with new indices.
+Review removals and findings are durable in =review-items-*.json=, and the result counts reviewed, kept and removed items.
+An overall rejection, more than half removed, or no supported item rejects the note before any note or coverage reaches the store.
+Saved v1 jobs (including headers without a reader contract) and v2/v3/v4 jobs retain their original behavior and role contracts.
+Coverage, the note and its review are written under the source's lease, so a second reader of the same session is refused as busy, and a later read covers only ranges no reader has covered.
+Only finished sessions are read; =dream.reader_exclude_sessions= lists quoted session ids or prefixes of at least eight lowercase hexadecimal characters that are never read (SuCoder lists =dcdc7362=, which holds its evaluation development set).
+Use =--source claude= or =--source codex= to limit transcript discovery. =--harness= chooses the native reader and reviewer harness.
+Without =--session= the least recently written finished session with unread bytes is chosen.
+The job uses a durable wallet from the =dream= limits or the matching options; preparation refuses a wallet without room for every reader call plus a review, and freezes a per-model estimate.
+Readers v4 and v5 use =session-reader-roles-v4= and write =session-note-v2=.
+Every citation has role =support= or =context=. Only a human decision may
+add one main-thread agent context citation showing what the human answered;
+context never supplies support and is excluded from organizer support quotes.
+Estimate =session-reader-estimate-v3= uses per-model pilot calibration with a
+25 percent output margin, or the largest known allowances marked uncalibrated
+for an unlisted harness/model. Estimates are not ceilings. Existing v1-v3 jobs
+and v1 notes retain their frozen behavior.
+
+=--prepare-only= prints the frozen chunks and estimate without a native call; =--job JOB= resumes a job, and a completed attempt replays from its saved artifacts with native calls forbidden.
+
+For Codex, =--effort= sets the reasoning effort of both the reader and the reviewer.
+Choose =low=, =medium=, =high=, =xhigh=, =max= or =ultra=.
+New jobs use the CLI value first, then =dream.reader_effort= from the mirror or global config, then the native model default.
+Resuming a job uses its frozen choice. Claude rejects an explicit effort.
+
+#+begin_example
+sucoder dream read-session --prepare-only
+sucoder dream read-session --harness codex --model gpt-6.2-astra --effort high --prepare-only
+sucoder dream read-session --source codex --session THREAD_ID --max-total-calls 24
+sucoder dream read-session --job JOB_ID
+#+end_example
 
 * Agent Skills Tracking
 

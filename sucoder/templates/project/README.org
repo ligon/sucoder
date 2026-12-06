@@ -1,0 +1,30 @@
+#+title: @PROJECT@ agent workspace
+
+Open this project with =sucoder project @PROJECT@=.
+The Git repository here holds instructions and working records for this project.
+Each member is a separate checkout with its own commits and history.
+
+* Project and members
+
+Describe the project's purpose here and identify the repository that owns each deliverable.
+Edit =project.yaml= to compose the workspace, then run =sucoder project --apply= here.
+For an existing mirror, the following entry exposes the working checkout as =Example/=.
+
+#+begin_example
+version: 1
+repos:
+  Example:
+    mirror: Example
+#+end_example
+
+A member can instead name its clone URL with =url=.
+For a reproducible member, add =commit= with its full Git commit ID.
+Unpinned members follow the working checkout, including local edits.
+Use =git -C Example status= to inspect that checkout.
+
+* Starting a session
+
+Read =AGENTS.md= and the relevant handoff.
+Record the first meaningful validation command for each member here as the project takes shape.
+Create =scratch/= when you need space for experiments.
+Check publication and transcript-storage arrangements with the project owner.

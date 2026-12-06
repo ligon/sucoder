@@ -47,6 +47,7 @@ import re
 import shlex
 import time
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 RECORD_DIR = ".sucoder/attention"  # relative to the agent's $HOME
@@ -144,9 +145,11 @@ def hook_shell_command(key: Optional[str], *, event: Optional[str] = None,
                        harness: str = CLAUDE) -> str:
     """The shell command a hook runs: payload on stdin -> record.
 
-    Writes a header line (format, epoch seconds, host, harness) and then the
-    payload to a temporary file beside the record and renames it into place,
-    so a reader never sees a torn record.  ``$SUCODER_ATTENTION_DIR``
+    Writes a header line (format, epoch seconds, host, harness, Slurm job)
+    and then the payload to a temporary file beside the record and renames
+    it into place, so a reader never sees a torn record.  The job field is
+    ``$SLURM_JOB_ID`` when it is all digits, else empty: it binds the record
+    to its allocation exactly (sucoder.inventory).  ``$SUCODER_ATTENTION_DIR``
     overrides the directory (tests; unusual homes).
 
     With *key* ``None`` the key is read from ``$SUCODER_ATTENTION_KEY`` at
@@ -171,14 +174,21 @@ def hook_shell_command(key: Optional[str], *, event: Optional[str] = None,
         body = f"cat >/dev/null; printf '{{\"hook_event_name\":\"{event}\"{extra}}}'"
     else:
         body = f"head -c {MAX_RECORD_BYTES}"
-    stamp = f'"%s\\t%s\\t%s\\t%s\\n" {RECORD_HEADER} "$(date +%s)" "$(hostname)" {harness}'
+    stamp = f'"%s\\t%s\\t%s\\t%s\\t%s\\n" {RECORD_HEADER} "$(date +%s)" "$(hostname)" {harness} "$j"'
     return (
         guard
+        # The local_tier guard: only an all-digit id is a job (ledger
+        # session-inventory, hook binding); anything else writes empty.
+        + 'case "${SLURM_JOB_ID:-}" in ""|*[!0-9]*) j="";; *) j="$SLURM_JOB_ID";; esac; '
         + f'd="${{{DIR_ENV}:-$HOME/{RECORD_DIR}}}"; '
         'mkdir -p "$d" 2>/dev/null || exit 0; '
         f't="$d/.{name}.$$"; '
         f'{{ printf {stamp}; '
         f'{body}; }} > "$t" 2>/dev/null '
+        # A project worker can start under 077. Publish group-readable status
+        # only under a directory already granting its group read and search.
+        '&& { case "$(stat -Lc %a -- "$d" 2>/dev/null)" in '
+        '*[57]?) chmod g+r -- "$t" 2>/dev/null || :;; esac; } '
         f'&& mv -f "$t" "$d/{name}{RECORD_SUFFIX}" 2>/dev/null; '
         'rm -f "$t" 2>/dev/null; exit 0'
     )
@@ -216,7 +226,8 @@ def codex_overrides() -> List[str]:
     Identical for every launch -- the key comes from ``$SUCODER_ATTENTION_KEY``
     -- because Codex trusts a ``-c`` hook by a hash of its definition: one
     review per account, not one per mirror.  Changing anything here (the
-    command, a matcher, a timeout) asks every account to review again.
+    command, a matcher, a timeout) asks every account to review again; the
+    header's Slurm job field did, once (README, "Session inventory").
     """
     args: List[str] = []
     for event in CODEX_EVENTS:
@@ -249,6 +260,19 @@ class Status:
     transcript_path: Optional[str] = None
     source: str = "local"
     harness: Optional[str] = None
+    slurm_job_id: Optional[str] = None   # the header's fifth field, when the hook ran in a job
+    # The session inventory's row fields (sucoder.inventory).  ``kind``
+    # above is the kind of request, so the kind of row is ``row_kind``.
+    row_kind: Optional[str] = None       # slurm, local, login_node, unmatched_hook, history
+    scheduler: Optional[str] = None      # the inventory's scheduler source id
+    job_id: Optional[str] = None
+    classification: Optional[str] = None  # tracked, untracked, agent_absent, probe_unknown
+    hook_binding: Optional[str] = None   # verified, inferred, unmatched
+    pane_probe: Optional[str] = None     # not_probed, verified_present, verified_absent, unknown
+    scheduler_identity: Optional[str] = None  # verified, unverified, ambiguous
+    # False for a row the display leaves out as it always did (a job its
+    # record already stands for); the inventory keeps it (sucoder.inventory).
+    shown: bool = True
 
     def age(self, now: float) -> Optional[float]:
         return None if self.at is None else max(0.0, now - self.at)
@@ -272,6 +296,8 @@ def parse_record(key: str, text: str, *, source: str = "local") -> Status:
     status.host = fields[2].strip() or None
     harness = fields[3].strip() if len(fields) > 3 else ""
     status.harness = harness if harness in (CLAUDE, CODEX) else CLAUDE
+    job = fields[4].strip() if len(fields) > 4 else ""
+    status.slurm_job_id = job if job.isascii() and job.isdigit() else None
     try:
         payload = json.loads(body) if body.strip() else {}
     except ValueError:
@@ -416,6 +442,7 @@ def _one_line(text: Optional[str], width: int) -> str:
 
 
 def render_table(statuses: Sequence[Status], now: float) -> str:
+    statuses = [s for s in statuses if s.shown]
     if not statuses:
         return "No attention records. Sessions report once launched with attention.hooks enabled."
     rows = [("STATE", "AGE", "MIRROR", "TARGET", "HOST", "DETAIL")]
@@ -434,7 +461,7 @@ def render_table(statuses: Sequence[Status], now: float) -> str:
 
 def render_tmux(statuses: Sequence[Status], now: float, *, max_names: int = 4) -> str:
     """One short line for a tmux ``status-right``: who is waiting, and counts."""
-    ordered = sort_statuses(statuses, now)
+    ordered = sort_statuses([s for s in statuses if s.shown], now)
     waiting = [s for s in ordered if s.state == "waiting"]
     working = sum(1 for s in ordered if s.state == "working")
     idle = sum(1 for s in ordered if s.state == "idle")
@@ -463,11 +490,14 @@ def synthesize_idle_waits(statuses: Iterable[Status], now: float,
     ``idle``, dated when the minute ran out -- the same request a Claude
     session would have raised, so ``notify_kinds`` and
     ``notify_after_minutes`` treat both alike.  Its ``(key, at)`` is stable
-    across passes, so it notifies once.
+    across passes, so it notifies once.  A record no running allocation
+    claims (row_kind unmatched_hook or history) is not promoted: its idle
+    may be weeks old (sucoder.inventory).
     """
     out = []
     for s in statuses:
         if (s.harness == CODEX and s.state == "idle" and s.event in ("Stop", "Interrupt")
+                and s.row_kind not in ("unmatched_hook", "history")
                 and s.at is not None and now - s.at >= after):
             s = Status(**{**s.as_dict(), "state": "waiting", "kind": "idle",
                           "at": s.at + after, "message": "Codex is waiting for your input"})
@@ -485,7 +515,7 @@ def due_notifications(statuses: Sequence[Status], notified: Set[Tuple[str, Optio
     """
     due = []
     for s in statuses:
-        if s.state != "waiting" or (s.key, s.at) in notified:
+        if not s.shown or s.state != "waiting" or (s.key, s.at) in notified:
             continue
         if (s.kind or "other") not in kinds:
             continue
@@ -499,16 +529,22 @@ def due_notifications(statuses: Sequence[Status], notified: Set[Tuple[str, Optio
 
 def waiting_requests(statuses: Iterable[Status]) -> Set[Tuple[str, Optional[float]]]:
     """The requests already pending, for a watcher's baseline."""
-    return {(s.key, s.at) for s in statuses if s.state == "waiting"}
+    return {(s.key, s.at) for s in statuses if s.shown and s.state == "waiting"}
 
 
-def cache_payload(statuses: Sequence[Status], *, errors: Sequence[str], now: Optional[float] = None) -> Dict[str, object]:
-    return {
+def cache_payload(statuses: Sequence[Status], *, errors: Sequence[str], now: Optional[float] = None,
+                  inventory: Optional[Dict[str, object]] = None) -> Dict[str, object]:
+    """The watcher's cache and ``--json``.  *inventory* is the cluster
+    capture's sessions view (sucoder.inventory); additive, so still version 1."""
+    payload = {
         "version": 1,
         "collected_at": time.time() if now is None else now,
         "errors": list(errors),
         "sessions": [s.as_dict() for s in statuses],
     }
+    if inventory is not None:
+        payload["inventory"] = inventory
+    return payload
 
 
 def statuses_from_cache(payload: Dict[str, object]) -> List[Status]:
@@ -535,7 +571,7 @@ def statuses_from_cache(payload: Dict[str, object]) -> List[Status]:
 UNTRACKED = "untracked"
 
 # Harness executables a launch can start (mirror the harness profiles).
-AGENT_COMMANDS = frozenset({"claude", "codex", "gemini", "aider", "opencode", "goose", "kimi"})
+AGENT_COMMANDS = frozenset({"claude", "codex", "agy", "gemini", "aider", "opencode", "goose", "kimi"})
 
 
 @dataclass(frozen=True)
@@ -555,6 +591,7 @@ class LiveSession:
     session_id: Optional[str] = None
     cwd: Optional[str] = None
     transcript_path: Optional[str] = None
+    started_at: Optional[int] = None  # observed process start, in the hook record's epoch seconds
 
 
 # The wrapped script of ``LocalExecutor.run_agent``:
@@ -668,6 +705,94 @@ def local_live_sessions(launches: Iterable[Tuple[str, str, Optional[str]]], *,
     return out
 
 
+_PROJECT_RUNNER = re.compile(r"codex-state-runner-([A-Za-z0-9][A-Za-z0-9._-]*_agent)-[0-9a-f]{16}\.py")
+
+
+def _managed_project(argv: Sequence[str], home: Path, agent_user: str) -> Optional[Path]:
+    """Bind a staged local runner to the same project identity the launcher used."""
+    from .codex_state import scope_id
+
+    if len(argv) < 5 or argv[2] != "--scope":
+        return None
+    script = Path(argv[1])
+    match = _PROJECT_RUNNER.fullmatch(script.name)
+    if not match or script.parent != home / ".cache" / "sucoder" or "--" not in argv:
+        return None
+    project = home / "projects" / match[1]
+    flags = argv[4:argv.index("--")]
+    if "--remote-helper" not in flags or argv[3] != scope_id("local", agent_user, str(project)):
+        return None
+    return project
+
+
+def _proc_clock(proc: Path) -> Optional[Tuple[int, int]]:
+    try:
+        with (proc / "stat").open() as handle:
+            boot = next(int(line.split()[1]) for line in handle if line.startswith("btime "))
+        hz = os.sysconf("SC_CLK_TCK")
+        return (boot, hz) if hz > 0 else None
+    except (OSError, ValueError, IndexError, StopIteration):
+        return None
+
+
+def scan_local_project_servers(*, agent_user: str, agent_uid: Optional[int], agent_home: str,
+                               host: str, proc_root: str = "/proc") -> List[LiveSession]:
+    """Observe live managed project servers from public process metadata only.
+
+    An exec-style project launch no longer has the legacy bash wrapper. Match
+    the same-owner native Unix-socket server and its staged runner ancestor.
+    Neither a running launcher alone nor a private socket/receipt is evidence
+    used here, and process liveness implies no particular conversation state.
+    """
+    if agent_uid is None:
+        return []
+    proc, home = Path(proc_root), Path(agent_home)
+    try:
+        children = list(proc.iterdir())
+    except OSError:
+        return []
+    clock = _proc_clock(proc)
+    table = {}
+    servers = []
+    for p in children:
+        try:
+            if not p.name.isdigit() or p.stat().st_uid != agent_uid:
+                continue
+            fields = (p / "stat").read_text().rsplit(")", 1)[1].split()
+            if fields[0] in {"Z", "X", "x"}:
+                continue
+            parent, start = int(fields[1]), int(fields[19])
+            with (p / "cmdline").open("rb") as handle:
+                argv = [os.fsdecode(arg) for arg in handle.read(1 << 20).split(b"\0") if arg]
+        except (OSError, ValueError, IndexError):
+            continue
+        if not argv:
+            continue
+        table[int(p.name)] = (parent, start, _managed_project(argv, home, agent_user))
+        if (os.path.basename(argv[0]) == CODEX and argv[1:3] == ["app-server", "--remote-control"]
+                and len(argv) >= 5 and argv[-2] == "--listen" and argv[-1].startswith("unix://")):
+            servers.append((parent, start))
+    observed = {}
+    for parent, server_start in sorted(servers, key=lambda item: item[1]):
+        child_start = server_start
+        # A stale/reused parent, wrong owner or unexpectedly deep lineage is
+        # inconclusive. First entry per project is the earliest current server.
+        for _ in range(16):
+            ancestor = table.get(parent)
+            if ancestor is None or ancestor[1] > child_start:
+                break
+            parent, child_start, project = ancestor
+            if project is not None:
+                observed.setdefault(project, server_start)
+                break
+    return [
+        LiveSession(mirror=p.name, targets=(None,), label=LOCAL_TARGET, host=host, cwd=str(p),
+                    detail="local Codex project server; attention state unknown",
+                    started_at=clock[0] + start // clock[1] if clock else None)
+        for p, start in sorted(observed.items())
+    ]
+
+
 LIVE_MARKER = "\x1fsucoder-live"
 LIVE_RC_MARKER = "\x1fsucoder-live-rc "
 
@@ -740,13 +865,15 @@ def live_from_tmux(text: str, *, target: str, host: str,
 
 def mark_untracked(statuses: Sequence[Status], live: Iterable[LiveSession]) -> List[Status]:
     """*statuses* plus an ``untracked`` status for each live session that
-    has no record, or only an ``ended`` one (which it then replaces)."""
+    has no record, or one that is ended or predates a known live server."""
     by_key = {s.key: s for s in statuses}
     drop: Set[str] = set()
     added: Dict[str, Status] = {}
     for ls in live:
         keys = [attention_key(ls.mirror, t) for t in ls.targets] or [attention_key(ls.mirror, ls.label)]
-        if any(k in by_key and by_key[k].state != "ended" for k in keys):
+        if any(k in by_key and by_key[k].state != "ended"
+               and (ls.started_at is None or by_key[k].at is None or by_key[k].at >= ls.started_at)
+               for k in keys):
             continue
         drop.update(k for k in keys if k in by_key)
         if len(ls.targets) == 1:

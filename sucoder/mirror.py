@@ -12,9 +12,8 @@ import secrets
 import shlex
 import shutil
 import subprocess
-import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Mapping, NamedTuple, NoReturn, Optional, Sequence, Tuple
 
@@ -26,6 +25,7 @@ from .agent_mode import (
     service_launch, service_marker,
 )
 from . import auth as auth_mod
+from . import child_python
 from .codex_state import (
     DRAIN_ACK as _STATE_DRAIN_ACK,
     DRAIN_EXITED_STATES as _STATE_DRAIN_EXITED_STATES,
@@ -2522,6 +2522,27 @@ class MirrorManager:
         except auth_mod.AuthError as exc:
             raise MirrorError(str(exc)) from exc
 
+    def _codex_auth_to_subscription(
+        self, launcher: AgentLauncher, agent_name: str, *, explicit: bool,
+    ) -> None:
+        """Restore the subscription login if an earlier launch left an API key.
+
+        An explicit ``--auth subscription`` that cannot be honored fails rather
+        than bill the key.  A configured mode (``subscription`` is the parsed
+        default of an ``auth.codex`` block) only warns, so an account that has
+        only ever used its own API key still launches.
+        """
+        cfg = self._launcher_auth_config(launcher, agent_name)
+        try:
+            auth_mod.codex_ensure_subscription(self.config, self.executor, cfg, self.logger)
+        except auth_mod.AuthError as exc:
+            if explicit:
+                raise MirrorError(str(exc)) from exc
+            self.logger.warning(
+                "codex is configured for subscription auth but will use the API "
+                "key in the agent's auth.json: %s", exc,
+            )
+
     def _codex_auth_base_url(
         self, launcher: AgentLauncher, agent_name: str, credential: str,
     ) -> Optional[str]:
@@ -2821,6 +2842,7 @@ class MirrorManager:
         batch job starts.
         """
         agent_cmd_str = f"{shlex.join(command)}; exec bash -l"
+        agent_cmd_str = agent_cmd_str.replace(_AGY_TRUST_SENTINEL, _AGY_TRUST_SHELL)
         launch = getattr(self, "_service_launch", None)
         if launch is not None:
             agent_cmd_str = service_marker(launch) + agent_cmd_str
@@ -3813,8 +3835,11 @@ class MirrorManager:
         codex_state_from: Optional[str] = None,
         codex_state_fresh: bool = False,
         codex_state_unattended: bool = False,
+        project_private_home: bool = False,
         replace_job: Optional[int] = None,
         detached: bool = False,
+        codex_state_require_run: Optional[str] = None,
+        claude_session_records: Optional[Tuple[str, str]] = None,
     ) -> int:
         """Launch the configured agent command within the mirror working tree.
 
@@ -3850,7 +3875,12 @@ class MirrorManager:
         successor is ready).  Without an attempt record the new job is
         recorded normally.  Only ``_launch_confined`` adopts by scheduler
         name, so the authorization has no effect on other paths.
+
+        ``claude_session_records`` is a local SuCoder project launch's
+        ``(record directory, project path)`` for a Claude session's private
+        record and inbound policy (issue 167; ``_with_claude_session_hooks``).
         """
+        self._claude_session_records = claude_session_records
         sync = self._launch_sync(ctx, sync, task_name)
         if self.executor.dry_run:
             self.logger.info("DRY-RUN: launch %s with sync=%s; no process started and remote state is unverified.",
@@ -3925,6 +3955,15 @@ class MirrorManager:
                 f"not {agent_name!r}."
             )
         self._auth_helper_path: Optional[str] = None
+        if (
+            auth_mode == "subscription"
+            and not project_private_home
+            and self._detected_agent_type == AgentType.CODEX
+            and not ctx.is_remote  # a remote target has its own CODEX_HOME
+        ):
+            self._codex_auth_to_subscription(
+                launcher, agent_name, explicit=auth_override is not None,
+            )
         if auth_mode == "apikey":
             if self._detected_agent_type == AgentType.CODEX:
                 if ctx.is_remote:
@@ -3952,7 +3991,10 @@ class MirrorManager:
                             "-c", config_override(f"model_providers.{provider}.name", "OpenAI (SuCoder)"),
                             "-c", config_override(f"model_providers.{provider}.base_url", base_url),
                             "-c", config_override(f"model_providers.{provider}.wire_api", "responses"),
-                            "-c", config_override(f"model_providers.{provider}.env_key", "OPENAI_API_KEY"),
+                            # Authenticate from auth.json, where the swap put the
+                            # key.  env_key would require OPENAI_API_KEY in the
+                            # environment, which SuCoder never sets.
+                            "-c", f"model_providers.{provider}.requires_openai_auth=true",
                             "-c", config_override("model_provider", provider),
                         ]
                         self.logger.info("Codex API-key auth using base_url %s.", base_url)
@@ -3970,6 +4012,7 @@ class MirrorManager:
             import uuid
             self._claude_session_id = str(uuid.uuid4())
             command = self._insert_after_executable(command, ["--session-id", self._claude_session_id])
+        operator_settings = any(t == "--settings" or t.startswith("--settings=") for t in command)
         command = self._with_attention_hooks(ctx, command)
         # When attention hooks are off, auth's apiKeyHelper has not been carried
         # into a --settings yet; add one.  When hooks are on, it was merged above.
@@ -3978,6 +4021,7 @@ class MirrorManager:
         ):
             merged = json.dumps({"apiKeyHelper": self._auth_helper_path}, separators=(",", ":"))
             command = self._insert_after_executable(command, ["--settings", merged])
+        command = self._with_claude_session_hooks(ctx, command, operator_settings)
         # Managed Codex state (docs/codex-local-state.org): decided here, applied
         # at two points below -- the sqlite_home placeholder at the argv stage,
         # before nvm/installer wrapping, and the staged runner outermost.
@@ -3985,6 +4029,14 @@ class MirrorManager:
             ctx, restore=codex_state_from, fresh=codex_state_fresh, unattended=codex_state_unattended,
             remote_control=remote_enabled or self._service_launch is not None,
         )
+        if project_private_home:
+            if state is None or not state.remote_control or ctx.is_remote:
+                raise MirrorError("A private project home requires a local managed Codex remote-control launch.")
+            state = replace(state, temporary_local_root=False)
+        if codex_state_require_run is not None:
+            if not project_private_home:
+                raise MirrorError("Reusing one recorded run requires a private project home.")
+            state = replace(state, require_run=codex_state_require_run)
         self._log_codex_state_placement(ctx, state)
         # What a renewal must know to replace this managed owner with its
         # own history: the command and model as this launch received them
@@ -4059,6 +4111,7 @@ class MirrorManager:
             command = self._apply_agent_flag_templates(
                 command, ctx, launcher, templates, model=model_for_flag,
             )
+            command = self._with_agy_workspace_trust(ctx, command, launch_cwd)
         # The runner's pre-launch thread/resume pass (issue 46) needs a bare
         # app-server on the same executable and placeholder, taken here before
         # later flags shift the placeholder and nvm wraps it like the command.
@@ -4147,6 +4200,7 @@ class MirrorManager:
                 selected_mode = remote_mode if remote_enabled and remote_mode is not None else "server"
                 command = build_remote_command(command, selected_mode,
                                                instructions=instructions,
+                                               project_client=project_private_home,
                                                legacy_service=self._service_launch is not None)
             except ValueError as exc:
                 raise MirrorError(str(exc)) from exc
@@ -4163,6 +4217,10 @@ class MirrorManager:
             # root at run time, substitutes the placeholder, verifies
             # placement, replicates rollouts and captures generations under
             # the durable root; it refuses rather than fall back.
+            remote_helper = self._stage_codex_remote_helper(ctx) if state.remote_control else None
+            project_login = None
+            if project_private_home and remote_helper:
+                project_login = self._wrap_with_nvm([self._target_python(ctx), remote_helper, "project-login", base_command[0]], launcher)
             command = _state_runner_command(
                 self._stage_codex_state_runner(ctx), state.scope, command,
                 durable_root=state.durable_root,
@@ -4171,9 +4229,11 @@ class MirrorManager:
                 restore=state.restore, fresh=state.fresh, unattended=state.unattended,
                 app_server=self._wrap_with_nvm(state_app_server, launcher) if state_app_server else None,
                 temporary_local_root=state.temporary_local_root,
-                remote_helper=self._stage_codex_remote_helper(ctx) if state.remote_control else None,
+                private_home=project_private_home,
+                remote_helper=remote_helper, project_login=project_login,
                 publish_run=state.remote_control,
                 python=self._target_python(ctx),
+                require_run=state.require_run,
             )
 
         # The Codex attention hooks' record key (not a secret): an argv
@@ -5680,6 +5740,10 @@ class MirrorManager:
 
     def _render_flag_template(self, template: str, **values: str) -> List[str]:
         try:
+            if "path" in values or "paths" in values:
+                # The shell-like syntax belongs to the template. A path
+                # supplied by the filesystem is already one literal value.
+                return [word.format(**values) for word in shlex.split(template)]
             rendered = template.format(**values)
         except KeyError as exc:
             self.logger.warning("Missing placeholder %s while rendering flag template %s", exc, template)
@@ -5687,6 +5751,39 @@ class MirrorManager:
         if not rendered.strip():
             return []
         return shlex.split(rendered)
+
+    def _with_agy_workspace_trust(
+        self, ctx: MirrorContext, command: List[str], launch_cwd: Path,
+    ) -> List[str]:
+        """Trust the launch directory for this agy session.
+
+        agy asks about every folder it has not seen, parents notwithstanding.
+        With ``--dangerously-skip-permissions`` the dialog protects nothing:
+        the prompt and its tool calls run while it is unanswered.
+        ``--settings`` answers it for this session and is never saved.  Skipped
+        without that flag, where the dialog may be a real gate, and when the
+        operator passes their own ``--settings``.
+
+        A remote launch directory can be a node-local clone whose path is only
+        known on the node, so the remote argv carries a sentinel that
+        ``_build_remote_agent_cmd_str`` turns into a shell expansion.
+        """
+        if self._detected_agent_type != AgentType.AGY:
+            return command
+        if "--dangerously-skip-permissions" not in command:
+            return command
+        if any(t in ("--settings", "-settings") or t.startswith(("--settings=", "-settings="))
+               for t in command):
+            self.logger.info("Command already passes --settings; not adding workspace trust.")
+            return command
+        if ctx.is_remote:
+            settings = _AGY_TRUST_SENTINEL
+        else:
+            # agy matches the logical path; the physical one covers a shell
+            # that resolved a symlink on the way.
+            paths = list(dict.fromkeys([str(launch_cwd), str(launch_cwd.resolve())]))
+            settings = json.dumps({"trustedWorkspaces": paths}, separators=(",", ":"))
+        return self._insert_after_executable(command, ["--settings", settings])
 
     def _with_attention_hooks(self, ctx: MirrorContext, command: List[str]) -> List[str]:
         """Add status-record hooks to a Claude or Codex launch when ``attention.hooks``.
@@ -5732,6 +5829,37 @@ class MirrorManager:
             return command
         self._attention_env_key = key
         return self._insert_after_executable(command, codex_overrides())
+
+    def _with_claude_session_hooks(self, ctx: MirrorContext, command: List[str],
+                                   operator_settings: bool) -> List[str]:
+        """Make a local SuCoder project launch of Claude reachable by the local message broker.
+
+        Issue 167: ``crossSessionInbound: accept`` and the SessionStart and
+        SessionEnd hooks that write and retire the session's private record
+        (``claude_sessions``) join the one ``--settings`` value SuCoder
+        already builds (attention hooks, apiKeyHelper), whether or not
+        attention hooks are on.  An operator's own ``--settings`` replaces
+        them all: that session has no record, and the broker reports it
+        absent for missing session hooks.
+        """
+        records = getattr(self, "_claude_session_records", None)
+        if records is None or ctx.is_remote or self._detected_agent_type != AgentType.CLAUDE:
+            return command
+        if operator_settings:
+            self.logger.warning(
+                "Command already passes --settings; the local message broker cannot reach this "
+                "Claude session (missing session hooks)."
+            )
+            return command
+        from .claude_sessions import merge_settings, settings as session_settings
+
+        extra = session_settings(*records)
+        for index, token in enumerate(command[:-1]):
+            if token == "--settings":
+                # Not the operator's (checked above): SuCoder's own JSON value.
+                merged = merge_settings(json.loads(command[index + 1]), extra)
+                return [*command[:index + 1], json.dumps(merged, separators=(",", ":")), *command[index + 2:]]
+        return self._insert_after_executable(command, ["--settings", json.dumps(extra, separators=(",", ":"))])
 
     @staticmethod
     def _insert_after_executable(command: Sequence[str], tokens: Sequence[str]) -> List[str]:
@@ -7605,10 +7733,13 @@ If you find issues, describe each one clearly with the filename and specific con
         The mirror belongs to the agent, so ``dream_memory`` runs through
         ``run_agent``; it never replaces anything it did not write.  Bounded
         and best-effort: any failure leaves the launch and the block intact.
+        ``child_python`` makes the child import this launcher's package: sudo
+        drops a source checkout's PYTHONPATH, and the agent may find another
+        copy or none.
         """
         try:
             result = self.executor.run_agent(
-                [sys.executable, "-m", "sucoder.dream_memory", "checkout", str(ctx.mirror_path), branch],
+                child_python.module_argv("sucoder.dream_memory", "checkout", str(ctx.mirror_path), branch),
                 check=False, cwd="/", timeout=15, show_progress=False,
             )
             lines = (result.stdout or "").strip().splitlines()
@@ -7685,7 +7816,7 @@ If you find issues, describe each one clearly with the filename and specific con
         if not command:
             return False
         executable = Path(command[0]).name
-        return executable in {"codex", "coder", "claude", "gemini"}
+        return executable in {"codex", "coder", "claude", "gemini", "agy"}
 
     @staticmethod
     def _default_skills_catalog_path() -> Optional[Path]:
@@ -7859,7 +7990,7 @@ If you find issues, describe each one clearly with the filename and specific con
             # on disk; otherwise it is prose ("- LSMS_Library: lives in ...").
             if bare and not any(
                 candidate.exists()
-                for candidate in (path, path.parent / f"{path.name}.org", path.parent / f"{path.name}.md")
+                for candidate in (path, path.parent / f"{path.stem}.org", path.parent / f"{path.stem}.md")
             ):
                 return
             normalized = (
@@ -8073,7 +8204,7 @@ If you find issues, describe each one clearly with the filename and specific con
             return f"codex read {display}"
         if agent_type == AgentType.CLAUDE:
             return f"Read tool: {display}"
-        if agent_type == AgentType.GEMINI:
+        if agent_type in (AgentType.GEMINI, AgentType.AGY):
             return f"read {display}"
         return f"load {display}"
 
@@ -8550,6 +8681,13 @@ def _claude_session_chosen(command: Sequence[str]) -> bool:
     return False
 
 
+# The argv stand-in for agy's workspace trust on a remote launch, and the
+# expansion the agent's own shell evaluates in the launch directory.  The
+# expansion holds no single quote, so it survives nvm's nested quoting.
+_AGY_TRUST_SENTINEL = "__SUCODER_AGY_TRUST_LAUNCH_DIRECTORY__"
+_AGY_TRUST_SHELL = r'''"{\"trustedWorkspaces\":[\"$PWD\",\"$(pwd -P)\"]}"'''
+
+
 def _detect_agent_type(command: Sequence[str]) -> AgentType:
     """Detect agent type from command executable."""
     if not command:
@@ -8561,6 +8699,8 @@ def _detect_agent_type(command: Sequence[str]) -> AgentType:
         return AgentType.CODEX
     if executable == "gemini":
         return AgentType.GEMINI
+    if executable == "agy":
+        return AgentType.AGY
     if executable == "aider":
         return AgentType.AIDER
     if executable == "opencode":

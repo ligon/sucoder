@@ -29,6 +29,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -475,6 +476,61 @@ def _run_status(local_root, scope, predicate, what, timeout=60):
             pass
         time.sleep(0.1)
     raise AssertionError(f"timed out waiting for {what}; last status: {last}")
+
+
+@pytest.mark.parametrize("run_pwd", [False, True], ids=["transcript", "sandboxed-pwd"])
+def test_private_home_restart(root, workspace, run_pwd):
+    """Two independent managed servers use one thread and one local home."""
+    if run_pwd:
+        probe = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--unshare-user", "--", "/bin/true"]
+        if not shutil.which("bwrap") or subprocess.run(probe, timeout=10).returncode:
+            pytest.skip("the operator shell must support one Bubblewrap namespace")
+
+    local = root / "local"
+    local.mkdir()
+    scope = "be" * 32
+    home = _AllocationHome(root, local)
+    prefix = [sys.executable, str(RUNNER), "--private-home", "--scope", scope,
+              "--durable-root", str(root / "durable"), "--"]
+    options = ["-c", config_override("sqlite_home", PLACEHOLDER),
+               "-c", 'sandbox_mode="workspace-write"', "-c", 'approval_policy="never"']
+    with FakeModel(reply_text="noted", exec_on="RUN_PWD" if run_pwd else None, exec_cmd="/bin/pwd") as model:
+        for launch in ("first", "second"):
+            with AppServer(home, model, workspace, prefix=prefix, extra_options=options, label=launch) as server:
+                if launch == "first":
+                    session = server.rpc("thread/start", {"cwd": str(workspace)})
+                    tid = session["thread"]["id"]
+                else:
+                    session = server.thread_resume(tid)
+                    assert session["thread"]["id"] == tid
+                    assert session["thread"]["path"] == str(rollout)
+                    assert len(session["thread"]["turns"]) == 1
+                assert session["sandbox"]["type"] == "workspaceWrite"
+                assert session["approvalPolicy"] == "never"
+                result = server.turn(tid, f"RUN_PWD {launch}")
+                assert result.ok, result.completed
+                requests = model.requests_since(result.requests_before)
+                if launch == "second":
+                    assert "RUN_PWD first" in model.user_texts(requests[0])
+                if run_pwd:
+                    # A resumed request may carry the first turn's successful
+                    # tool output. Inspect the reply to this turn's own call.
+                    assert len(requests) == 2
+                    call_id = f"call_{result.requests_before + 1}"
+                    outputs = [item["output"].splitlines() for item in requests[-1]["input"]
+                               if item.get("type") == "function_call_output" and item.get("call_id") == call_id]
+                    assert len(outputs) == 1 and "Process exited with code 0" in outputs[0] and str(workspace) in outputs[0], outputs
+                status, directory = _run_status(local, scope, lambda st: st["state"] == "placed", "placement")
+                assert status["mode"] == ("fresh" if launch == "first" else "reuse")
+                if launch == "first":
+                    rollout = rollout_of(directory / "home", tid)
+                assert thread_row(directory / "db", tid)["rollout_path"] == str(rollout)
+                assert server.stop().clean
+            status = json.loads((directory / "status.json").read_text())
+            assert status["last_generation"]["class"] == "sealed", status
+            replica = Path(status["durable"]) / "rollouts" / (tid + ".jsonl")
+            assert replica.read_bytes() == rollout.read_bytes()
+        assert not home.rollouts()
 
 
 @pytest.mark.skipif(not codex_available(need_bwrap=True), reason="needs codex and bwrap")

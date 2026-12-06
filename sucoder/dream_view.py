@@ -20,9 +20,21 @@ import time
 
 from .dream import DreamError, _chunks, _json, _object, _text, canonical, digest
 from . import dream_transcript
+from .messaging import begins_with_frame
 
 KIND = "claude-view"
-CONTRACT = "claude-view-v1"
+# Each version is frozen as issued so saved plans, receipts and evidence handles
+# replay byte for byte. Version 2 differs from 1 only for a zero tail (issue 119):
+# version 1's data[-0:] kept a tool call's whole input after its clipped head.
+# Version 3 records who wrote each block (origin) and redacts a block's whole body,
+# with the PATTERNS_V3 family below, before clipping it.
+CONTRACT_V1 = "claude-view-v1"
+CONTRACT_V2 = "claude-view-v2"
+CONTRACT_V3 = "claude-view-v3"
+CONTRACT_V4 = "claude-view-v4"  # Typed peer messages have agent origin.
+CONTRACT = CONTRACT_V4
+CONTRACTS = (CONTRACT_V1, CONTRACT_V2, CONTRACT_V3, CONTRACT_V4)
+LEGACY = (CONTRACT_V1, CONTRACT_V2)
 MAX_RAW_BYTES = 16 * 1024 * 1024
 TOOL_HEAD, TOOL_TAIL, CALL_LIMIT = 240, 120, 300
 REDACTED = "[REDACTED]"
@@ -48,13 +60,54 @@ EMAIL = re.compile(r"(?:(?<![A-Za-z0-9._%+\\-])|(?<=\\[nrt]))(?!git@)[A-Za-z0-9.
                    r"@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b")
 
 
-def redact(text):
+# Version 3 patterns. An alphanumeric lookbehind replaces \b, so a label or token
+# after an underscore is caught (GEMINI_API_KEY=...). A private key whose END line
+# lies outside the text is redacted to its end. A labelled value needs an explicit
+# = or :, and one that starts like a call or subscript ("secrets.token_hex(6)",
+# "os.environ[...]") is code, not a secret.
+_EDGE = r"(?<![A-Za-z0-9])"
+PATTERNS_V3 = [re.compile(p) for p in (
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)",
+    _EDGE + r"sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}",
+    _EDGE + r"[rsp]k_(?:live|test)_[A-Za-z0-9]{16,}",
+    _EDGE + r"gh[pousr]_[A-Za-z0-9]{30,}",
+    _EDGE + r"github_pat_[A-Za-z0-9_]{30,}",
+    _EDGE + r"glpat-[A-Za-z0-9_-]{20,}",
+    _EDGE + r"xox[abprs]-[A-Za-z0-9-]{10,}",
+    _EDGE + r"(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])",
+    _EDGE + r"AIza[0-9A-Za-z_-]{35}",
+    _EDGE + r"ya29\.[0-9A-Za-z_-]{20,}",
+    _EDGE + r"(?:hf|npm)_[A-Za-z0-9]{30,}",
+    r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
+    r"(?i)" + _EDGE + r"bearer\s+[A-Za-z0-9._~+/-]{16,}=*",
+)]
+_LABEL = (r"(?:api[_-]?key|access[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|"
+          r"secret[_-]?key|token|password|passwd|secret)")
+LABELLED_V3 = [re.compile(p) for p in (
+    r"(?i)" + _EDGE + r"((?:[A-Za-z0-9]+[_-])*" + _LABEL + r"(?:\\?[\"'])?\s*[=:]\s*(?:\\?[\"'])?)(?![A-Za-z_][\w.]*[(\[])([^\s\"'\\]{8,})",
+    r"(?i)(--(?:api[_-]?key|access[_-]?token|auth[_-]?token|token|password|passwd|secret)(?:=|\s+))([^\s\"']{8,})",
+    r"(?i)([?&](?:key|api[_-]?key|token|access[_-]?token|password|sig|signature)=)([^&\s\"'#]{8,})",
+)]
+USERINFO_V3 = re.compile(r"(?<=://)[^\s/:@]+:[^\s/@]+(?=@)")
+
+
+def redact(text, contract=CONTRACT_V1):
     count = 0
-    for pattern in PATTERNS:
-        text, n = pattern.subn(REDACTED, text)
+    if contract in LEGACY:
+        for pattern in PATTERNS:
+            text, n = pattern.subn(REDACTED, text)
+            count += n
+        text, n = LABELLED.subn(lambda m: m.group(1) + REDACTED, text)
         count += n
-    text, n = LABELLED.subn(lambda m: m.group(1) + REDACTED, text)
-    count += n
+    else:
+        for pattern in PATTERNS_V3:
+            text, n = pattern.subn(REDACTED, text)
+            count += n
+        for pattern in LABELLED_V3:
+            text, n = pattern.subn(lambda m: m.group(1) + REDACTED, text)
+            count += n
+        text, n = USERINFO_V3.subn(REDACTED, text)
+        count += n
     text, n = EMAIL.subn(REDACTED, text)
     return text, count + n
 
@@ -100,16 +153,102 @@ def _content_text(content):
     return json.dumps(content, sort_keys=True, ensure_ascii=False)
 
 
-def _clip(text, head, tail):
+def _clip(text, head, tail, contract=CONTRACT_V1):
     data = text.encode()
     if len(data) <= head + tail + 64:
         return text
     first = data[:head].decode("utf-8", errors="ignore")
-    last = data[-tail:].decode("utf-8", errors="ignore")
+    # Version 1 keeps data[-0:], the whole body, for a zero tail; later versions keep no tail.
+    last = data[-tail:].decode("utf-8", errors="ignore") if tail or contract == CONTRACT_V1 else ""
     return first + "\n[... " + str(len(data) - len(first.encode()) - len(last.encode())) + " bytes omitted ...]\n" + last
 
 
-def _blocks(entry, offset):
+def _contract(contract):
+    if contract not in CONTRACTS:
+        raise DreamError("Unknown session rendering contract", 3)
+    return contract
+
+
+def _blocks(entry, offset, contract=CONTRACT_V1):
+    return _blocks_v1(entry, offset, contract) if contract in LEGACY else _blocks_v3(entry, offset, contract)
+
+
+# Claude Code appends these to user turns; their text is the harness's, not the human's.
+REMINDER = re.compile(r"<system-reminder>[\s\S]*?(?:</system-reminder>|\Z)")
+COMMAND_PREFIXES = ("<command-name>", "<command-message>", "<command-args>", "<local-command-stdout>",
+                    "<local-command-stderr>", "<local-command-caveat>", "<bash-input>", "<bash-stdout>",
+                    "<bash-stderr>", "<user-prompt-submit-hook>")
+
+
+def _user_origin(entry, text):
+    """Who wrote a user-turn text in version 3, from the transcript's own record fields.
+
+    Claude Code marks typed messages origin={"kind": "human"} and its own injections
+    with another kind; meta records and command echoes carry none. A record without
+    an origin is unattributed, never human.
+    """
+    if entry.get("isMeta"):
+        return "harness", "meta"
+    origin = entry.get("origin")
+    if isinstance(origin, dict) and isinstance(origin.get("kind"), str):
+        if origin["kind"] == "human":
+            return "human", ""
+        return "harness", re.sub(r"[^a-z0-9-]", "", origin["kind"].lower())[:40] or "other"
+    if text.lstrip().startswith(COMMAND_PREFIXES):
+        return "harness", "command"
+    return "unattributed", ""
+
+
+def _blocks_v3(entry, offset, contract=CONTRACT_V3):
+    """Origin and redaction for v3 and v4, including relay attribution in v4."""
+    events, provenance = dream_transcript._claude(entry)
+    sidechain = bool(provenance.get("sidechain"))
+    side = "SIDECHAIN " if sidechain else ""
+    for event, payload in events:
+        pieces = []  # (label, role, origin, text, clip)
+        if event == "message" and isinstance(payload, dict):
+            role = payload.get("role")
+            text = payload.get("text") if isinstance(payload.get("text"), str) else ""
+            if role != "user":
+                pieces.append(("AGENT", role, "agent", text, None))
+            else:
+                origin, kind = _user_origin(entry, text)
+                if origin == "harness":
+                    pieces.append(("HARNESS " + kind, role, "harness", text, None))
+                else:
+                    label = "USER" if origin == "human" else "USER (origin not recorded)"
+                    if contract == CONTRACT_V4 and begins_with_frame(text):
+                        origin, label = "agent", "AGENT (sucoder relay)"
+                    at = 0
+                    for match in REMINDER.finditer(text):
+                        pieces.append((label, role, origin, text[at:match.start()], None))
+                        pieces.append(("HARNESS system-reminder", role, "harness", match.group(0),
+                                       (TOOL_HEAD * 4, TOOL_TAIL * 4)))
+                        at = match.end()
+                    pieces.append((label, role, origin, text[at:], None))
+        elif event == "summary":
+            text = _content_text(payload.get("text") or payload.get("summary") or payload.get("content") or "")
+            pieces.append(("SUMMARY (compaction; not evidence of delivery)", "summary", "summary", text,
+                           (TOOL_HEAD * 4, TOOL_TAIL * 4)))
+        elif event == "tool_call":
+            pieces.append(("TOOL CALL " + str(payload.get("name", "?")), "tool", "tool",
+                           json.dumps(payload.get("input"), sort_keys=True, ensure_ascii=False), (CALL_LIMIT, 0)))
+        elif event == "tool_result":
+            pieces.append(("TOOL RESULT" + (" (error)" if payload.get("is_error") else ""), "tool", "tool",
+                           _content_text(payload.get("content")), (TOOL_HEAD, TOOL_TAIL)))
+        else:
+            continue  # Thinking, metadata and unknown records carry no conversation text.
+        for label, role, origin, text, clip in pieces:
+            body, redactions = redact(text, contract)
+            if clip is not None:
+                body = _clip(body, clip[0], clip[1], contract)
+            if body.strip():
+                yield dict(offset=offset, label=side + label, role=role, sidechain=sidechain,
+                           summary=bool(provenance.get("summary")) or event == "summary", origin=origin,
+                           body=body.strip("\n"), redactions=redactions)
+
+
+def _blocks_v1(entry, offset, contract):
     events, provenance = dream_transcript._claude(entry)
     side = "SIDECHAIN " if provenance.get("sidechain") else ""
     for event, payload in events:
@@ -120,14 +259,14 @@ def _blocks(entry, offset):
         elif event == "summary":
             role, label = "summary", "SUMMARY (compaction; not evidence of delivery)"
             body = _content_text(payload.get("text") or payload.get("summary") or payload.get("content") or "")
-            body = _clip(body, TOOL_HEAD * 4, TOOL_TAIL * 4)
+            body = _clip(body, TOOL_HEAD * 4, TOOL_TAIL * 4, contract)
         elif event == "tool_call":
             role, label = "tool", "TOOL CALL " + str(payload.get("name", "?"))
-            body = _clip(json.dumps(payload.get("input"), sort_keys=True, ensure_ascii=False), CALL_LIMIT, 0)
+            body = _clip(json.dumps(payload.get("input"), sort_keys=True, ensure_ascii=False), CALL_LIMIT, 0, contract)
         elif event == "tool_result":
             role = "tool"
             label = "TOOL RESULT" + (" (error)" if payload.get("is_error") else "")
-            body = _clip(_content_text(payload.get("content")), TOOL_HEAD, TOOL_TAIL)
+            body = _clip(_content_text(payload.get("content")), TOOL_HEAD, TOOL_TAIL, contract)
         else:
             continue  # Thinking, metadata and unknown records carry no conversation text.
         if body.strip():
@@ -135,8 +274,12 @@ def _blocks(entry, offset):
                        summary=bool(provenance.get("summary")) or event == "summary", body=body.strip("\n"))
 
 
-def render(raw, thread_id, byte_start):
-    """Deterministic text and map for a complete-line raw window."""
+def render(raw, thread_id, byte_start, contract=CONTRACT_V1, *, binding=None):
+    """Deterministic text and map for a complete-line raw window under one rendering contract."""
+    from . import dream_codex_view
+    if contract == dream_codex_view.CONTRACT:
+        return dream_codex_view.render(raw, thread_id, byte_start, binding)
+    _contract(contract)
     if not raw or not raw.endswith(b"\n"):
         raise DreamError("Rendering requires a nonempty complete-line window")
     blocks, identities, dropped, offset = [], set(), 0, byte_start
@@ -144,7 +287,7 @@ def render(raw, thread_id, byte_start):
         entry = _json(line)
         if not isinstance(entry, dict):
             raise DreamError("Transcript record must be a JSON object")
-        found = list(_blocks(entry, offset))
+        found = list(_blocks(entry, offset, contract))
         if entry.get("sessionId") is not None:
             identities.add(entry["sessionId"])
         dropped += not found
@@ -152,30 +295,39 @@ def render(raw, thread_id, byte_start):
         offset += len(line)
     if identities != {thread_id}:
         raise DreamError("Session window identity is missing, ambiguous or differs from thread_id", 3)
-    head = ("SESSION " + thread_id + " raw bytes " + str(byte_start) + "-" + str(byte_start + len(raw)) +
+    return _format_window(blocks, dropped, thread_id, byte_start, offset, contract)
+
+
+def _format_window(blocks, dropped, thread_id, byte_start, byte_end, contract):
+    head = ("SESSION " + thread_id + " raw bytes " + str(byte_start) + "-" + str(byte_end) +
             "; " + str(dropped) + " records without conversation text omitted\n\n")
     parts, mapping, redactions, position = [head], [], 0, len(head.encode())
     for block in blocks:
-        body, n = redact(block["body"])
+        # Versions 1 and 2 redact the clipped body; version 3 blocks arrive redacted before clipping.
+        body, n = redact(block["body"]) if contract in LEGACY else (block["body"], block["redactions"])
         redactions += n
         text = "[@" + str(block["offset"]) + "] " + block["label"] + "\n" + body + "\n\n"
         size = len(text.encode())
         mapping.append(dict(start=position, end=position + size, offset=block["offset"], role=block["role"],
                             sidechain=block["sidechain"], summary=block["summary"]))
+        if contract not in LEGACY:
+            mapping[-1]["origin"] = block["origin"]
         parts.append(text)
         position += size
-    return "".join(parts), dict(contract=CONTRACT, blocks=mapping, dropped_records=dropped, redactions=redactions)
+    return "".join(parts), dict(contract=contract, blocks=mapping, dropped_records=dropped, redactions=redactions)
 
 
 def admit(unit, repository, identity, limits, deadline):
     locator = unit["locator"]
+    # A request without a rendering contract is version 1, so saved requests rebuild unchanged.
+    contract = _contract(unit.get("render_contract", CONTRACT_V1))
     if "processing" in unit:
         from . import dream_isolate
-        value = dream_isolate.run(lambda: _processed(locator, deadline), deadline, unit["processing"])
+        value = dream_isolate.run(lambda: _processed(locator, deadline, contract), deadline, unit["processing"])
         text, mapping, raw_digest = value["text"], value["mapping"], value["raw_sha256"]
     else:
         raw = read_range(locator, deadline)
-        text, mapping = render(raw, locator["thread_id"], locator["byte_start"])
+        text, mapping = render(raw, locator["thread_id"], locator["byte_start"], contract)
         raw_digest = digest(raw)
     if "expected_raw_sha256" in unit and unit["expected_raw_sha256"] != raw_digest:
         raise DreamError("Session window bytes differ from the frozen discovery selection", 3)
@@ -187,7 +339,7 @@ def admit(unit, repository, identity, limits, deadline):
                 repository=repository, repository_uuid=identity["repository_uuid"],
                 path=locator["path"], thread_id=locator["thread_id"],
                 raw=dict(byte_start=locator["byte_start"], byte_end=locator["byte_end"], sha256=raw_digest),
-                render=dict(contract=CONTRACT, sha256=digest(canonical(mapping)), blocks=len(mapping["blocks"]),
+                render=dict(contract=contract, sha256=digest(canonical(mapping)), blocks=len(mapping["blocks"]),
                             dropped_records=mapping["dropped_records"], redactions=mapping["redactions"]),
                 byte_start=0, byte_end=len(data), bytes=len(data), sha256=digest(data),
                 chunks=_chunks(data, 0, limits.chunk_bytes,
@@ -197,10 +349,10 @@ def admit(unit, repository, identity, limits, deadline):
     return result
 
 
-def _processed(locator, deadline):
+def _processed(locator, deadline, contract=CONTRACT_V1):
     """Run only inside a bounded worker for explicitly versioned units."""
     raw = read_range(locator, deadline)
-    text, mapping = render(raw, locator["thread_id"], locator["byte_start"])
+    text, mapping = render(raw, locator["thread_id"], locator["byte_start"], contract)
     return dict(text=text, mapping=mapping, raw_sha256=digest(raw))
 
 
@@ -211,14 +363,17 @@ def request_unit(unit):
     if "processing" in unit:
         result["processing"] = unit["processing"]
         result["expected_raw_sha256"] = unit["raw"]["sha256"]
+    if unit["render"]["contract"] != CONTRACT_V1:
+        result["render_contract"] = unit["render"]["contract"]
     return result
 
 
 def snapshot(unit, deadline):
-    """Re-read and re-render a frozen window; both digests must reproduce."""
+    """Re-read and re-render a frozen window under its own contract; both digests must reproduce."""
+    contract = _contract(unit["render"]["contract"])
     if "processing" in unit:
         from . import dream_isolate
-        value = dream_isolate.run(lambda: _processed(request_unit(unit)["locator"], deadline),
+        value = dream_isolate.run(lambda: _processed(request_unit(unit)["locator"], deadline, contract),
                                   deadline, unit["processing"])
         if value["raw_sha256"] != unit["raw"]["sha256"]:
             raise DreamError("Session window bytes differ from the frozen selection", 3)
@@ -228,7 +383,7 @@ def snapshot(unit, deadline):
     raw = read_range(request_unit(unit)["locator"], deadline)
     if digest(raw) != unit["raw"]["sha256"]:
         raise DreamError("Session window bytes differ from the frozen selection", 3)
-    text, mapping = render(raw, unit["thread_id"], unit["raw"]["byte_start"])
+    text, mapping = render(raw, unit["thread_id"], unit["raw"]["byte_start"], contract)
     if digest(canonical(mapping)) != unit["render"]["sha256"]:
         raise DreamError("Session window rendering differs from the frozen plan", 3)
     return text.encode(), mapping
@@ -243,7 +398,7 @@ def shape(unit, limits):
         dream_isolate.validate(unit["processing"])
     _object(unit["raw"], ("byte_start", "byte_end", "sha256"))
     _object(unit["render"], ("contract", "sha256", "blocks", "dropped_records", "redactions"))
-    if (type(unit["shareable"]) is not bool or unit["byte_start"] != 0 or unit["render"]["contract"] != CONTRACT or
+    if (type(unit["shareable"]) is not bool or unit["byte_start"] != 0 or unit["render"]["contract"] not in CONTRACTS or
             type(unit["bytes"]) is not int or not 0 < unit["byte_end"] == unit["bytes"] <= limits.max_source_bytes or
             not isinstance(unit["chunks"], list) or not unit["chunks"]):
         raise DreamError("Invalid frozen session window")
@@ -252,7 +407,9 @@ def shape(unit, limits):
 def user_quote(mapping, citation):
     """True when a citation lies inside one main-thread user block (editor attribution)."""
     for block in mapping["blocks"]:
+        # Version 3 maps record an origin; only human text counts. Earlier maps have none.
         if (block["start"] <= citation["byte_start"] < citation["byte_end"] <= block["end"] and
-                block["role"] == "user" and not block["sidechain"] and not block["summary"]):
+                block["role"] == "user" and block.get("origin", "human") == "human" and
+                not block["sidechain"] and not block["summary"]):
             return True
     return False

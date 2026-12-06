@@ -19,12 +19,16 @@ import yaml
 from .tool_preflight import DEFAULT_TOOL_FLOORS, parse_version
 
 
+CODEX_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
+
+
 class AgentType(Enum):
     """Known agent CLI types for profile-based flag selection."""
 
     CLAUDE = auto()
     CODEX = auto()
     GEMINI = auto()
+    AGY = auto()  # Antigravity CLI, Google's successor to the Gemini CLI
     AIDER = auto()
     OPENCODE = auto()
     GOOSE = auto()
@@ -337,6 +341,17 @@ AGENT_PROFILES: Dict[AgentType, AgentFlagTemplates] = {
         mcp_config=None,
         model="--model {model}",
     ),
+    # Antigravity CLI.  Shares ``--prompt-interactive`` and ``--model`` with
+    # the Gemini CLI it succeeds, but rejects ``--yolo`` and
+    # ``--include-directories`` as undefined flags.
+    AgentType.AGY: AgentFlagTemplates(
+        yolo="--dangerously-skip-permissions",
+        writable_dir="--add-dir {path}",
+        system_prompt="--prompt-interactive",
+        skills=None,
+        mcp_config=None,  # agy reads its own mcp_config.json
+        model="--model {model}",
+    ),
     AgentType.AIDER: AgentFlagTemplates(
         yolo="--yes-always",
         writable_dir=None,
@@ -391,6 +406,9 @@ HARNESS_CAPABILITIES: Dict[AgentType, HarnessCapabilities] = {
     AgentType.GEMINI: HarnessCapabilities(
         "yes", "yes", "yes", "yes", "yes", "Gemini", "yolo",
     ),
+    AgentType.AGY: HarnessCapabilities(
+        "yes", "yes", "yes", "yes", "yes", "Google", "bypass",
+    ),
     AgentType.AIDER: HarnessCapabilities(
         "suggest", "edit", "no", "no", "no", "multi", "explicit",
     ),
@@ -415,6 +433,7 @@ DEFAULT_LAUNCH_MODES: Dict[AgentType, Literal["subprocess", "exec"]] = {
     AgentType.CLAUDE: "subprocess",   # Works fine with subprocess
     AgentType.CODEX: "subprocess",    # Works fine with subprocess
     AgentType.GEMINI: "exec",         # Needs TTY passthrough
+    AgentType.AGY: "exec",            # Needs TTY passthrough
     AgentType.AIDER: "subprocess",
     AgentType.OPENCODE: "subprocess",
     AgentType.GOOSE: "subprocess",
@@ -451,6 +470,11 @@ class DreamSettings:
     checkout: bool = True
     session_quiet_minutes: int = 30
     prompt_layout: str = "legacy"
+    # Session reader jobs (docs/dream/session-reader.org): the per-call cap on rendered
+    # session bytes, and session ids or id prefixes that are never read.
+    reader_chunk_bytes: int = 131072
+    reader_exclude_sessions: List[str] = field(default_factory=list)
+    reader_effort: Optional[str] = None
 
 
 @dataclass
@@ -685,7 +709,12 @@ def _detect_git_toplevel() -> Path:
     return Path(result.stdout.strip())
 
 
-KNOWN_AGENTS = ["claude", "codex", "gemini", "aider", "opencode", "goose", "kimi"]
+KNOWN_AGENTS = ["claude", "codex", "agy", "gemini", "aider", "opencode", "goose", "kimi"]
+
+# Superseded harnesses that auto-detection skips when their successor is also
+# installed.  Explicit selection (--harness, $SUCODER_AGENT, the preference
+# file, configuration) is unaffected.
+SUPERSEDED_AGENTS = {"gemini": "agy"}
 AGENT_PREFERENCE_FILE = Path("~/.sucoder/agent")
 
 
@@ -721,6 +750,7 @@ def detect_agent_command() -> List[str]:
 
     # 3. Auto-detect from PATH
     found = [name for name in KNOWN_AGENTS if shutil.which(name)]
+    found = [name for name in found if SUPERSEDED_AGENTS.get(name) not in found]
 
     if len(found) == 1:
         return _default_agent_command(found[0])
@@ -916,8 +946,20 @@ def _parse_dream(
             raise ConfigError(f"`{label}.{flag}` must be true or false.")
     if type(values["inject_bytes"]) is not int or not 1 <= values["inject_bytes"] <= 16384:
         raise ConfigError(f"`{label}.inject_bytes` must be an integer from 1 to 16384.")
+    if type(values["reader_chunk_bytes"]) is not int or not 1024 <= values["reader_chunk_bytes"] <= 1048576:
+        raise ConfigError(f"`{label}.reader_chunk_bytes` must be an integer from 1024 to 1048576.")
+    excluded = values["reader_exclude_sessions"]
+    if (not isinstance(excluded, (list, tuple)) or
+            any(not isinstance(entry, str) or not re.fullmatch(r"[0-9a-f]{8}[0-9a-f-]{0,28}", entry) for entry in excluded)):
+        raise ConfigError(f"`{label}.reader_exclude_sessions` must be a list of quoted session ids or id prefixes "
+                          "of at least eight lowercase hexadecimal characters.")
+    # A list, not a tuple: exploratory jobs freeze these settings as JSON and compare them on resume.
+    values["reader_exclude_sessions"] = list(excluded)
+    if values["reader_effort"] is not None and values["reader_effort"] not in CODEX_EFFORTS:
+        raise ConfigError(f"`{label}.reader_effort` must be one of {', '.join(CODEX_EFFORTS)}, or null.")
     for key in fields:
-        if key in ("harness", "model", "memory_branch", "inject", "checkout", "prompt_layout"):
+        if key in ("harness", "model", "memory_branch", "inject", "checkout", "prompt_layout",
+                   "reader_exclude_sessions", "reader_effort"):
             continue
         if key == "max_discovery_calls" and values[key] is None:
             continue

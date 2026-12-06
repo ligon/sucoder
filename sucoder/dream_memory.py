@@ -18,7 +18,7 @@ import subprocess
 import sys
 import tempfile
 
-from .dream import DreamError, MAX_TREE_BYTES
+from .dream import DreamError, MAX_TREE_BYTES, _json
 
 PREFIX = ".sucoder/wiki/"
 # S5: a read-only copy of the branch's wiki inside a checkout, where the pages'
@@ -58,6 +58,60 @@ def tip(source, ref):
         raise DreamError("Memory branch must not be a symbolic ref", 3)
     value = source.git("rev-parse", "--verify", "--quiet", "--end-of-options", ref + "^{commit}", missing=True)
     return value.decode().strip() if value else None
+
+
+class OrganizerMemory(DreamError):
+    """The legacy dream writer cannot publish on this memory branch."""
+
+
+def organizer_receipts(source, commit):
+    """Find organizer receipts at one commit, independently of their verdicts."""
+    from . import dream_organizer
+    rows = source.git("ls-tree", "-z", commit, "--", PREFIX + "receipts/")
+    files = []
+    for row in filter(None, rows.split(b"\0")):
+        meta, name = row.split(b"\t", 1)
+        mode, kind, oid = meta.split()
+        path = os.fsdecode(name)
+        if kind == b"blob" and mode in (b"100644", b"100755") and dream_organizer.RECEIPT.fullmatch(path):
+            files.append((path, oid.decode("ascii")))
+    if len(files) > dream_organizer.MAX_RECEIPTS:
+        raise OrganizerMemory(f"Memory exceeds the limit of {dream_organizer.MAX_RECEIPTS} receipts; "
+                              "use sucoder dream organize", 3)
+    matches = []
+    for path, oid in files:
+        try:
+            receipt = _json(source.blob(oid, dream_organizer.MAX_RECEIPT_BYTES))
+        except (DreamError, OSError):
+            continue
+        contract = receipt.get("contract") if isinstance(receipt, dict) else None
+        if isinstance(contract, str) and contract.startswith("wiki-organizer-"):
+            matches.append(path)
+    return matches
+
+
+def check_dream_writer(source, commit):
+    receipts = organizer_receipts(source, commit) if commit else []
+    if receipts:
+        count = len(receipts)
+        raise OrganizerMemory(f"Memory holds {count} organizer receipt{'s' if count != 1 else ''}; "
+                              "use sucoder dream organize", 3)
+
+
+def check_dream_ref(source, ref, *, base=None, seed=None, origin=None):
+    """Check both destinations and the frozen base, or the wiki a first run would seed."""
+    current = tip(source, ref)
+    check_dream_writer(source, current)
+    remote = None
+    if origin is not None:
+        from . import dream_local
+        durable = dream_local.durable_source(source, origin)
+        remote = tip(durable, ref)
+        check_dream_writer(durable, remote)
+    if base and base != current:
+        check_dream_writer(source, base)
+    if seed and current is None and remote is None:
+        check_dream_writer(source, seed)
 
 
 def ensure(source, ref, seed_commit, directory, deadline):
@@ -161,14 +215,44 @@ def _owned_copy(path):
     return value if isinstance(value, dict) and value.get("contract") == COPY_CONTRACT else None
 
 
+def _matches(destination, files):
+    """True when the copy holds exactly ``files`` as plain files, besides its marker.
+
+    The marker lives in the same directory as the pages, so it cannot vouch for
+    them: a copy is current only when its bytes are the memory branch's bytes.
+    """
+    expected = dict(files)
+    seen = set()
+    try:
+        for root, dirs, names in os.walk(destination):
+            base = Path(root)
+            if any((base / name).is_symlink() for name in dirs):
+                return False
+            for name in names:
+                path = base / name
+                relative = path.relative_to(destination).as_posix()
+                if relative == MARKER:
+                    continue
+                data = expected.get(relative)
+                if (path.is_symlink() or not path.is_file() or data is None or
+                        path.stat().st_size != len(data) or path.read_bytes() != data):
+                    return False
+                seen.add(relative)
+    except OSError:
+        return False
+    return seen == set(expected)
+
+
 def materialize(checkout, branch, *, timeout=10):
     """Copy the memory branch's wiki into ``checkout``/.sucoder/wiki, read-only (S5).
 
     Pages link into the project relative to that directory, so the copy is
     where their links resolve. Only a directory carrying this module's marker
     is ever replaced; a checkout that tracks files there (legacy candidate
-    mode) or holds anything else there is left alone. Returns a state dict:
-    written, current, absent, tracked, unmanaged or busy.
+    mode) or holds anything else there is left alone. A copy at the right
+    commit whose files no longer match the branch is rewritten and reported as
+    written with ``repaired``. Returns a state dict: written, current, absent,
+    tracked, unmanaged or busy.
     """
     checkout = Path(checkout)
     ref = branch_ref(branch)
@@ -199,9 +283,10 @@ def materialize(checkout, branch, *, timeout=10):
         if present and marker is None:
             return dict(result, state="unmanaged", reason=str(destination) + " was not written by sucoder")
         _exclude(checkout, timeout)
-        if marker is not None and marker.get("ref") == ref and marker.get("commit") == commit:
-            return dict(result, state="current")
         files = _entries(checkout, commit, timeout)
+        repaired = marker is not None and marker.get("ref") == ref and marker.get("commit") == commit
+        if repaired and _matches(destination, files):
+            return dict(result, state="current")
         mask = os.umask(0)
         os.umask(mask)
         staging = Path(tempfile.mkdtemp(prefix=".wiki-", dir=parent))
@@ -230,7 +315,7 @@ def materialize(checkout, branch, *, timeout=10):
         finally:
             if staging.exists():
                 shutil.rmtree(staging, ignore_errors=True)
-        return dict(result, state="written", files=len(files))
+        return dict(result, state="written", files=len(files), **(dict(repaired=True) if repaired else {}))
     finally:
         os.close(lock)
 

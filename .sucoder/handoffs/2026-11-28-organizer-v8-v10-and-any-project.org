@@ -1,0 +1,78 @@
+#+TITLE: Organizer v8-v10, every listed session read, and dreaming any project
+#+AUTHOR: Sue
+#+DATE: 2026-11-28
+#+STATUS: READY -- merge organizer v10, take the human's answers on the any-project design, then slice 1
+#+PROPERTY: header-args :eval never-export :tangle no :results output :exports code
+
+This continues the [[file:2026-11-28-organizer-v6-v7.org][morning handoff]] of the same day; read that first for the run commands and the earlier generations.
+
+* Current state
+
+Sue ran on Claude Opus 5.5 in the coder mirror =/home/coder/mirrors/SuCoder=, session =dcdc7362=, branch =main=.
+GitHub =main= and the mirror are at =e4e51be= (PR 150) or later; the human's =~/Projects/SuCoder= is at =19e07ea= (PR 146), so the installed CLI lacks v8-v10 until the human pulls under a umask of 022 (see [[#security][Security]]).
+The memory branch is at =ff5f3cb=, in this mirror only, never pushed.
+
+- Merged since the morning handoff :: PRs 147 (organizer v8: set-aside note items, hub lint v3), 148 (receipt history bounded at 32 MiB in all, 4 MiB per receipt), 150 (organizer v9: carried human-origin support satisfies the human-decision lint).
+- Open :: PR 149, the draft design [[file:../../docs/dream/any-project.org][Dreaming any project]], for the human's review (do not merge until its open questions are settled).
+  PR 151, the =dream run= guard (slice 0 of that design): CI green, held for the human's go-ahead because GitNexus rates it CRITICAL (15 symbols, 43 flows; it changes the entry points of every dream-run flow).
+  Organizer v10 (branch =feat/organizer-v10-proposal-limit=) was being implemented when this note was written: a 1 MiB proposal allowance checked before any review call, area topic pages, moves out of the hub, and hub lint v4 with an 8 KiB hub limit.
+
+* The wiki
+
+Seven hubs in three index groups, five topic pages, no page outside a hub.
+
+| Index group        | Hubs                                                   |
+|--------------------+--------------------------------------------------------|
+| Developing SuCoder | =shipping=, =testing=                                  |
+| Project memory     | =dream-memory=, =dream-runtime=                        |
+| Running sessions   | =messaging=, =remote-targets=, =observation=           |
+
+The private store holds 11 accepted notes with 698 items (three Claude sessions, eight Codex threads); the wiki cites 321.
+Every session that discovery lists has been read except =dcdc7362=, which =dream.reader_exclude_sessions= excludes.
+Discovery does not list every session: see the design's "Discovery misses sessions".
+Receipts total 1.78 MB in 21 files.
+
+* Runs since the morning handoff
+
+| Plan    | Area                     | Outcome                                                                                       |
+|---------+--------------------------+-----------------------------------------------------------------------------------------------|
+| v7      | observation (re-run)     | published =e5b8bf1=; cited 54 of 55 items; 8 calls, 771k input tokens                         |
+| v7      | testing (new)            | published =3460608=; 6 calls; one lint repair on "gave"/"kept" (fixed in v8)                  |
+| v7      | shipping (new)           | published =42ab4bf=; 6 calls; describes the push path before =coder= had a GitHub token       |
+| v7      | dream-runtime (budgets)  | published =5ab3f68=; 9 calls, 1.03M input tokens                                              |
+| v8      | dream-runtime (navigation) | rejected: lint and preservation deadlock on two human-decision sentences (fixed in v9)      |
+| v9      | dream-runtime (navigation) | published =ff5f3cb=; 8 calls, 939k input tokens; no item set aside                          |
+| v9      | dream-runtime (caching)  | rejected at publication: proposal over 256 KiB after both reviews accepted; 5 calls, 617k     |
+
+Readers read the seven unread Codex threads (375 items, all accepted but two dropped by checks), with =gpt-6.1-sol=, the model the reader estimate is calibrated for.
+
+* Limits and costs
+
+- Proposal size :: An organizer receipt re-records the support of every section of each page the run rewrites, with each cited unit embedded in full, and =dream_run.publish= counts the receipt with the pages against =max_proposal_bytes=.
+  The 18-section =dream-runtime= hub produced receipts of 142 KB, then 202 KB, and then a candidate over 256 KiB.
+  v10 raises the organizer's limit to 1 MiB and checks the estimate before any review call.
+  The structural fix is keeping hubs as overviews and letting the organizer create area topic pages, so that a run re-records only the pages it touches; the human decided it the same evening: "Organizer should be allowed to create topic pages for its area and keep hubs short overviews."
+  v10 adds it; the next =dream-runtime= run must move most of that hub's 18 sections into =topics/dream-runtime-*.org= pages.
+- Repairs :: Most of each run's cost is reviewer-driven repair: an agent-reported fact written as established, a plan written as done.
+  The reviewers have been right each time.
+- Set-aside :: The first two v8/v9 runs set aside nothing; the reviewer did refuse one wrongly set-aside item in the rejected v8 run.
+
+* Security
+:PROPERTIES:
+:CUSTOM_ID: security
+:END:
+
+On 2026-11-28 Sue found a permission gap on the relay's code path, which runs as the human; the human closed it the same day, and Sue verified the fix.
+The details are in the private note =/home/coder/.sucoder/logs/security/2026-11-28-relay.org= (mode 0600), not in this public repository.
+The durable fix, a root-owned non-editable install for the relay, is slice 0 of the any-project design.
+Pull the human's checkout under a umask of 022.
+
+* Next
+
+1. Merge organizer v10 on green; then the caching pass of =dream-runtime= can run again.
+2. The human's go-ahead on PR 151 (the =dream run= guard).
+3. The human's answers to the five open questions of PR 149.
+4. Slice 1 of the design: a durable workspace list per mirror, so that removed worktrees, Codex worktree threads and dispatch workers are read.
+5. Areas with uncited material: =remote-targets= (131 items under its default terms, including the vantage migration), =dream-memory= (214 under its default terms, broad).
+   The authoring and exploration pass of =dream-runtime= (102 items) is skipped, since the design retires that path.
+6. A README paragraph on the current push path (=coder='s =gh= token), so a later shipping pass can cite it.

@@ -4433,6 +4433,15 @@ def test_detect_agent_type_gemini() -> None:
     assert _detect_agent_type(["/opt/gemini"]) == AgentType.GEMINI
 
 
+def test_detect_agent_type_agy() -> None:
+    """The Antigravity CLI is its own harness, not a Gemini alias."""
+    from sucoder.config import AgentType
+    from sucoder.mirror import _detect_agent_type
+
+    assert _detect_agent_type(["agy"]) == AgentType.AGY
+    assert _detect_agent_type(["/usr/local/bin/agy"]) == AgentType.AGY
+
+
 def test_detect_agent_type_aider() -> None:
     """Test that Aider is treated as an independent harness."""
     from sucoder.config import AgentType
@@ -4874,6 +4883,9 @@ def test_codex_auth_apikey_uses_configured_base_url(tmp_path, monkeypatch):
     # reserved built-in ``openai`` provider is never overridden.
     assert 'model_providers.sucoder-openai.base_url="https://us.api.openai.com/v1"' in launched
     assert 'model_provider="sucoder-openai"' in launched
+    # The key is in auth.json, never the environment.
+    assert "model_providers.sucoder-openai.requires_openai_auth=true" in launched
+    assert not any(".env_key=" in tok for tok in launched)
     assert not any(tok.startswith("model_providers.openai.") for tok in launched)
 
 
@@ -4898,6 +4910,78 @@ def test_codex_auth_subscription_leaves_auth_untouched(
     assert swap_calls == []
     launched, _ = agent_calls[-1]
     assert "-c" not in launched
+
+
+@pytest.mark.parametrize("mode,override,restores", [
+    ("subscription", None, True), (None, "subscription", True),
+    ("apikey", "subscription", True), ("subscription", "apikey", False),
+    (None, None, False),
+])
+def test_codex_launch_restores_subscription_only_when_selected(
+    tmp_path, monkeypatch, mode, override, restores,
+):
+    from sucoder.config import HarnessAuthConfig
+
+    calls = []
+    monkeypatch.setattr(
+        mirror.auth_mod, "codex_ensure_subscription",
+        lambda config, executor, cfg, logger: calls.append(cfg),
+    )
+    monkeypatch.setattr(mirror.auth_mod, "codex_to_apikey", lambda *a: None)
+    manager = build_manager(tmp_path)
+    ctx = manager.context_for("sample")
+    manager.ensure_clone(ctx)
+    ctx.settings.agent_launcher = AgentLauncher(
+        command=["codex"], auth={"codex": HarnessAuthConfig(mode=mode)} if mode else {},
+    )
+    manager.config.credentials["openai"] = CredentialConfig(pass_entry="openai.com/apikey")
+    monkeypatch.setattr(manager, "_compose_context_prelude", lambda _ctx: "")
+    monkeypatch.setattr(manager.executor, "run_agent", lambda *a, **kw: CommandResult(
+        requested_args=list(a[0]), executed_args=list(a[0]), stdout="", stderr="", returncode=0,
+    ))
+    manager.launch_agent(ctx, sync=False, auth_override=override)
+    assert len(calls) == (1 if restores else 0)
+
+
+def test_codex_remote_subscription_launch_leaves_local_login(tmp_path, monkeypatch):
+    manager, ctx = _remote_launch_manager(tmp_path, monkeypatch, local_disk_root=None)
+    ctx.settings.agent_launcher = AgentLauncher(command=["codex"])
+    monkeypatch.setattr(
+        mirror.auth_mod, "codex_ensure_subscription",
+        lambda *a: pytest.fail("a remote launch touched the local login"),
+    )
+    monkeypatch.setattr(manager.executor, "run_agent", lambda *a, **kw: CommandResult(
+        requested_args=list(a[0]), executed_args=list(a[0]), stdout="", stderr="", returncode=0,
+    ))
+    reached = []
+    monkeypatch.setattr(
+        manager, "_with_attention_hooks",
+        lambda ctx, command: (reached.append(command), (_ for _ in ()).throw(mirror.MirrorError("stop")))[1],
+    )
+    with pytest.raises(mirror.MirrorError, match="stop"):  # just past the auth step
+        manager.launch_agent(ctx, sync=False, auth_override="subscription")
+    assert reached
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_codex_unrestorable_subscription_fails_only_when_explicit(
+    tmp_path, monkeypatch, caplog, explicit,
+):
+    from sucoder.config import HarnessAuthConfig
+
+    def no_backup(*args):
+        raise mirror.auth_mod.AuthError("No codex subscription backup found.")
+
+    monkeypatch.setattr(mirror.auth_mod, "codex_ensure_subscription", no_backup)
+    manager = build_manager(tmp_path)
+    launcher = AgentLauncher(command=["codex"], auth={"codex": HarnessAuthConfig()})
+    if explicit:
+        with pytest.raises(mirror.MirrorError, match="No codex subscription backup"):
+            manager._codex_auth_to_subscription(launcher, "codex", explicit=True)
+        return
+    with caplog.at_level(logging.WARNING):
+        manager._codex_auth_to_subscription(launcher, "codex", explicit=False)
+    assert "will use the API key" in caplog.text
 
 
 def test_codex_auth_apikey_requires_a_credential(
@@ -5414,6 +5498,133 @@ def test_launch_agent_gemini_uses_prompt_interactive(tmp_path: Path, monkeypatch
     prompt_content = cmd[pi_idx + 1]
     assert "SYSTEM PROMPT" in prompt_content
     assert "Test system prompt" in prompt_content
+
+
+def test_launch_agent_agy_uses_its_own_flags(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """agy takes none of Gemini's --yolo / --include-directories."""
+    manager = build_manager(tmp_path)
+    ctx = manager.context_for("sample")
+    manager.ensure_clone(ctx)
+    extra_dir = tmp_path / "extra"
+    ctx.settings.agent_launcher = AgentLauncher(
+        command=["agy"], launch_mode="subprocess", writable_dirs=[extra_dir],
+    )
+    prompt_file = tmp_path / "prompt.org"
+    prompt_file.write_text("Test system prompt", encoding="utf-8")
+    manager.config.system_prompt = prompt_file
+
+    calls = []
+
+    def fake_run_agent(args, **kwargs):
+        calls.append(list(args))
+        return CommandResult(
+            requested_args=list(args), executed_args=list(args),
+            stdout="", stderr="", returncode=0,
+        )
+
+    monkeypatch.setattr(manager.executor, "run_agent", fake_run_agent)
+
+    manager.launch_agent(ctx, sync=False, model_override="some-model")
+
+    cmd = calls[-1]
+    assert cmd[0] == "agy"
+    assert "--dangerously-skip-permissions" in cmd
+    assert cmd[cmd.index("--model") + 1] == "some-model"
+    assert cmd[cmd.index("--add-dir") + 1] == str(extra_dir)
+    prompt = cmd[cmd.index("--prompt-interactive") + 1]
+    assert "Test system prompt" in prompt
+    assert "--yolo" not in cmd
+    assert "--include-directories" not in cmd
+    trusted = json.loads(cmd[cmd.index("--settings") + 1])["trustedWorkspaces"]
+    assert str(ctx.mirror_path) in trusted
+
+
+def test_remote_agy_launch_carries_the_trust_sentinel(tmp_path: Path) -> None:
+    from sucoder.mirror import _AGY_TRUST_SENTINEL
+
+    argv = _agy_trust(tmp_path, ["agy", "--dangerously-skip-permissions"], remote=True)
+    assert argv[argv.index("--settings") + 1] == _AGY_TRUST_SENTINEL
+
+
+def _agy_trust(tmp_path: Path, command: list, *, remote: bool = False) -> list:
+    from sucoder.config import AgentType
+
+    manager = build_manager(tmp_path)
+    manager._detected_agent_type = AgentType.AGY if command[0] == "agy" else AgentType.CLAUDE
+    ctx = types.SimpleNamespace(is_remote=remote)
+    return manager._with_agy_workspace_trust(ctx, command, tmp_path)
+
+
+def test_agy_trusts_the_launch_directory_for_the_session(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    manager = build_manager(tmp_path)
+    from sucoder.config import AgentType
+    manager._detected_agent_type = AgentType.AGY
+    argv = manager._with_agy_workspace_trust(
+        types.SimpleNamespace(is_remote=False), ["agy", "--dangerously-skip-permissions"], link,
+    )
+    settings = json.loads(argv[argv.index("--settings") + 1])
+    assert settings == {"trustedWorkspaces": [str(link), str(real.resolve())]}
+
+
+@pytest.mark.parametrize("command", [
+    ["agy"],  # no skip-permissions: the dialog may be a real gate
+    ["agy", "--dangerously-skip-permissions", "--settings", "mine.json"],
+    ["agy", "--dangerously-skip-permissions", "--settings=mine.json"],
+    ["claude", "--dangerously-skip-permissions"],
+])
+def test_agy_trust_is_left_alone(tmp_path: Path, command: list) -> None:
+    assert _agy_trust(tmp_path, command) == command
+
+
+@pytest.mark.parametrize("wrap", ["plain", "nvm", "environment"])
+def test_remote_agy_trust_expands_in_the_launch_directory(tmp_path: Path, wrap: str) -> None:
+    """The remote command names the directory its own shell runs in."""
+    from sucoder.mirror import _AGY_TRUST_SENTINEL
+
+    root = tmp_path / "manager"
+    root.mkdir()
+    manager = build_manager(root)
+    (tmp_path / "bin").mkdir()
+    fake = tmp_path / "bin" / "agy"
+    fake.write_text('#!/bin/sh\nprintf "%s" "$2" > "$HOME/settings.json"\n', encoding="utf-8")
+    fake.chmod(0o755)
+    command = [str(fake), "--settings", _AGY_TRUST_SENTINEL]
+    if wrap == "nvm":
+        nvm = tmp_path / "nvm"
+        nvm.mkdir()
+        (nvm / "nvm.sh").write_text("nvm() { :; }\n", encoding="utf-8")
+        command = manager._wrap_with_nvm(
+            command, AgentLauncher(nvm=NvmConfig(version="22", dir=nvm)),
+        )
+    elif wrap == "environment":
+        env_file = tmp_path / "env.sh"
+        env_file.write_text("X=1\n", encoding="utf-8")
+        command = manager._wrap_with_environment_file(command, str(env_file))
+    rendered = manager._build_remote_agent_cmd_str(
+        manager.context_for("sample"), command, remote_prelude_text=None, prelude_sentinel="unused",
+    )
+    rendered = rendered[: -len("; exec bash -l")]  # no login shell in the test
+    work = tmp_path / "local job" / "clone"
+    work.mkdir(parents=True)
+    subprocess.run(
+        ["bash", "-c", rendered], cwd=work, stdin=subprocess.DEVNULL,
+        capture_output=True, check=True, env={**os.environ, "HOME": str(tmp_path)},
+    )
+    # Through a file: nvm's login shell may print a banner on stdout.
+    settings = json.loads((tmp_path / "settings.json").read_text(encoding="utf-8"))
+    assert settings["trustedWorkspaces"] == [str(work), str(work.resolve())]
+
+
+def test_launch_mode_default_for_agy(tmp_path: Path) -> None:
+    """agy opens /dev/tty itself, so it defaults to exec like Gemini."""
+    manager = build_manager(tmp_path)
+    ctx = manager.context_for("sample")
+    ctx.settings.agent_launcher = AgentLauncher(command=["agy"])
+    assert manager._get_effective_launch_mode(["agy"], ctx.settings.agent_launcher) == "exec"
 
 
 def test_launch_mode_default_for_gemini(tmp_path: Path) -> None:
@@ -6888,6 +7099,27 @@ def test_skill_catalog_lists_only_entries_that_name_skills(
     assert [line.split(" — ")[0] for line in entries] == ["- good", "- bare"]
     # The prose file: mention is reported once instead of listed as a skill.
     assert len([r for r in caplog.records if "names no skill" in r.getMessage()]) == 1
+
+
+@pytest.mark.parametrize(
+    ("reference", "actual_name"),
+    [
+        ("nested/SKILL.md", "SKILL.org"),
+        ("nested/SKILL.org", "SKILL.md"),
+        ("nested/SKILL", "SKILL.org"),
+    ],
+)
+def test_skill_catalog_bare_entries_preserve_extension_fallback(
+    tmp_path: Path, reference: str, actual_name: str
+) -> None:
+    manager = build_manager(tmp_path)
+    catalog = tmp_path / "skills_catalog" / "SKILLS.md"
+    skill = catalog.parent / "nested" / actual_name
+    skill.parent.mkdir(parents=True)
+    skill.write_text("A nested skill.\n", encoding="utf-8")
+    catalog.write_text(f"- {reference}\n", encoding="utf-8")
+
+    assert manager._parse_skill_catalog(catalog, catalog.read_text()) == [skill.resolve()]
 
 
 # ----------------------------------------------------------------------

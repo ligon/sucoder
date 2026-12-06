@@ -172,3 +172,229 @@ def test_inventory_lists_only_this_mirrors_sessions_and_marks_live_and_recent(wo
     assert [(s["thread_id"], s["state"]) for s in found] == [("11111111-2222-4333-8444-555555555555", "live"), (SID, "finished")]
     assert dream_experience.sessions(source, home=home)[0]["state"] == "recent"
     assert all(s["workspace"] == str(source.path) for s in found)
+
+
+# ----------------------------------------------------------------------
+# Issue 119: zero-tail clipping in a replay-compatible rendering contract
+# ----------------------------------------------------------------------
+
+V1, V2, V3, V4 = dream_view.CONTRACTS
+
+
+def omitted(clipped):
+    return int(clipped.split("[... ", 1)[1].split(" bytes omitted", 1)[0])
+
+
+def test_version_1_keeps_its_zero_tail_defect_so_frozen_windows_replay():
+    clipped = dream_view._clip("x" * 1000, 300, 0)
+    assert clipped == "x" * 300 + "\n[... -300 bytes omitted ...]\n" + "x" * 1000
+    assert dream_view._clip("x" * 1000, 300, 0, V1) == clipped
+
+
+@pytest.mark.parametrize("text, head, kept", [
+    ("x" * 1000, 300, "x" * 300),
+    ("\u00e9" * 500, 301, "\u00e9" * 150),     # A two-byte character split at the head is dropped whole.
+    ("\u20ac" * 400, 300, "\u20ac" * 100),     # Three-byte characters on an exact boundary.
+    ("ab\U0001F600" * 100, 7, "ab\U0001F600a"),
+    ("ab\U0001F600" * 100, 5, "ab"),               # A four-byte character split at the head.
+])
+def test_version_2_omits_the_suffix_for_a_zero_tail(text, head, kept):
+    clipped = dream_view._clip(text, head, 0, V2)
+    data = text.encode()
+    assert clipped.startswith(kept + "\n[... ") and clipped.endswith(" bytes omitted ...]\n")
+    assert clipped == kept + "\n[... " + str(len(data) - len(kept.encode())) + " bytes omitted ...]\n"
+    assert 0 < omitted(clipped) == len(data) - len(kept.encode())
+    assert text not in clipped
+
+
+@pytest.mark.parametrize("text", ["line of output\n" * 200, "\u00e9\u20ac\U0001F600 mixed " * 120, "short"])
+def test_head_and_tail_clips_are_identical_in_both_versions(text):
+    for head, tail in ((240, 120), (960, 480)):
+        assert dream_view._clip(text, head, tail, V2) == dream_view._clip(text, head, tail, V1)
+        if len(text.encode()) > head + tail + 64:
+            assert omitted(dream_view._clip(text, head, tail, V2)) >= 0
+    assert dream_view._clip("short", 300, 0, V2) == "short"
+
+
+def long_call(tmp_path):
+    command = "printf '" + "y" * 2000 + "'"
+    return session(tmp_path / "long" / (SID + ".jsonl"),
+        record("user", "Print the long line."),
+        record("assistant", [dict(type="tool_use", id="t1", name="Bash", input=dict(command=command))])), command
+
+
+def test_version_2_rendering_drops_a_tool_calls_unselected_input(tmp_path):
+    path, command = long_call(tmp_path)
+    raw = path.read_bytes()
+    old, old_map = dream_view.render(raw, SID, 0)
+    new, new_map = dream_view.render(raw, SID, 0, V2)
+    assert (old, old_map) == dream_view.render(raw, SID, 0, V1)
+    assert "-300 bytes omitted" in old and command in old
+    assert command not in new and omitted(new) > 0 and len(new) < len(old)
+    assert old_map["contract"] == V1 and new_map["contract"] == V2
+    assert [b["role"] for b in new_map["blocks"]] == [b["role"] for b in old_map["blocks"]]
+    with pytest.raises(dream.DreamError, match="Unknown session rendering contract"):
+        dream_view.render(raw, SID, 0, "claude-view-v9")
+
+
+def test_plan_requests_name_only_a_later_rendering_contract(workspace):
+    path, _ = long_call(workspace[0].parent)
+    repo, config_path, config, request = workspace
+    planned(workspace)
+    raw = path.read_bytes()
+    view = dict(unit_id="session", kind="claude-view", shareable=True,
+                locator=dict(path=str(path), thread_id=SID, byte_start=0, byte_end=len(raw)))
+    git_unit = dict(unit_id="evidence-a", kind="git", shareable=True,
+                    locator=dict(repository="sample", commit="HEAD", path="evidence-a.org"))
+    catalog = config_path.parent / "contract-sources.json"
+    for bad in (dict(view, render_contract=V1), dict(view, render_contract="claude-view-v9"),
+                dict(git_unit, render_contract=V2)):
+        catalog.write_text(json.dumps(dict(request, integration_ref="refs/heads/main", units=[bad])))
+        with pytest.raises(dream.DreamError, match="render_contract"):
+            dream.create_plan(config, "sample", catalog, "refs/heads/main")
+
+
+def test_a_version_2_window_is_planned_snapshotted_and_rebuilt_under_its_contract(workspace):
+    path, command = long_call(workspace[0].parent)
+    repo, config_path, config, request = workspace
+    planned(workspace)
+    raw = path.read_bytes()
+    units = [dict(unit_id=name, kind="claude-view", shareable=True,
+                  locator=dict(path=str(path), thread_id=SID, byte_start=0, byte_end=len(raw)), **extra)
+             for name, extra in (("old", {}), ("new", dict(render_contract=V2)))]
+    catalog = config_path.parent / "v2-sources.json"
+    catalog.write_text(json.dumps(dict(request, integration_ref="refs/heads/main", units=units)))
+    plan = dream.create_plan(config, "sample", catalog, "refs/heads/main")
+    frozen = {u["unit_id"]: u for u in plan["units"]}
+    assert frozen["old"]["render"]["contract"] == V1 and frozen["new"]["render"]["contract"] == V2
+    assert frozen["new"]["bytes"] < frozen["old"]["bytes"]
+    # Version 1 requests rebuild without the key, exactly as they were made.
+    assert dream_view.request_unit(frozen["old"]) == units[0]
+    assert dream_view.request_unit(frozen["new"]) == units[1]
+    for unit in frozen.values():
+        dream_view.shape(unit, dream.Limits())
+        text, mapping = dream_view.snapshot(unit, time.monotonic() + 30)
+        assert mapping["contract"] == unit["render"]["contract"] and dream.digest(text) == unit["sha256"]
+    assert command.encode() not in dream_view.snapshot(frozen["new"], time.monotonic() + 30)[0]
+    swapped = dict(frozen["new"], render=dict(frozen["new"]["render"], contract=V1))
+    with pytest.raises(dream.DreamError, match="rendering differs"):
+        dream_view.snapshot(swapped, time.monotonic() + 30)
+
+
+# ----------------------------------------------------------------------
+# claude-view-v3: block origin, and redaction before clipping
+# ----------------------------------------------------------------------
+
+def origins(tmp_path):
+    return session(tmp_path / "origins" / (SID + ".jsonl"),
+        record("user", "Pin the job to n0035, please.", origin=dict(kind="human")),
+        record("user", "Go ahead.<system-reminder>Project rules: " + "r" * 2000 + "</system-reminder>",
+               origin=dict(kind="human")),
+        record("user", "<task-notification>agent finished</task-notification>",
+               origin=dict(kind="task-notification", producer="session-task")),
+        record("user", "Base directory for this skill: /x", isMeta=True),
+        record("user", "<command-name>/model</command-name>"),
+        record("user", "A message whose record names no origin."),
+        record("assistant", [dict(type="text", text="Pinning it.")]),
+        record("user", [dict(type="tool_result", tool_use_id="t1", content="ok")]))
+
+
+def test_version_3_records_who_wrote_each_block(tmp_path):
+    raw = origins(tmp_path).read_bytes()
+    text, mapping = dream_view.render(raw, SID, 0, V3)
+    data = text.encode()
+    seen = [(b["origin"], data[b["start"]:b["end"]].decode().split("\n", 1)[0].split("] ", 1)[1]) for b in mapping["blocks"]]
+    assert seen == [("human", "USER"), ("human", "USER"), ("harness", "HARNESS system-reminder"),
+                    ("harness", "HARNESS task-notification"), ("harness", "HARNESS meta"), ("harness", "HARNESS command"),
+                    ("unattributed", "USER (origin not recorded)"), ("agent", "AGENT"), ("tool", "TOOL RESULT")]
+    assert "r" * 2000 not in text and "bytes omitted" in text  # The reminder is clipped like other harness bulk.
+    assert dream_view.render(raw, SID, 0, V3) == (text, mapping)
+
+
+@pytest.mark.parametrize("fields, old_origin, old_label", [
+    (dict(origin=dict(kind="human")), "human", "USER"),
+    ({}, "unattributed", "USER (origin not recorded)"),
+    (dict(isMeta=True), "harness", "HARNESS meta"),
+])
+def test_v4_attributes_a_relay_before_splitting_reminders(fields, old_origin, old_label):
+    body = ' \n<pasted_content lines="2">\n[message from Sue via sucoder, now] Keep the timeout.'
+    reminder = "<system-reminder>Review the logs.</system-reminder>"
+    raw = json.dumps(record("user", body + reminder, **fields)).encode() + b"\n"
+    for contract in (V3, V4):
+        text, mapping = dream_view.render(raw, SID, 0, contract)
+        if old_origin == "harness":
+            expected = [(old_origin, old_label, body + reminder)]
+        else:
+            origin, label = (old_origin, old_label) if contract == V3 else ("agent", "AGENT (sucoder relay)")
+            expected = [(origin, label, body), ("harness", "HARNESS system-reminder", reminder)]
+        assert [(b["origin"], text.encode()[b["start"]:b["end"]].decode()) for b in mapping["blocks"]] == [
+            (origin, "[@0] " + label + "\n" + part + "\n\n") for origin, label, part in expected]
+
+
+def test_only_human_text_supports_a_recorded_human_decision_in_version_3(tmp_path):
+    raw = origins(tmp_path).read_bytes()
+    for contract in (V2, V3):
+        text, mapping = dream_view.render(raw, SID, 0, contract)
+        data = text.encode()
+        verdicts = {}
+        for phrase in ("Pin the job to n0035", "agent finished", "Base directory", "whose record names no origin"):
+            start = data.index(phrase.encode())
+            verdicts[phrase] = dream_view.user_quote(mapping, dict(byte_start=start, byte_end=start + len(phrase)))
+        if contract == V2:  # Frozen: any main-thread user block counted.
+            assert all(verdicts.values())
+        else:
+            assert verdicts == {"Pin the job to n0035": True, "agent finished": False, "Base directory": False,
+                                "whose record names no origin": False}
+
+
+def test_version_3_redacts_before_clipping_so_no_token_tail_survives(tmp_path):
+    token = "sk-ant-" + "Q7" * 30
+    output = "x" * 800 + " key " + token + "y" * 90  # The 120-byte tail cuts through the token.
+    path = session(tmp_path / "tail" / (SID + ".jsonl"),
+        record("user", [dict(type="tool_result", tool_use_id="t1", content=output)]))
+    raw = path.read_bytes()
+    suffix = token[-30:]
+    assert suffix in dream_view.render(raw, SID, 0, V2)[0]  # Clipped first, the tail no longer looks like a key.
+    text, mapping = dream_view.render(raw, SID, 0, V3)
+    assert suffix not in text and token[:20] not in text and mapping["redactions"] >= 1
+
+
+def _secret(*parts):
+    return "".join(parts)  # Built at run time, so no literal credential sits in the source.
+
+
+@pytest.mark.parametrize("text, secret", [
+    ("GEMINI_API_KEY=" + _secret("Ab3", "Cd4", "Ef5", "Gh6"), _secret("Ab3", "Cd4", "Ef5", "Gh6")),
+    ("aws_secret_access_key = " + _secret("wJal", "rXUt", "nFEM", "I1K7"), _secret("wJal", "rXUt", "nFEM", "I1K7")),
+    ("id " + _secret("AS", "IA", "Q" * 16), _secret("AS", "IA", "Q" * 16)),
+    ("key " + _secret("AI", "za", "B" * 35), _secret("AI", "za", "B" * 35)),
+    ("tok " + _secret("ya", "29.", "c" * 24), _secret("ya", "29.", "c" * 24)),
+    ("jwt " + _secret("ey", "J", "a" * 10, ".ey", "J", "b" * 10, ".", "c" * 10), _secret("a" * 10, ".ey", "J")),
+    ("Authorization: Bearer " + _secret("t0k", "e" * 20), _secret("t0k", "e" * 20)),
+    ("gh run --token " + _secret("z9", "z" * 12), _secret("z9", "z" * 12)),
+    ("https://example.org/x?key=" + _secret("q1", "q" * 12), _secret("q1", "q" * 12)),
+    ("https://alice:" + _secret("pw", "Pw" * 5) + "@example.org/", _secret("pw", "Pw" * 5)),
+    ("stripe " + _secret("sk", "_live_", "9" * 20), _secret("_live_", "9" * 20)),
+    ("hub " + _secret("hf", "_", "h" * 32), _secret("h" * 32)),
+    ("lab " + _secret("gl", "pat-", "g" * 22), _secret("g" * 22)),
+    ("password: " + _secret("hunter", "22"), _secret("hunter", "22")),
+    ('{\\"password\\": \\"' + _secret("s3cret", "pass") + '\\"}', _secret("s3cret", "pass")),
+    (_secret("-----BEGIN ", "RSA PRIVATE KEY-----\nMIIabc") + "\nmore key material", "more key material"),
+])
+def test_version_3_patterns_catch_what_version_1_missed(text, secret):
+    redacted, count = dream_view.redact(text, V3)
+    assert secret not in redacted and "[REDACTED]" in redacted and count >= 1
+
+
+@pytest.mark.parametrize("text", [
+    "token = secrets.token_hex(6)", "max_tokens: 4096", "the password field is required",
+    "a bearer token is accepted", "git clone git@github.com:owner/repo.git", "tokenizer=bert-base-cased",
+])
+def test_version_3_leaves_code_and_prose_alone(text):
+    assert dream_view.redact(text, V3) == (text, 0)
+
+
+def test_legacy_redaction_is_unchanged_for_frozen_windows():
+    # Version 1 and 2 windows must re-render byte for byte, holes included.
+    hole = "GEMINI_API_KEY=" + _secret("Ab3", "Cd4", "Ef5", "Gh6")
+    assert dream_view.redact(hole) == (hole, 0) == dream_view.redact(hole, V2)

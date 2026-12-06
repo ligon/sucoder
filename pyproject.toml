@@ -13,6 +13,7 @@ pyyaml = "^6.0"
 typer = { version = ">=0.13,<1.0", extras = ["all"] }
 click = ">=8.1,<9.0"
 packaging = "^24.0"
+tomli = { version = "^2.0", python = "<3.11" }
 qrcode = { version = ">=7.4,<9", optional = true }
 
 [tool.poetry.extras]

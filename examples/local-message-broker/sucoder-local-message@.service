@@ -1,0 +1,18 @@
+[Unit]
+Description=SuCoder local project message delivery (Codex and Claude Code)
+CollectMode=inactive-or-failed
+
+[Service]
+Type=exec
+User=coder
+Group=coder
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+ExecStart=/opt/sucoder/venv/bin/python -I -m sucoder.local_message_broker --caller-uid 1003 --project SuCoder_agent --codex /usr/local/bin/codex
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+RuntimeMaxSec=25s
+StateDirectory=sucoder-local-message
+StateDirectoryMode=0700
+UMask=0077

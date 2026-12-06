@@ -59,7 +59,7 @@ Each hook runs a short POSIX shell command (=attention.hook_shell_command=) that
 #+begin_example
 $HOME/.sucoder/attention/<mirror>--<target>.rec
 
-sucoder-attention-v1<TAB><epoch seconds><TAB><hostname><TAB><claude|codex>
+sucoder-attention-v1<TAB><epoch seconds><TAB><hostname><TAB><claude|codex><TAB><Slurm job ID or empty>
 {...the hook's JSON payload, at most 64 KiB...}
 #+end_example
 
@@ -75,10 +75,14 @@ Design choices, each for a stated reason:
   A status write must not block a turn.
 - Where the agent runs :: =$HOME= of the account running the agent.
   On Savio that is the NFS home, readable from any login node over the existing mux.
-  On vantage it is =~coder=, mode 2770 and group =coder=, which =ligon= belongs to; the agent's =umask 0007= makes the record group-readable.
+  A local operator in the agent's shared Unix group can read the =attention/= directory if that group has read and search access.
+  When that directory already grants group read and search, the hook preserves group readability of the record even under a project worker's private umask.
+  A private directory is not changed to shared.
+- The Slurm job ID :: =$SLURM_JOB_ID= when it is all digits, else empty (the guard =local_tier.py= uses), so a record names its allocation exactly ([[*One capture: allocations, bindings and history][One capture]]).
+  Only confined launches run the hook inside a Slurm step; unconfined ones and older records leave it empty.
 
 The hooks are opt-in: =attention.hooks: true= in the launcher's config.
-The same switch covers Codex (next section); a record written before the harness field existed reads as Claude's.
+The same switch covers Codex (next section); a record written before the harness field existed reads as Claude's, and one written before the job field existed has no job ID.
 
 *** Codex
 
@@ -125,6 +129,7 @@ The command checks the key at run time and writes nothing for an empty or unsafe
 Measured: after one "trust all", a launch with a different key ran every hook without a new review.
 
 So review happens once per account and Codex home: =coder= on vantage, and the human's account on Savio (one home across nodes); and again whenever a SuCoder release changes =codex_overrides= (the command, a matcher, a timeout).
+Adding the job field (issue 172) was such a change: every Codex home reviews the eight hooks once more, which the operator accepted on 2026-12-03.
 Press =2= ("Trust all and continue") on the first hooked launch.
 A launch with no TUI (=codex_remote_control: server=) cannot show the review, so its hooks stay off until an interactive launch on that account has trusted them.
 SuCoder does not pass =--dangerously-bypass-hook-trust=.
@@ -144,7 +149,7 @@ working  40s  K-Aggregators   carleton-htc  n0059
 ended    2h   GradApps        local         vantage
 #+end_example
 
-It reads the agent account's directory on this host, then the same directory once per cluster (targets that share a scheduler share =$HOME=; =group_targets_by_cluster=), one round trip each with =LIST_RECORDS_SH=.
+It reads the agent account's directory on this host, then the same directory on each cluster within one inventory capture ([[*One capture: allocations, bindings and history][below]]), one round trip per query group with =LIST_RECORDS_SH=.
 When a key appears in two places the newest record wins.
 
 *** Untracked sessions
@@ -158,14 +163,70 @@ So the listing also asks what is running, and shows a live session with no recor
   A local launch is =sudo -u <agent> bash -c '... cd <mirror> || exit 1; umask 0007; <agent> ...'= (=CommandExecutor._wrap_agent_command=), and =/proc/<pid>/cmdline= is readable by every account, so the watcher, running as the human, can see it without reading the agent's =cwd=.
   The directory maps to a configured mirror through =mirror_root= and =mirror_dirname=; a Claude launch's =--session-id= gives the transcript path, which the coordinator reads.
   A bare =bash -c= with that shape counts only when the agent account owns it.
-- A cluster :: =squeue --me= in the same round trip as the records (=records_and_live_sh=; markers delimit the two halves and carry =squeue='s exit status), mapped to mirror and target exactly as =sessions= does (=token_to_mirror=, =match_target=).
-  Only =RUNNING= jobs count.
+  A local managed Codex project is also discoverable from a live same-account Unix-socket app-server descended from a staged state runner bound to the project's local scope.
+  The watcher uses its process start time to ignore a hook event that predates the live server, before synthesizing any idle wait.
+  It does not read the private app-server socket, receipts or transcripts, and an =untracked= server implies no conversation or readiness to receive a message.
+- A cluster :: =squeue --me= in the same round trip as the records (=inventory.capture_script=; markers delimit the parts and carry =squeue='s exit status), mapped to mirror and target exactly as =sessions= does (=token_to_mirror=, =match_target=).
+  Only =RUNNING= jobs count, each as its own row, so two jobs of one mirror and target are two rows.
   A job that no single target claims is filed under the cluster's name.
+  A job no hook record is bound to is =untracked=; a bound record whose agent ended also displays =untracked=, since the job still runs, though its classification is =tracked=.
 - A host without a scheduler :: its SuCoder tmux sessions (=LOGIN_SESSION_SH=).
 
 An =untracked= session sorts after =idle=, shows =untracked N= on the tmux line, and never notifies: nothing says it is waiting.
 A live session whose =squeue= did not answer is reported as an error ("running sessions not inspected"), not as absent.
-The cluster check does not probe panes, so a job whose agent has exited (its pane back at a shell) still reads =untracked=; =sucoder sessions= says which.
+The cluster check does not probe panes, so a job whose agent has exited (its pane back at a shell) still reads =untracked= (classification =probe_unknown=); =sucoder sessions= says which.
+
+*** One capture: allocations, bindings and history
+
+The cluster half of the listing, the watcher's cache and =--json= come from one capture (=sucoder/inventory.py=, issue 172), built by the same code =sessions --json= uses.
+Once the scheduler's identity is verified, a running allocation has one identity, =(scheduler source, job ID)=, in both; while it is unverified, =sessions --json= keeps its per-alias sources and the inventory a combined one, so their source IDs differ.
+Per query group the round trip runs =squeue= in the capture's own format (=SQUEUE_FORMAT= plus =%M=, elapsed), then prints the remote's =id -un=, its =ClusterName= and controllers (=SlurmctldHost=, or =ControlMachine= before Slurm 18.08) from =scontrol show config= (under =timeout 5=, so a hung controller costs only the identity) and =date +%s=, then the records.
+Targets share a query when =ssh -G= resolves them identically, and share a scheduler source when their remote reports the same user, cluster name and controllers.
+A merged source's coverage is the worst of its queries'.
+A verified source's job that also fits a target no verified source holds keeps that target among its candidates.
+Source IDs are observation-scoped: a verified source's ID differs from its aliases' unverified IDs, so it can change between observations when the identity cannot be read.
+The watcher still uses warm connections only and the listing may still authenticate: each passes its own runner.
+
+Whether a source's identity is verified and whether its scheduler answered completely are separate questions.
+Incomplete coverage, in the rules below, means the answer itself failed or was partial: =squeue='s exit status, an unparseable row, a timeout or a failed query; never a missing identity.
+
+While the identity is unverified (tests state these):
+- I-v1 :: =sessions --json= is exactly what it was for the same =squeue= answers, with or without =--target=; a shared query only lowers the call count.
+- Display :: live sessions display as they did: rows and keys as before (unverified answers are grouped by gateway, each job matched among all the gateway's scheduler targets and filed under its winner or the gateway; one row per key including bound rows; no phantom or duplicate row), and records that are live or unresolved display and notify as before.
+  A job ID binds a record of an unverified source only when the record's key is one of the job's.
+- Stale hooks :: apply whatever the identity, on the answers actually captured.
+  An unverified record is history only when every query captured for the gateway it was read from answered completely and no non-pending job of its mirror in any captured answer is live for it (the liveness below); otherwise it is unresolved, keeps its state and is never promoted.
+  A synthesized idle wait follows the same rule as for a verified source.
+  The uncertainty shows only in the inventory: =scheduler_identity= =unverified= or =ambiguous= (several pre-inventory sources on the gateway), and coverage =partial= with =IDENTITY_AMBIGUOUS= when it is ambiguous, or has no configured account while other scheduler sources are configured.
+
+A record whose target is not a scheduler target (a login-node target sharing that =$HOME=) is left to the login path as before, and no login-path copy displaces a scheduler target's record the capture read; a scheduler target's record seen only through the login path, the capture having failed, is =unmatched_hook=.
+Record keys resolve against the configured mirror and target names, as =read_records= resolves session files.
+
+Records bind within their own scheduler source, whose =$HOME= they were read from:
+
+- verified :: the record's job ID equals a running allocation's, compared as numbers, and the job is of the record's mirror.
+  A record whose own target's query failed still binds this way in the verified source of the query that read it.
+- inferred :: the record has no job ID, exactly one running job of its mirror and target is on the record's host, and the record's time is at or after that job's start.
+  The host check rests on =hostname= inside a Savio job equalling =squeue='s =%N= (=n0074.savio4= both, checked 2026-12-04); the start is the remote clock minus the elapsed time, read after =squeue= so it is no earlier than the true start on the login node's clock.
+  The record is stamped by the compute node's clock, so skew between the two can leave a record of a job's first seconds unmatched, never bind one written before the job.
+  A pending job has no node and never binds.
+- unmatched :: otherwise; it keeps its recorded state.
+
+A bound allocation is =tracked=.
+An unbound one is =probe_unknown= unless a completed pane probe decided it (=untracked= if it found an agent, =agent_absent= only if it found none); the listing and the watcher run no probe.
+An unbound record is live when a non-pending job of its mirror either fits its target (every field the target pins equals the job's, so a job =match_target= filed under a sibling counts) or runs on the record's host (=%N= or its host list; a list it cannot read cannot rule the host out), and started no later than the record plus =SKEW_TOLERANCE= (10 s, for the clock skew between login and compute nodes), or its start is unknown.
+Inferred binding stays strict, so a record a few seconds early is unbound but live: it keeps its state and notifies.
+It is =history= when its source's answer is complete, no job is live for it, and the job it names, if any, is not running: it reads =ended=, never notifies, and is not an allocation.
+That closes the audit's CerealDemand case, an idle record from a job ended weeks before; a queued job, or one started after the record, does not revive it, and a job launched under pins since edited does not hide it.
+A Codex idle record is promoted to a waiting request only when a job is live for it.
+Under incomplete coverage an unresolved record keeps its recorded state, so a genuine prompt still waits and notifies, but it is never tracked, history or promoted (charter "Stale hooks", amended 2026-12-04).
+A record bound to a job whose agent ended has classification =tracked= and display state =untracked=.
+
+The display shows the rows attention showed before the inventory (=mark_untracked=): a job is left out when a live record sits under one of its candidate keys, an ended record gives way to its job, one untracked row stands per key (bound rows included), and one row per job on each gateway, so a job a verified and an unverified query both list shows once.
+Those rows stay in =--json= and =--cached --json= with =shown= false, so every running allocation is still accounted for: adapters (Coordinator's included) must not filter on =shown=.
+An older =sucoder= reading a cache a newer one wrote does not know the field and counts the hidden rows, during an upgrade only.
+Each row carries =row_kind= (=slurm=, =local=, =login_node=, =unmatched_hook=, =history=), =scheduler=, =scheduler_identity= (=verified=, =unverified=, =ambiguous=), =job_id=, =classification=, =hook_binding=, =pane_probe= and =shown=, and the cache's =inventory= object carries the capture ID, sources, per-source coverage (=complete=, =partial=, =unknown=, with fixed reason codes) and allocations.
+Old caches still load.
 
 Four modes:
 
@@ -292,8 +353,8 @@ Not yet done:
    And the check ran =sudo -u coder test -r= even when already running as =coder=, which needs a sudoers rule the account lacks, so it reported "cannot read configuration" for a readable file; fixed on this branch by checking directly when the current user is the agent (=sucoder/cli.py=, the =run_startup_checks= call).
 3. Codex hooks (above) on a real launch: =PermissionRequest=, =Stop=, =Interrupt= and the =request_user_input= question have been read from the documentation and exercised as shell, but not yet seen fire from a live model turn; the throwaway-home test reached =SessionStart=, =UserPromptSubmit= and =SessionEnd= only.
    Verify on the first real launch.
-4. A record left by a session whose tmux is gone stays as its last state.
-   The listing now knows what is running (=untracked=, above), so it could mark such a record orphaned; it does not yet, because the local scan sees only SuCoder's own launches and an absent process is weaker evidence than an absent job.
+4. A local record left by a session whose process is gone stays as its last state, because the local scan sees only SuCoder's own launches and an absent process is weaker evidence than an absent job.
+   On a cluster an absent job under complete coverage now marks the record history ([[*One capture: allocations, bindings and history][One capture]]).
    An interrupted turn (Esc) sends no =Stop=, so it reads "working" until the idle =Notification= about a minute later.
 5. Allocation expiry and renewal failure as watcher events.
 6. =message= and =peek= for local sessions.

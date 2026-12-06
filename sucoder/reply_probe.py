@@ -54,6 +54,16 @@ INPUT = "input"          # an input delivered to the model (framed or not, human
 ENQUEUE = "enqueue"      # Claude: typed while busy, not yet taken up
 TEXT = "text"            # assistant text the model wrote
 TURN_END = "turn_end"    # the agent's turn ended
+PEER = "peer"            # Claude: a cross-session message, wrapped by Claude Code (issue 167)
+
+# The line Claude Code puts before a peer message's text in the user entry it
+# records (read from 2.1.334): idle, mid-turn, and a peer whose session is not
+# named.  The text itself follows on the next line.
+PEER_PREAMBLES = (
+    "Another Claude session sent a message:\n",
+    "Another Claude session sent a message while you were working:\n",
+    "A peer session sent a message while you were working:\n",
+)
 
 
 class ProbeTimeout(Exception):
@@ -63,6 +73,13 @@ class ProbeTimeout(Exception):
 # ----------------------------------------------------------------- matching
 
 _PASTE_OPEN = re.compile(r"<pasted_content\b[^>]*>")
+
+
+def delivery_text(text):
+    """Skip leading whitespace and at most one opening paste tag."""
+    text = text.lstrip()
+    paste = _PASTE_OPEN.match(text)
+    return text[paste.end():].lstrip() if paste else text
 
 
 def anchored(text, header):
@@ -75,11 +92,7 @@ def anchored(text, header):
     """
     if not isinstance(text, str) or not header:
         return False
-    s = text.lstrip()
-    m = _PASTE_OPEN.match(s)
-    if m:
-        s = s[m.end():].lstrip()
-    return s.startswith(header)
+    return delivery_text(text).startswith(header)
 
 
 def tagged_reply(text, msg_id):
@@ -101,6 +114,17 @@ def bare_reply(text):
     return text[m.end():].strip()
 
 
+def _tagged_line(text, msg_id):
+    prefix = "REPLY " + msg_id + ":"
+    for line in text.splitlines():
+        line = line.lstrip(" \t")
+        if line.startswith(prefix):
+            reply = line[len(prefix):].strip()
+            if reply:
+                return reply
+    return None
+
+
 # ----------------------------------------------------------------- adapters
 
 # Claude Code entry types that carry no delivery and no reply, though some
@@ -108,7 +132,7 @@ def bare_reply(text):
 _CLAUDE_KNOWN = frozenset([
     "last-prompt", "api-request-blob", "api-request", "api-request-shape", "system", "summary",
     "file-history-snapshot", "file-history-delta", "ai-title", "agent-name", "atis-latch", "mode",
-    "permission-mode", "pr-link", "custom-title", "tag",
+    "permission-mode", "pr-link", "custom-title", "tag", "tools-used", "cost-state",
 ])
 
 
@@ -122,6 +146,12 @@ def claude_events(entry):
     as the former.  ``tool_result`` entries, sidechains and every other copy
     of the frame are not deliveries.  Assistant output is one entry per
     block; only ``text`` blocks can hold a reply, never ``tool_use`` inputs.
+
+    A message from another session over Claude Code's inbox socket is a
+    ``user`` entry with ``isMeta`` and ``origin.kind == "peer"``: it is
+    :data:`PEER`, its whole wrapped text, which :func:`read_transcript`
+    takes as an input (see ``expected_peer`` there).  Other meta entries
+    are nobody's input.
     """
     if not isinstance(entry, dict):
         return None
@@ -129,8 +159,18 @@ def claude_events(entry):
     if entry.get("isSidechain"):
         return []
     if kind == "user":
-        if entry.get("isCompactSummary") or entry.get("isMeta"):
+        if entry.get("isCompactSummary"):
             return []
+        if entry.get("isMeta"):
+            origin = entry.get("origin")
+            if not isinstance(origin, dict) or origin.get("kind") != "peer":
+                return []
+            content = (entry.get("message") or {}).get("content")
+            if isinstance(content, list):
+                texts = [i.get("text") for i in content
+                         if isinstance(i, dict) and i.get("type") == "text" and isinstance(i.get("text"), str)]
+                content = texts[0] if texts else ""
+            return [(PEER, content if isinstance(content, str) else "")]
         content = (entry.get("message") or {}).get("content")
         if isinstance(content, str):
             return [(INPUT, content)]
@@ -233,7 +273,31 @@ def entry_time(entry):
     return float(seconds)
 
 
-def read_transcript(data, harness, msg_id, header, sent_at, skew=DEFAULT_SKEW):
+def _peer_delivery(entry, text, frame, peer):
+    """Is this peer entry the broker's own delivery of *frame*?
+
+    Claude Code verified the sending process itself (``SO_PEERCRED`` and the
+    process start time) and recorded both in ``origin``; they must be the
+    broker connection's own.  The text is one fixed preamble line, then
+    exactly the frame as the whole second line.
+    """
+    origin = entry.get("origin") if isinstance(entry, dict) else None
+    if not isinstance(origin, dict) or not isinstance(text, str):
+        return False
+    pid, start = origin.get("verifiedPeerPid"), origin.get("verifiedPeerProcStart")
+    if type(pid) is not int or pid != peer.get("pid") or not isinstance(start, (str, int)):
+        return False
+    if str(start) != str(peer.get("start")):
+        return False
+    for preamble in PEER_PREAMBLES:
+        if text.startswith(preamble):
+            rest = text[len(preamble):]
+            return rest == frame or rest.startswith(frame + "\n")
+    return False
+
+
+def read_transcript(data, harness, msg_id, header, sent_at, skew=DEFAULT_SKEW, *, expected_frame=None,
+                    expected_peer=None):
     """Read one transcript's bytes for message *msg_id*.
 
     Only complete, newline-terminated lines are parsed: a replica grows by
@@ -247,6 +311,15 @@ def read_transcript(data, harness, msg_id, header, sent_at, skew=DEFAULT_SKEW):
     From the delivery on, assistant text is scanned for a tagged reply; a
     bare ``REPLY:`` counts too, since nothing else was delivered before it;
     the window closes at the next delivered input of any kind.
+    The delegated broker sets ``expected_frame`` to require the exact delivery,
+    end at turn completion as well, and return only one explicitly tagged line.
+
+    ``expected_peer`` (with ``expected_frame``; Claude's inbox socket, issue
+    167) is ``{"pid": int, "start": str}``, the broker process that wrote
+    the line: then only a :data:`PEER` entry that Claude Code verified as
+    coming from that process, holding exactly the frame, is the delivery,
+    never a typed or pasted copy.  Any other peer message is an input like
+    any other, so after the delivery it closes the window.
     """
     classify = ADAPTERS[harness]
     end = data.rfind(b"\n") + 1
@@ -261,6 +334,8 @@ def read_transcript(data, harness, msg_id, header, sent_at, skew=DEFAULT_SKEW):
     floor = sent_at - skew
     fresh = unknown = delivered = enqueued = turn_ended = False
     reply = bare = None
+    strict = expected_frame is not None
+    peer = expected_peer if strict else None
     for raw in data[start:end].split(b"\n"):
         if not raw.strip():
             continue
@@ -268,6 +343,8 @@ def read_transcript(data, harness, msg_id, header, sent_at, skew=DEFAULT_SKEW):
         try:
             entry = json.loads(raw.decode("utf-8"))
         except ValueError:
+            if strict and delivered:
+                return {"status": "unrecognized"}
             unknown = unknown or hit
             continue
         stamp = entry_time(entry)
@@ -275,31 +352,51 @@ def read_transcript(data, harness, msg_id, header, sent_at, skew=DEFAULT_SKEW):
             fresh = True
         events = classify(entry)
         if events is None:
+            if strict and delivered:
+                return {"status": "unrecognized"}
             unknown = unknown or hit
             continue
         closed = False
         for kind, text in events:
+            if kind == PEER:
+                if peer is not None and not delivered:
+                    if _peer_delivery(entry, text, expected_frame, peer) and (stamp is None or stamp >= floor):
+                        delivered = True
+                    continue
+                kind = INPUT            # another session's message: an input like any other
             if not delivered:
-                if kind == INPUT and anchored(text, header):
+                if strict:
+                    matched = (kind == INPUT and peer is None and text == expected_frame
+                               and (stamp is None or stamp >= floor))
+                    if matched and harness == "codex":
+                        # The broker delivered one text item, not a larger
+                        # input which only happened to begin with the frame.
+                        matched = len(entry["payload"]["content"]) == 1
+                else:
+                    matched = anchored(text, header)
+                if kind == INPUT and matched:
                     delivered = True
-                elif kind == ENQUEUE and anchored(text, header):
+                elif kind == ENQUEUE and matched:
                     enqueued = True
                 continue
             if kind == INPUT:
-                if anchored(text, header):
+                if not strict and anchored(text, header):
                     continue            # the same delivery again (a twin), not a new input
                 closed = True
                 break
             if kind == TEXT:
-                found = tagged_reply(text, msg_id)
+                found = _tagged_line(text, msg_id) if strict else tagged_reply(text, msg_id)
                 if found is not None:
                     reply = found
                     closed = True
                     break
-                if bare is None:
+                if not strict and bare is None:
                     bare = bare_reply(text)
             elif kind == TURN_END:
                 turn_ended = True
+                if strict:
+                    closed = True
+                    break
         if closed:
             break
     if not fresh and not delivered and start:
@@ -605,6 +702,12 @@ def _job_matches(meta, job):
     return isinstance(allocation, dict) and job is not None and str(allocation.get("job")) == str(job)
 
 
+def replica_needs_local(info, durable_path):
+    """Prefer the node copy when the durable replica is missing or behind."""
+    lag = (info.get("local_bytes") or 0) - (info.get("replicated_bytes") or 0)
+    return lag > 0 or not os.path.isfile(durable_path)
+
+
 def managed_codex_threads(codex, floor):
     """Managed Codex (``codex_state_runner``): the runs under
     ``<durable_root>/codex/<scope>/runs/`` whose ``run.json`` names this
@@ -652,9 +755,8 @@ def managed_codex_threads(codex, floor):
             path = durable_path
             info = threads.get(tid) if isinstance(threads, dict) else None
             if isinstance(info, dict) and local_run:
-                lag = (info.get("local_bytes") or 0) - (info.get("replicated_bytes") or 0)
                 local_path = os.path.join(local_run, "home", "sessions", info.get("relative_path") or "")
-                if (lag > 0 or not os.path.isfile(durable_path)) and os.path.isfile(local_path):
+                if replica_needs_local(info, durable_path) and os.path.isfile(local_path):
                     path = local_path
             if not os.path.isfile(path):
                 continue

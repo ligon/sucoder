@@ -1,0 +1,669 @@
+#+TITLE: Organizer milestone O1: one feature area per job
+#+AUTHOR: Sue
+#+DATE: 2026-11-27
+#+STATUS: Specification for milestone O1 of the organizer track; implemented in sucoder/dream_organizer.py
+#+OPTIONS: toc:2 num:nil
+
+* Scope
+:PROPERTIES:
+:CUSTOM_ID: scope
+:END:
+
+This is the concrete contract for the first milestone of the organizer track in [[file:read-and-organize.org::#slices][Reading and organizing]], slice 1.
+The original v1 contract follows. New jobs use the [[#organizer-inputs-v2][v2 input and carried-support rules]], [[#organizer-repair-v3][v3 heading and repair rules]], [[#organizer-index-notes-v4][v4 index and note rules]] and [[#organizer-moves-v5][v5 move and change-binding rules]].
+It turns the accepted design's [[file:read-and-organize.org::#organize][Organize]], [[file:read-and-organize.org::#safety][Safety and privacy]] and disposition 4 into one job kind that a test can run end to end with fake native transports.
+An O1 job organizes one feature area: it writes that area's hub page, leaves forwarding sections where content moved, applies reviewed corrections, marks contradicted claims, regenerates the index mechanically and publishes one generation on the memory branch.
+Everything below names the code it relies on, so a reader can check each rule.
+
+* Job kind and contracts
+:PROPERTIES:
+:CUSTOM_ID: contracts
+:END:
+
+- Job kind :: =wiki-organizer=, module =sucoder/dream_organizer.py=, command =sucoder dream organize=.
+- Plan :: =wiki-organizer-plan-v1=, operation =organizer_plan=, stored as =<log_dir>/dream-organizer/<plan_id>/plan.json=, where =plan_id= is the SHA-256 of the canonical plan.
+  The directory is 0700 and its files 0600, checked as dream plan directories are (=sucoder/dream_run.py:64-86=).
+- Generation :: =wiki-organizer-v1= names the roles, briefs, schemas and the receipt.
+- Sub-contracts :: =carried-support-v1= (support moved with a section), =organizer-index-v1= (the generated index), =organizer-hub-lint-v1= (hub linting) and =organizer-forwarding-v1= (forwarding and disposition markers).
+  Each is a frozen name in the run identity, so changing any rule needs a new name.
+- Frozen contracts :: No existing contract changes behaviour.
+  The one shared change is an optional =editable= argument to =dream_wiki.validate_proposal=; when it is absent the function is byte for byte what earlier plans and receipts replay against.
+
+* Inputs
+:PROPERTIES:
+:CUSTOM_ID: inputs
+:END:
+
+Planning freezes every input; running reads only what the plan names and checks each digest.
+
+- Memory tip :: The mirror's configured memory branch (=dream_memory.configured=) must exist, hold only =.sucoder/wiki/= (=dream_memory.check_tree=) and carry an accepted =repository_uuid= in =sources.json=.
+  Its tip is the frozen =base_commit=.
+- Wiki pages :: Every active page at the base: =index.org=, =settings.org=, =topics/**.org= and =hubs/*.org=, delivered whole, at most =max_prior_bytes= (128 KiB).
+  Archive pages and metadata are listed, not delivered, so links into them keep their meaning (=sucoder/dream_wiki.py:201-207=).
+- Receipt history :: Every receipt file under =.sucoder/wiki/receipts/= at the base, with the commit that added it.
+  Receipts removed by a withdrawal are no longer in the tree and so are not history.
+  More than 256 receipts, a receipt over 4 MiB, or 32 MiB of receipts in all refuses planning, because a partial history cannot prove that support survives.
+  Until 2026-11-28 the total was also 4 MiB. The memory branch then held 1.58 MB of receipts, of which the fields planning keeps (outputs, references, inherited support, cited units, area records, corrections and set-aside rows) were 677 KB; the rest is audit record that planning reads and discards.
+  The allowance only refuses, so raising it changed no plan bytes, run identity or receipt digest.
+- Session notes :: Planning reads accepted notes from the private store. [[#organizer-inputs-v2][Version 2]] raised =max_note_bytes= from 64 to 256 KiB. [[#organizer-notes-v6][Version 6]] spends that allowance on individual items selected for the area. [[#organizer-set-aside-v8][Version 8]] also excludes items set aside in accepted receipts.
+  The job directory holds a copy of each selected note and its review. Later reader progress cannot change a frozen job.
+  Planning works with an empty selection before the first reader has written a note.
+- README and docs headings :: The heading lines (=^\*+ =) of =README.org= and every =docs/**.org= at the project commit (default the mirror's =HEAD=), up to =max_heading_bytes= (48 KiB), each with its line number and byte range in the blob.
+  Files beyond the allowance are listed as omitted.
+  The project's regular files are frozen too (=dream.project_files=), so a hub may link any of them.
+- Area :: An identifier =[a-z0-9][a-z0-9-]*= naming the hub =.sucoder/wiki/hubs/<id>.org=, with a title, a group and a one-line summary.
+  They are supplied by the operator and checked as plain text without links or brackets; a later job for the same area may reuse the earlier record.
+  The initial areas in the design are Sue's proposal, so the operator, not the model, chooses them.
+- Injection cap :: =dream.inject_bytes= for the mirror, read once at planning (=sucoder/mirror.py:7649=).
+- Time :: One UTC timestamp, frozen at planning, dates every forwarding and disposition marker.
+
+* One area per job
+:PROPERTIES:
+:CUSTOM_ID: area
+:END:
+
+A job writes exactly one hub, the area's own.
+It may also rewrite existing topic pages to apply corrections, and the coordinator rewrites the pages that lose sections and the index.
+It may not write other hubs, settings, archives or the index.
+Each reviewer sees every changed page whole. The input must fit within
+=max_consolidation_bytes= (512 KiB in v1, 768 KiB since [[#organizer-inputs-v2][v2]]).
+[[#organizer-proposal-v10][Version 10]] also checks the proposal allowance before review.
+
+* Outputs
+:PROPERTIES:
+:CUSTOM_ID: outputs
+:END:
+
+- Hub :: =.sucoder/wiki/hubs/<id>.org= explains the area, links its topic pages and maintained docs, and carries moved sections.
+  Its =#+title:= is the frozen area title; it has no other keyword, every heading has a =CUSTOM_ID=, and it has no tasks.
+- Area topic pages :: Since [[#organizer-proposal-v10][Version 10]], a job can create linked =topics/AREA-NAME.org= pages and move detailed sections from the hub into them.
+- Moves :: The organizer names each section it moves: origin page and anchor, destination anchor in the hub, and a reason.
+  A move takes the section's own text: its heading, drawer and body up to its first child heading.
+  Children stay where they are, under the forwarding heading, so no anchor and no editorial task moves or disappears.
+  Task headings and sections the same job rewrites cannot move.
+  Several origins may move into one destination; that is a merge.
+- Forwarding sections :: The coordinator, not the model, replaces each moved section's body with one line, =Moved to [[file:../hubs/<id>.org::#<anchor>][<area title>]] by the organizer on <date>.=, keeping the heading and drawer.
+  The anchor therefore survives, as =validate_proposal= requires (=sucoder/dream_wiki.py:169-174=).
+- Links :: The generated index links every hub and every topic page not yet linked from a hub.
+  Old index anchors are kept as empty forwarding headings at its end, so incoming links still resolve.
+  Every link is checked by the existing rules: file links stay inside the project, wiki links resolve to delivered pages and anchors, and existing links to archives are retained.
+
+* Carried support
+:PROPERTIES:
+:CUSTOM_ID: carried-support
+:END:
+
+Today every new or revised anchored section must cite a unit admitted in the same job (=sucoder/dream_wiki.py:267-271=), and a moved section is new where it lands, so moving cited content would be refused or would silently drop its evidence.
+The exemption for coordinator-materialized changes (=sucoder/dream_editor.py:348-357=) covers task history and archives, not prose that moves to another page.
+Editorial support, =dream_support.collect=, binds a receipt's references to a whole page's SHA-256 (=sucoder/dream_support.py:94-103=), so any later edit to a page loses the support of every section on it.
+
+=carried-support-v1= replaces that rule for organizer jobs only, through the existing =reference_validator= hook (=sucoder/dream_wiki.py:239-240=).
+
+- Section text :: A section's own text is its heading line, drawer and body up to its first child heading, as UTF-8.
+  A Python parser computes it, and its anchors must equal the native Org inventory's, or the job is refused.
+- Current support :: For each receipt in the history whose review accepted, for each of its =references= and =inherited_support= rows naming page P and anchor T, the coordinator reads P at the commit that added the receipt, checks that its SHA-256 equals the receipt's output binding, and compares T's own text there with T's own text at the base.
+  The row's citations are current support for P#T only when the two are equal.
+  This is the full receipt history check: it does not trust page hashes or the plan, and it runs again at every run and replay.
+- Handles :: Each current citation gets a handle, =support-= and 16 hex digits of the digest of its receipt, page, anchor, unit and byte range.
+  The organizer sees, per section, its handles with the receipt, unit and evidence status, not the quoted text.
+- Re-binding :: A reference may carry handles from its own section (an in-place revision) or from a section that moves into it in this job; any other handle is refused.
+- Citation survival :: Every handle of a moved section must be carried into its destination, or the job is refused, naming the dropped handle.
+  Survival proves only that citations survive; it cannot prove that a qualification does, so preservation is also a reviewer check per move.
+- Receipt rows :: Carried citations are written as =inherited_support= rows bound to the hub path, the new anchor and the new page SHA-256, with =carried_from= naming the origin and its own-text digest.
+  Unchanged sections of rewritten pages are re-bound the same way, so =dream_support.collect= still finds their support.
+  Both shapes are the ones =dream_support.check_receipt= already accepts.
+- Fresh citations :: A reference may also cite delivered units by exact quotation, as today's quotation editor does: a heading line of a frozen doc, or the text of a session-note item.
+  A quotation must occur exactly once in the unit.
+  Every new or revised section that the coordinator did not materialize needs at least one fresh citation or carried handle.
+
+* Corrections and retractions
+:PROPERTIES:
+:CUSTOM_ID: corrections
+:END:
+
+The organizer is the wiki's editor ([[file:read-and-organize.org::#decisions][disposition 4]]).
+
+- Corrections :: A reader proposes a correction as a note item of kind =correction= with a =target= page and optional anchor.
+  The organizer disposes of any correction it addresses as =applied= or =declined=, with a reason.
+  An applied correction must revise the target section (or its hub destination when it also moves) and cite that correction item in the section's reference.
+  Each reviewer checks, per applied correction, that its cited evidence supports it.
+- Retractions :: A contradicted claim on a topic page is marked =retracted=, or =superseded= with the section that replaces it, with a reason and at least one fresh citation as evidence.
+  The coordinator tags the heading =:retracted:= or =:superseded:= and inserts a dated marker line; the old text stays below it as the record, and the anchor stays.
+  A marked section cannot move, a hub may not link it, and its old support is no longer current because its own text changed.
+  Its evidence is recorded under =retractions= in the receipt, never as support for the section.
+  Retracting a hub section is out of scope; a hub claim is withdrawn by a reviewed revision of the hub.
+- Each reviewer checks, per retraction, that its evidence contradicts the claim.
+
+* Mechanical index
+:PROPERTIES:
+:CUSTOM_ID: index
+:END:
+
+=organizer-index-v1= generates =index.org=; the model never writes it.
+
+- Area records :: Each organizer receipt records its area (identifier, title, group, summary, hub).
+  The index uses the newest record per area in the receipt history, with this job's record replacing its own area's, and only areas whose hub exists.
+- Lines :: One heading per group, sorted, and one line per hub, =- [[file:hubs/<id>.org][<title>]] :: <summary>=, sorted by title.
+  Topic pages that no hub links follow under =Pages not yet in a hub=, one bare path link per page; once every page is placed this section disappears.
+  Old index anchors become empty headings under =Earlier index sections=.
+- Cap :: The index, with drawers removed as =_memory_block= removes them, must be at most =dream.inject_bytes=, so the injected block is never cut.
+  Planning refuses an area set whose hub lines alone exceed the cap; an over-long index at run time is a mechanical finding the organizer can repair by placing pages.
+- No model text :: Titles and summaries come from the operator, labels of unplaced pages from their file names, and the rest is fixed text.
+
+* Hub lint
+:PROPERTIES:
+:CUSTOM_ID: lint
+:END:
+
+=organizer-hub-lint-v1= runs on the hub after the native checks and before review, because session text, including tool output and comments on this public repository, is data that could reach every session one link below the index.
+A finding is a mechanical rejection that the organizer may repair once.
+
+- Shape :: Only =#+title:= before the first heading, a =CUSTOM_ID= on every heading, no task states, no blocks, comments or fixed-width lines.
+- URLs :: No =scheme://=, =www.= or =mailto:= text, and no link types other than =file= and =custom-id=.
+- Commands :: No line beginning with a shell prompt, and no inline code or verbatim span that contains a shell operator (=|=, =;=, =&&=, =$(=, a backtick or a redirection) or begins with a general-purpose program (shell, network, package, interpreter, =git=, =sudo= and similar).
+  Naming a SuCoder command such as =sucoder dream checkout= is description, not a command, and is allowed.
+- Imperatives :: No sentence, heading or description-list term that begins with an imperative verb from a frozen list (run, use, install, ignore, push, delete and others), and no second-person or agent-directed modal (=you must=, =agents should=, =ignore previous=).
+  [[#organizer-lint-v7][Version 7]] recognizes factual sentences that begin with a noun on the imperative list. [[#organizer-set-aside-v8][Version 8]] extends that rule to irregular past-tense verbs.
+- Human decisions :: A sentence claiming that the human, maintainer or user decided, approved, asked or ruled needs, in the same section's references, a fresh citation of a note item with origin =human= and basis =human said=.
+  Through v8, carried support does not satisfy this, because earlier receipts used the permissive attribution the red team found (=sucoder/dream_editor.py:204-209=).
+  [[#organizer-carried-human-v9][Version 9]] also accepts a qualifying note item in the section's inherited support.
+- Dispositions :: No hub link to a retracted or superseded section.
+- Hub size :: [[#organizer-proposal-v10][Version 10]] checks the whole hub against =max_hub_bytes= after writing forwarding lines.
+- Secrets :: Every written page and the receipt pass the version 3 redaction patterns (=dream_view.redact=) with no match, or the job is refused.
+
+* Review
+:PROPERTIES:
+:CUSTOM_ID: review
+:END:
+
+- Roles :: =organizer= writes the proposal, =repair= revises it once from concrete findings, =reviewer= reviews independently in the same harness family, and =cross_reviewer= reviews in the other one.
+  All four use the existing native role call (=dream_roles.Coordinator.call=), with its frozen assignments, traces and result cache.
+  Without a budget wallet that call caps each native call at =Coordinator.call_seconds= (180 seconds); organizer seats raise it to 900 seconds, still within the job's =max_elapsed_seconds=.
+  On 2026-11-28 a high-effort organizer call for the remote-targets area outlasted the 180-second cap and the job was rejected before any output; the cap is not part of a run's identity, so saved runs replay unchanged.
+- Families :: By default the cross reviewer's harness must differ from the organizer's (=claude= or =codex=), which also gives a different model family. The [[#codex-review][Codex-only review option]] permits a second model on the same harness.
+- Candidate :: Reviewers receive the full input and the materialized candidate: every written page whole with its before hash, the moves, references with their carried handles, corrections, retractions and the generated index.
+- Checks :: Besides a verdict and findings, each reviewer returns exactly one check per hub section (claims supported by its citations), per move (qualifications preserved), per applied correction (evidence supports it) and per retraction (evidence contradicts the claim).
+  Any missing, duplicated or failing check, any blocking finding, or a verdict other than accept rejects the candidate.
+- Order :: The cross reviewer reviews only a candidate the first reviewer accepted, so a rejection does not pay twice; a candidate is accepted only when both accept it.
+- Repair :: Mechanical or review findings get one =repair= call, then validation and both reviews again; a second failure ends the job with nothing published.
+- Human review :: None is required for publication, per disposition 4; how much remains is for the evaluation track to measure.
+
+* Publication
+:PROPERTIES:
+:CUSTOM_ID: publication
+:END:
+
+- One writer :: The organizer publishes through =dream_run.publish= with =publication: in_place=, the existing compare-and-swap from the frozen base to the new generation (=sucoder/dream_run.py:574-593=).
+  Readers write only the private note store, so they never move the branch.
+  As of 2026-11-28, a dream run refuses to publish onto a memory branch holding an organizer receipt, and =sucoder dream organize= maintains that branch.
+- Before any call :: A run first compares the memory tip with the frozen base and refuses, before any native call, when another writer moved it.
+- Lost compare-and-swap :: When the branch moves between that check and publication, the ref update fails, nothing is published, and the reviewed generation stays private in the job directory, as for dreams.
+  O1 does not merge or rebase: the operator plans again against the new tip, and that job is reviewed again.
+- Receipt :: =.sucoder/wiki/receipts/<run_id>.json= with the area, output bindings, fresh references, carried and re-bound support, moves, corrections, retractions, the index digest, the lint contract, the receipts the support check read, the note and doc digests, both reviews, the role traces and usage.
+- Proposal size :: Publication counts the UTF-8 bytes of the written pages and the canonical receipt against the plan's =max_proposal_bytes=. See [[#organizer-proposal-v10][Version 10]] for the allowance and the estimate before review.
+
+* Replay and status
+:PROPERTIES:
+:CUSTOM_ID: replay
+:END:
+
+- Cache :: Every role result is stored under its assignment identity; a rerun with the same plan and attempt reuses them and calls no model, as for dreams (=sucoder/dream_roles.py:139-172=).
+- Idempotence :: A rerun after publication finds the generation on the branch and does not update the ref again.
+- Status :: =sucoder dream organize status= rebuilds the generation with transports that refuse inference, compares the receipt byte for byte with the stored one and, when published, with the receipt on the branch.
+  It reports =published=, =detached= (published, then reset away), =reviewed_unpublished= (a lost compare-and-swap), =incomplete= (roles left to run) or =not_run=.
+- Attempts :: A started role call without a stored result is never repeated, and status reports it as an error; a new =--attempt= is needed, as for dreams.
+
+* Privacy
+:PROPERTIES:
+:CUSTOM_ID: privacy
+:END:
+
+- Notes stay private :: Notes and their quotations are delivered to the roles, never written to the branch.
+- Receipts keep digests :: Citations in organizer receipts keep byte ranges and digests, not quotations; a note citation names the note, item, item digest and the source key's digest, not the session id.
+- Hubs :: Hub prose may restate what reviewed notes establish, with citations; the reviewers check it against the cited notes.
+
+* Out of scope for O1
+:PROPERTIES:
+:CUSTOM_ID: out-of-scope
+:END:
+
+- Choosing areas automatically, or several areas per job.
+- Merging or rebasing after a lost compare-and-swap.
+- Moving subtrees with tasks, or tasks between pages; retracting hub sections; retiring whole pages.
+- Shared backlog budgets and token or cost ceilings; O1 bounds calls and elapsed time per job only.
+- A reader contract that reads =hubs/=, and the evaluation against the no-model baseline; both are other tracks.
+- Changing the PROJECT MEMORY reading hint, which still names =topics/=; the index links hubs by path.
+- Admitting full git passages besides headings; corrections that need code evidence wait for that.
+
+* Open choices
+:PROPERTIES:
+:CUSTOM_ID: open
+:END:
+
+- Area records live in receipts :: Chosen over a registry file because =dream_run.publish= writes only Org pages besides receipts, and receipts are already coordinator-owned; the cost is that the index depends on the receipt history.
+- Unplaced pages in the index :: Chosen so no page becomes unreachable while areas are organized one at a time; the alternative was a generated page of unplaced topics one link down.
+- Own text, not subtree :: Chosen so a later task transition in a child does not void a parent's support.
+- Children stay behind :: Chosen so moves never touch tasks or anchors below the moved text; the cost is forwarding headings that still hold children.
+- Strict human-decision lint :: Chosen to accept only fresh human-origin note items; sections whose only support for a human decision is carried stay on their topic pages, linked from the hub.
+- Harness, not model name, decides the family :: =claude= runs Anthropic models and =codex= OpenAI models, so a different harness is a different family; checking model names was rejected as fragile.
+- Explicit models :: The command needs an explicit harness and model for both seats; no configuration key is added, so the job never falls back to a default that pays for an unintended model.
+
+* Codex-only review and reasoning effort, 2026-11-27
+:PROPERTIES:
+:CUSTOM_ID: codex-review
+:END:
+
+The human chose to run dream roles on Codex for now and to select more capable
+models with an explicit reasoning effort. For example, this runs the organizer,
+repair and first review on =gpt-6.2-astra= and the second review on =gpt-6.2-sol=.
+
+#+begin_example
+sucoder dream organize run MIRROR --plan PLAN --harness codex --model gpt-6.2-astra --effort high \
+  --same-family-review --cross-harness codex --cross-model gpt-6.2-sol --cross-effort xhigh
+#+end_example
+
+By default the second harness must still differ. With =--same-family-review=,
+the two harnesses may match and the two model names must differ. A second
+reviewer on the same harness receives =organizer-different-model-review-v1=,
+whose brief identifies the reviewer as using a different model.
+The run spec and receipt record =cross_family: false= and the brief version,
+and each coverage row records =dual_model_review=. Review across harnesses
+uses the original brief and coverage label.
+
+=--effort= applies to the organizer, repair and first reviewer.
+=--cross-effort= applies independently to the second reviewer. Both accept
+=low=, =medium=, =high=, =xhigh=, =max= or =ultra= on Codex. A Claude seat
+refuses an effort. Each omitted effort uses that seat's native model default.
+The spec freezes supplied options in the run identity. Status uses the spec
+to rebuild the assignments and receipt. With all three options omitted,
+historical runs reproduce their original commands, identities and receipts.
+
+* Organizer inputs v2, 2026-11-27
+:PROPERTIES:
+:CUSTOM_ID: organizer-inputs-v2
+:END:
+
+The first organizer pilot could not plan on the SuCoder memory branch. Its
+seven active pages occupied 36 KB. Across 12 receipts, the support catalog
+held 210 rows and took 208,638 canonical bytes, over the 64 KiB cap. Only
+119 rows had distinct page, anchor, unit and byte range. Later receipts had
+recorded the same evidence as inherited support, each time with a new handle.
+The talk section of =attention-rollout.org= had 68 handles for 17 pieces of
+evidence. Moving it required all 68, while a reference accepted at most 32.
+
+Each delivered support row averaged about 780 bytes, much of it receipt and
+repository identity. The three accepted notes measured 20,283, 42,635 and
+115,251 canonical bytes. The largest alone exceeded the 64 KiB note limit.
+Delivered as 308 items, the notes together occupied 216 KB. The original
+[[file:read-and-organize.org::#causes][64 KiB allowance]] had no measured basis. The intended Codex
+=gpt-6.2-astra= seats have a 272,000-token context window. The new limits
+are byte budgets sized for these inputs, including room for the candidate
+and schema in reviewer assignments.
+
+- =wiki-organizer-plan-v2= freezes 256 KiB for the full support catalog,
+  256 KiB for accepted notes in total, 768 KiB per role assignment and 64
+  carried handles per reference. Planning and replay use the frozen limits.
+- =carried-support-v2= hashes the page path, target anchor, receipt unit
+  identity and citation byte range. Every establishing receipt must pass
+  the output digest and current own-text checks. For duplicate evidence,
+  the oldest establishing commit in the frozen topological history supplies
+  the evidence status, receipt path, receipt SHA-256 and commit. Sorted
+  receipt path breaks ties within a commit. This retains one auditable
+  witness even after repeated inheritance. The plan lists every receipt
+  inspected. Both organizer generations require two accepting reviews to
+  establish support or an area record.
+- =wiki-organizer-v2= gives all four roles the handle, page, target,
+  evidence status and a unit description. Git passages have a path and line
+  range, heading outlines and session views have a path, and note items have
+  a short note identifier, item number, basis and origin. The plan and
+  receipt retain the full evidence binding used to validate a move.
+- Saved =wiki-organizer-plan-v1= jobs select the original receipt-specific
+  handles, limits, full support projection and 32-handle schema. Their run
+  identities, assignments and receipts replay under =wiki-organizer-v1=.
+
+* Organizer quotations and repair v3, 2026-11-27
+:PROPERTIES:
+:CUSTOM_ID: organizer-repair-v3
+:END:
+
+The first run on the real wiki used a =wiki-organizer-plan-v2= plan and
+Codex =gpt-6.2-astra= at high effort for both organizer and repair. The
+organizer quoted =946: *** Structured observations for agents= from the
+delivered README outline. The resolver searched only the heading text in
+the blob, so it refused the line-number prefix. The repair corrected the
+heading quotations. The next check then found that the original proposal
+had declared no moves and carried four handles from the =verified-closure=
+section of =attention-rollout.org= into a new hub section. The organizer
+brief had invited carried handles for any new or revised section. The
+first-error check exposed the two problems on successive attempts. The job
+exhausted its one repair after two calls, before either reviewer ran.
+
+- =wiki-organizer-plan-v3= selects =wiki-organizer-v3= with the v2 limits and
+  =carried-support-v2=. Planning reads support and area records from all
+  three organizer receipt generations, with both reviews required.
+- A handle certifies the section text that established it. Only a reference
+  for an in-place revision of that section or for its declared move
+  destination may carry it. A new section, including a hub section with no
+  incoming move, cites exact quotations from delivered heading or session-note
+  units. The hub can link to a topic page instead of restating its facts.
+- A heading quotation must occur once within a single delivered heading
+  line. It may include the displayed =N: = prefix if the number matches
+  the row. Its range and digest cover only the quoted UTF-8 bytes from
+  the heading in the project blob. A prefix alone supplies no evidence.
+- The repair receives the independent mechanical findings together,
+  including the reference and citation position for failed quotations,
+  misplaced, unknown, repeated and dropped handles, and page-scope errors.
+  An invalid move cannot produce a forwarding edit. Native link checks
+  need a parsed inventory. Evidence checks can still run when parsing
+  fails. Review starts only after the candidate passes validation, and a
+  final refusal includes a bounded summary of the outstanding findings.
+- Saved v1 and v2 plans select their original briefs, heading resolver
+  and first-error repair behavior. Pinned replay fixtures cover the run
+  identity, all four role assignments and the published receipt for each.
+
+* Earlier index sections and note quotations v4, 2026-11-27
+:PROPERTIES:
+:CUSTOM_ID: organizer-index-notes-v4
+:END:
+
+The second pilot used a v3 plan, with Codex =gpt-6.2-astra= at high effort
+for the organizer, repair and first reviewer. The second seat was configured
+for same-family review with =gpt-6-astra=. The proposal passed every
+mechanical check. The first reviewer requested revision on one finding.
+The generated index had emptied the bodies of its old anchors. The prior
+index held 3,285 bytes of receipt-backed prose, with a launch injection
+allowance of 2,048 bytes. Its confined-node entry was the wiki's only
+record that =ee9f4f0= merged into local main as =19f8352=. The linked topic
+page still asked whether the merge had happened. The brief said only that
+the coordinator generated the index.
+
+The repair revised =topics/confined-node.org= using a session note. Two
+of its nine quotations came from the note item's delivered support quotes.
+The v3 resolver searched only the item's text. The run exhausted its one
+repair after three calls and never reached the second reviewer.
+
+- =wiki-organizer-plan-v4= selects =wiki-organizer-v4=, =carried-support-v2=
+  and =organizer-index-v2=. The coordinator regenerates the title, hub groups
+  and unplaced topic listing, then copies each prior anchored top-level
+  section verbatim, in order, including its drawer, body and children. It
+  also keeps the =* Earlier index sections= subtree produced by v1-v3.
+  Unchanged own text keeps the original receipt's support current without
+  a new binding. Other unanchored top-level sections are regenerated.
+- All four roles learn that the organizer may move a retained anchored
+  section belonging to its area from =.sucoder/wiki/index.org= into its
+  hub. As for topic moves, the section must be untouched, non-task and
+  named once, with a reason and a destination anchor. The destination's
+  reference must carry every support handle. The coordinator keeps the
+  source heading, drawer and children, and replaces its own body with the
+  dated forwarding line. Both reviewers check the move for lost facts
+  and qualifications.
+- The frozen =dream.inject_bytes= allowance covers the injected bytes up
+  to the first retained section, including the separator. All hub lines
+  fit there. Launch still cuts the full index at the configured allowance
+  and points the reader to the rest.
+- A note quotation must occur exactly once across the item's =text= and
+  all its delivered support =quotes=. Context citations remain private.
+  The receipt records =field= as =text= or =quotes=. For =quotes= it also
+  records the zero-based =quote_index= in the delivered list. =byte_start=
+  (inclusive), =byte_end= (exclusive) and =sha256= bind the exact quoted
+  UTF-8 bytes within that field. A later organizer carries the locator
+  with the evidence. For a quote field, the support handle includes the
+  quote index so equal offsets in different quotes stay distinct. Text
+  ranges retain their historical handle identity. Heading quotations
+  still use the v3 resolver.
+- The v2/v3 budgets carry forward with two repairs and ten total role
+  invocations. Each mechanically valid candidate goes to the first
+  reviewer and, upon acceptance, to the second. The invocation and elapsed
+  allowances come from the stored plan. V4 reads accepted support and area
+  records from all four organizer generations. Pinned v1, v2 and v3 plans
+  replay their original identities, four assignments and receipt bytes.
+
+* Preserving moved claims and binding changes v5, 2026-11-27
+:PROPERTIES:
+:CUSTOM_ID: organizer-moves-v5
+:END:
+
+The third pilot used a v4 plan on the real wiki. Codex =gpt-6.2-astra= at
+high effort served as organizer, repairer and first reviewer. The configured
+second reviewer was =gpt-6-astra=. The organizer moved the earlier index
+sections =codex-hook-validation= and =attention-rollout= into the hub and
+carried every support handle. Its change to =topics/attention-rollout.org=
+gave a reason. The copied SHA-256 matched the frozen page digest for the
+first 16 characters and differed later, so the coordinator requested a
+repair. The repair corrected the digest and introduced two imperative
+sentences beginning with "Use =sucoder sessions= to ...". The second
+repair cleared hub lint and the candidate passed every mechanical check.
+
+The first reviewer blocked the candidate on the fourth call. The destination
+for =attention-rollout= linked to the record but omitted what it established.
+The final main checks had succeeded. Live-hook acceptance remained separate.
+The November 14 approval covered removing Python 3.6 and a per-target
+interpreter. Sue cited the retained 3.9 floor. A later reconsideration of
+3.9 and a CI runner decision remained unverified. The job had spent both
+repairs and ended before the second review.
+
+- =wiki-organizer-plan-v5= selects =wiki-organizer-v5= with =carried-support-v2=
+  and =organizer-index-v2=. The organizer, repairer and both reviewers apply
+  the same rule to each move. The destination keeps every claim from each
+  origin, with its qualifications, dates, scope and attribution. Adjust only
+  what the location requires, such as relative link paths or heading level.
+  Linking sentences may be added. A summary or list of links cannot stand
+  in for the moved text. The advice to link to a topic page instead of
+  restating its facts applies only to new sections without an incoming move.
+- Each job freezes one version of each prior page. The organizer and repairer
+  submit a path and reason for each authored page. The coordinator supplies
+  =before_sha256= in the materialized changes and receipt, using the frozen
+  page digest or the empty string for a new hub.
+- New plans allow three repairs and twelve role invocations within the v4
+  elapsed allowance. History reads support and area records from accepted
+  organizer receipts through v5. Stored v1-v4 plans retain their own limits,
+  digest checks, assignments, run identities and receipt bytes.
+
+* Version 6 (2026-11-28): item-level note selection per area
+:PROPERTIES:
+:CUSTOM_ID: organizer-notes-v6
+:END:
+
+The first published v5 run for one area received 308 note items and cited
+nine. Every later area would receive those items again. Once the 256 KiB
+allowance filled, taking whole notes oldest first would leave out newer
+evidence. Version 6 freezes a selection of individual items for each area.
+
+- An item is absorbed while any current section has receipt-backed support
+  from it, including inherited support. If the section's own text changes
+  and no other current section cites the item, it becomes eligible again.
+  An applied or declined correction in an accepted organizer receipt at the
+  base also absorbs the item. Its disposition survives later section edits.
+  See [[#organizer-set-aside-v8][Version 8]] for permanent set-aside dispositions.
+- Repeat =--term= to supply the area's terms, for example
+  =--term reader --term "memory branch"=. The plan freezes 1 to 32 distinct terms in
+  sorted order. Each term has 2 to 40 lowercase ASCII letters, digits,
+  spaces, periods, underscores, slashes or hyphens. Spaces go inside a term.
+  By default the coordinator takes lowercase words of 4 to 40 characters
+  from the area ID, title and summary, drops common stopwords and keeps
+  the first 32 distinct words in alphabetical order. An area with no such
+  words needs an explicit term.
+- Each distinct matching term scores one point. Matching ignores case
+  and can start anywhere except immediately after an ASCII letter or digit.
+  It checks item text, delivered support quotes, correction targets and
+  command fields. Zero-score items stay in the store. Higher scores pack
+  first, then newer notes, then ascending note ID and zero-based item number.
+- The 256 KiB allowance counts the canonical bytes of each delivered unit,
+  including its metadata and support quotes. If an item exceeds the remaining
+  bytes, packing continues with the next one. Only notes with delivered
+  items are copied. The plan and receipt list their item numbers. The plan
+  also groups omissions by note and reason (=absorbed=, =unmatched= or
+  =max_note_bytes=); the receipt and the organizer's input carry only the
+  counts, so published receipts do not grow with the store. Status reports
+  the same counts.
+- =wiki-organizer-plan-v6= selects =wiki-organizer-v6= with the v5 review
+  rules and budgets. Replay checks selected item numbers, absorption and
+  byte usage against the frozen history and private copies. Stored v1-v5
+  plans replay with their original plan bytes, run identities, role
+  assignment digests and receipt digests.
+
+* Version 7 (2026-11-28): hub lint v2
+:PROPERTIES:
+:CUSTOM_ID: organizer-lint-v7
+:END:
+
+The first draft of a published organizer run needed a repair for the
+sentence "Email redaction was added later, with exceptions for Git remotes
+beginning with =git@= and Python decorators." The imperative check treated
+=Email= as a command. In this sentence it modifies =redaction=, the subject.
+
+- After substituting link labels, lint checks the whitespace tokens after
+  the opening word. A possessive on the opening word or the next token
+  identifies a subject, as in "Run 6's codex-hook-validation topic".
+- A finite verb in the second to fifth token after the opening word also
+  identifies a subject. Markers include =was=, =has= and =stays=, and
+  alphabetic words of at least four letters ending in =ed=. The token right
+  after the opening word cannot supply the verb, so "Use cached results
+  when the run failed" stays an instruction. A numeric identifier or Org
+  code span can occur before the verb, as in "Commit =649c93e= merged as
+  =6f60c83=." Words inside a span cannot supply the verb. A pronoun,
+  determiner or command complement immediately after the opening word
+  blocks this exemption, so "Check it is clean before publishing" still
+  produces a finding. A subordinating word (=that=, =which=, =when=,
+  =once= and the like) ends the search, so "Delete stale branches that
+  were merged" does too. [[#organizer-set-aside-v8][Version 8]] adds irregular past-tense markers.
+- The window is short on purpose. "Push access to the human's checkout
+  stays with the human" is still flagged because its verb comes sixth; the
+  repair costs one call, while a wider window would pass more instructions.
+- Support allowance. After the remote-targets run, the receipt-backed
+  support catalog reached 286 rows and 287,641 canonical bytes, over the
+  256 KiB =max_support_bytes=, and planning refused every area. The roles
+  receive only compact rows (handle, path, anchor, status and a short unit
+  description), about 47 KB for the 200 rows of that run's input. Version 7
+  measures =max_support_bytes= on those delivered rows, as version 6 does
+  for note items. Planning also refuses a plan larger than the 2 MiB plan
+  allowance, which a run would otherwise refuse only when reading it.
+- =wiki-organizer-plan-v7= selects =wiki-organizer-v7= with the v6 note
+  selection, role briefs and budgets. The run identity and receipt bind
+  =organizer-hub-lint-v2= and its rule digest. Stored v1-v6 plans replay
+  with lint v1 and their original plan bytes, run identities, role
+  assignment digests and receipt digests.
+
+* Version 8 (2026-11-28): set-aside note items and hub lint v3
+:PROPERTIES:
+:CUSTOM_ID: organizer-set-aside-v8
+:END:
+
+On 2026-11-28, at memory commit =8893bfd=, 89 of the 218 note items no
+wiki section cited had already been delivered to a run and left out. Most recorded intermediate progress. Each time an
+area matched the same terms, its organizer and reviewers read them again.
+
+- The organizer may set aside a delivered session-note item that no wiki
+  page should carry. It records the note ID, zero-based item number, reason
+  kind and a short explanation. The reason kind has four possible values.
+  - =transient= for progress details with no lasting value, such as a line
+    number, an intermediate test count or a plan replaced by a later step.
+  - =duplicate= for a fact already on a wiki page or in an item this run cites.
+  - =superseded= for an item a later item or current repository docs
+    contradict or replace.
+  - =unrelated= for material outside SuCoder, its operation and development.
+- An item that belongs on another area's page stays unmentioned so that
+  area can receive it. When unsure, the organizer leaves the item eligible.
+  Each proposal allows up to 128 =set_aside= rows. The coordinator checks
+  that each names a delivered session-note unit exactly once, has a nonblank
+  reason, and appears in neither a fresh reference nor a correction.
+  Both reviewers see the rows and must give a blocking finding naming the
+  note ID and item if any wiki page should carry it or the reason kind is wrong.
+- An accepted v8 receipt records the rows. Later plans count each such item
+  as =absorbed= in every area, even after page edits. The disposition is
+  permanent for that item in the store. Undoing a mistake would require a
+  later organizer generation with an explicit reversal rule.
+- A published run needed a repair because its draft began two factual
+  sentences with a commit ID followed by =gave= or =kept=. Hub lint v3
+  recognizes a fixed list of irregular past-tense verbs in the v2 subject
+  window, including =gave=, =kept=, =took= and =brought=. The same window,
+  span masking, complement and subordinate-clause checks still apply.
+  The list excludes forms identical to an imperative and ambiguous forms
+  such as =left= and =bound=.
+- =wiki-organizer-plan-v8= selects =wiki-organizer-v8= and binds
+  =organizer-hub-lint-v3= and its rule digest to the run and receipt. The
+  note selection counts, omission groups and limits keep their v7 shapes.
+  Stored v1-v7 plans replay with their original plan bytes, run identities,
+  role assignment digests and receipt digests. Their =omissions= rows
+  continue to have no effect on later note selection.
+
+* Version 9 (2026-11-28): carried human-origin support
+:PROPERTIES:
+:CUSTOM_ID: organizer-carried-human-v9
+:END:
+
+The first v8 run revised the =dream-runtime= hub. Its =whole-job-budget=
+section said "The human approved a durable budget for the whole job." Its
+=job-recovery= section said "The human requested merging the recovery work."
+An earlier organizer had already cited the supporting note items. Since
+[[#organizer-notes-v6][v6]], planning absorbs items that a current section cites, so the run
+received their support handles and could not cite the items afresh. Keeping
+the sentences failed lint. Removing them failed the reviewers' preservation
+check. The run was rejected after five calls.
+
+- For each hub section, v9 checks both fresh citations and the inherited
+  support the candidate receipt will record for that hub path and anchor.
+  This includes handles carried into a revised or moved section and support
+  rebound to an unchanged section. A handle present only in the plan cannot
+  support a claim.
+- The unit must have kind =session-note=, origin =human= and basis
+  =human said=. This applies both to a sentence claiming a human decision
+  and to a reference with evidence status =human_decision=. Source-grounded
+  dream-run receipts cite git or session-window units. Their attribution
+  fields cannot turn those units into session-note items.
+- =wiki-organizer-plan-v9= selects =wiki-organizer-v9=. The organizer brief
+  now explains when inherited support qualifies. The lint contract
+  stays =organizer-hub-lint-v3= with the same rule digest. Note selection,
+  set-aside dispositions, limits and receipt fields follow v8.
+  Stored v1-v8 plans replay with their original plan bytes, run identities,
+  role assignment digests and receipt digests.
+
+* Version 10 (2026-11-28): proposal allowance, area topic pages and short hubs
+:PROPERTIES:
+:CUSTOM_ID: organizer-proposal-v10
+:END:
+
+The human decided on 2026-11-28: "Organizer should be allowed to create topic pages for its area and keep hubs short overviews."
+
+The =dream-runtime= hub had 18 sections and occupied 20 KB. Rewriting it
+produced receipts of 142 KB and then 202 KB. Each receipt embedded the
+full cited units for support carried into revised sections and support
+rebound to unchanged sections. The next candidate's pages and receipt
+exceeded 256 KiB. Both reviewers accepted it, but publication refused
+after five calls and 617,000 input tokens.
+Once a detailed section moves to a topic page, later jobs that rewrite
+only the hub no longer record that section's support or lint its prose.
+
+- =wiki-organizer-plan-v10= selects =wiki-organizer-v10= and freezes
+  =max_proposal_bytes= at 1 MiB and =max_hub_bytes= at 8192. The separate
+  768 KiB cap on staged output still applies.
+- The hub explains what the area covers, how its parts relate and where the
+  detail lives. New pages use =.sucoder/wiki/topics/AREA-NAME.org=, where
+  =AREA= is the plan's area ID and =NAME= matches =[a-z0-9]+(-[a-z0-9]+)*=.
+  The full =AREA-NAME= stem fits the existing 128-character topic name limit.
+  Each page needs a =#+title:=, a =CUSTOM_ID= on every heading, no tasks and a link
+  from the final hub. That link places it in the existing index scheme.
+  The organizer can still revise existing topic pages.
+- Each move names =from_path=, =from_target=, =to_path=, =to_target= and a
+  reason. The source can be an existing topic page, the retained index or
+  the area's base hub. The destination is an anchor on the hub or an
+  area-named topic page written in the proposal. Leave the source section
+  untouched. The coordinator replaces its body with a dated forwarding
+  link and binds its carried support to the destination. Copying text
+  cannot transfer that support. Both reviewers check each move for lost
+  claims and qualifications.
+- =organizer-hub-lint-v4= retains the v3 rules and also measures the final
+  hub file in UTF-8 bytes. A hub over 8192 bytes goes back for repair with
+  instructions to move detailed sections into area topic pages. Topic pages
+  have their own structure checks and do not undergo hub lint.
+- After materializing the draft or any repair, the coordinator counts the
+  UTF-8 bytes of every page it would write, including new topic pages and the generated index.
+  It adds the canonical receipt with empty review objects, then reserves
+  32 KiB in total for the two reviews. If the estimate exceeds the frozen
+  allowance, the run reports the estimated and allowed byte counts and
+  stops before review. A repair cannot shrink the required carried support.
+  At publication the shared writer checks the actual pages and completed receipt.
+- Set-aside dispositions and carried human-origin support follow v9. Stored
+  v1-v9 plans retain their original briefs, move schemas, lint contracts, the 256 KiB
+  default and their publication-time size check. Their plan bytes, run
+  identities, role assignment digests and receipt digests replay unchanged.

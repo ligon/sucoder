@@ -1892,6 +1892,12 @@ def main(
         except ConfigError as exc:
             typer.echo(f"Configuration error: {exc}", err=True)
             raise typer.Exit(code=2) from exc
+    elif ctx.invoked_subcommand == "project":
+        # A project can start before its first source checkout or harness
+        # exists. Defer harness selection until an actual launch.
+        loaded_config = Config(human_user=pwd.getpwuid(os.getuid()).pw_name,
+                               mirror_root=Path("/var/tmp/coder-mirrors"))
+        is_default_config = True
     else:
         # Zero-config mode: derive configuration from the environment.
         try:
@@ -1975,6 +1981,40 @@ def main(
         "time_limit": time_limit,
         "x11": x11,
     }
+
+
+@app.command("project")
+def project(
+    ctx: typer.Context,
+    name: Optional[str] = typer.Argument(None, help="Project name (default: infer from the current project)."),
+    apply_only: bool = typer.Option(False, "--apply", help="Reconcile project.yaml and return without launching."),
+    harness: Optional[str] = typer.Option(None, "--harness", "-H", help="Select the local harness."),
+    agent: Optional[str] = typer.Option(None, "--agent", help="Legacy alias for --harness."),
+    model: Optional[str] = typer.Option(None, "--model", "-m", help="Select the model for this launch."),
+    private_home: Optional[bool] = typer.Option(None, "--private-home/--no-private-home", help="Use a persistent local Codex project home (default for subscription remote control)."),
+    sandbox: Optional[str] = typer.Option(
+        None, "--sandbox", "-s", metavar="MODE",
+        help="Sandbox for a new Codex launch: read-only, workspace-write, or danger-full-access.",
+    ),
+) -> None:
+    """Open a local agent project and its member checkouts."""
+    from .project_cli import CODEX_SANDBOX_MODES, run_project
+
+    config = _get_config(ctx)
+    if _get_active_target(ctx) is not None:
+        raise typer.BadParameter("project currently runs on the local host; omit --target.")
+    if apply_only and (harness or agent or model or private_home is not None or sandbox is not None):
+        raise typer.BadParameter("--harness, --agent, --model, --private-home and --sandbox require a launch; omit --apply.")
+    if sandbox is not None and sandbox not in CODEX_SANDBOX_MODES:
+        raise typer.BadParameter("Choose read-only, workspace-write, or danger-full-access.", param_hint="--sandbox")
+    command = _resolve_harness_command(harness=harness, agent=agent, agent_command=None)
+    try:
+        status = run_project(config, ctx.obj.get("config_path"), name, apply_only,
+                             command, model, _get_use_sudo_for_agent(ctx, config), private_home, sandbox=sandbox)
+    except (ValueError, OSError, ConfigError, MirrorError, CommandError) as exc:
+        typer.echo(f"Project error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    raise typer.Exit(code=status)
 
 
 def _require_managed_sync(config: Config, mirror: str) -> None:
@@ -2874,7 +2914,7 @@ def agents_run(
         None,
         "--harness",
         "-H",
-        help="Agent harness to use (e.g. claude, codex, gemini, aider, opencode, goose, kimi).",
+        help="Agent harness to use (e.g. claude, codex, agy, gemini, aider, opencode, goose, kimi).",
     ),
     model: Optional[str] = typer.Option(
         None,
@@ -3028,7 +3068,7 @@ def collaborate(
         None,
         "--harness",
         "-H",
-        help="Agent harness to use (e.g. claude, codex, gemini, aider, opencode, goose, kimi).",
+        help="Agent harness to use (e.g. claude, codex, agy, gemini, aider, opencode, goose, kimi).",
     ),
     model: Optional[str] = typer.Option(
         None,
@@ -5192,13 +5232,16 @@ def attention(
     logger = setup_logger("sucoder.attention", config.log_dir, verbose)
     debug_ssh = _get_debug_ssh(ctx)
     if not watch:
+        inventory: Dict[str, Any] = {}
         statuses, errors = _collect_attention(
             config, local_only=local_only, warm_only=False, logger=logger, debug_ssh=debug_ssh,
+            inventory=inventory,
         )
         now = _time.time()
-        _write_attention_cache(cache_path, cache_payload(statuses, errors=errors, now=now))
+        payload = cache_payload(statuses, errors=errors, now=now, inventory=inventory or None)
+        _write_attention_cache(cache_path, payload)
         if json_output:
-            typer.echo(json.dumps(cache_payload(statuses, errors=errors, now=now), indent=2))
+            typer.echo(json.dumps(payload, indent=2))
         else:
             typer.echo(render_table(statuses, now))
         for line in errors:
@@ -5247,22 +5290,23 @@ def _attention_local_dir(config) -> Path:
     return home / RECORD_DIR
 
 
-def _collect_attention(config, *, local_only: bool, warm_only: bool, logger, debug_ssh):
+def _collect_attention(config, *, local_only: bool, warm_only: bool, logger, debug_ssh, inventory=None):
     """``(statuses, errors)`` from this host and, unless *local_only*, each cluster.
 
-    One read per cluster: targets sharing a scheduler share ``$HOME`` and so
-    one record directory (``group_targets_by_cluster``).  *warm_only* uses
-    existing connections and never authenticates, for the unattended watcher.
+    The clusters come from one capture (sucoder.inventory, issue 172): one
+    round trip per query group, whose targets share an ``ssh -G``
+    resolution, returns squeue, the remote's user and Slurm cluster and the
+    hook records.  Each running allocation is one row, with its scheduler
+    source, job ID, classification and hook binding.  *inventory*, a dict,
+    receives the capture's sessions view for the cache and ``--json``.
+    *warm_only* uses existing connections and never authenticates, for the
+    unattended watcher.
     """
+    from . import inventory as inv
     from .attention import (
         RECORD_SUFFIX, mark_untracked, merge_statuses, parse_listing, parse_record,
         synthesize_idle_waits,
     )
-
-    def finish(found):
-        # Newest record per key; a Codex turn idle a minute is waiting (as
-        # Claude's own idle_prompt says); then live sessions with no record.
-        return mark_untracked(synthesize_idle_waits(merge_statuses(found), time.time()), live)
     from .sessions_report import group_targets_by_cluster, login_hosts_for
 
     statuses = []
@@ -5280,65 +5324,126 @@ def _collect_attention(config, *, local_only: bool, warm_only: bool, logger, deb
             statuses.append(parse_record(path.name[: -len(RECORD_SUFFIX)], text, source="local"))
     except OSError as exc:
         errors.append(f"local: could not list {local_dir} ({exc.strerror})")
-    if local_only or not config.targets:
-        return finish(statuses), errors
+    capture = None
+    cluster: list = []
+    if not local_only and config.targets:
+        from .attention import live_from_tmux, records_and_live_sh, split_records_and_live
+        from .sessions_report import LOGIN_SESSION_SH
 
-    from .attention import live_from_squeue, live_from_tmux, records_and_live_sh, split_records_and_live
-    from .sessions_report import LOGIN_SESSION_SH, SQUEUE_FORMAT
+        capture = _attention_capture(config, warm_only=warm_only, logger=logger, debug_ssh=debug_ssh)
+        errors.extend(inv.query_errors(capture))
+        # A login-node target's records in a shared $HOME stay on the login
+        # path, exactly as before the inventory.
+        cluster, others = inv.split_records(capture)
+        statuses.extend(others)
+        mirror_tokens = {name: _sanitize_session_token(name) for name in config.mirrors}
+        _, schedulerless = group_targets_by_cluster(config.targets)
+        for label in schedulerless:
+            remote = config.targets[label]
+            hosts = login_hosts_for(label, remote, {})
+            host = (hosts[0] if hosts else "") or getattr(remote, "gateway", None) or ""
+            if not host:
+                continue
+            # The records and the host's tmux, in one round trip: running
+            # sessions with no record are shown as untracked.
+            script = records_and_live_sh(LOGIN_SESSION_SH)
+            try:
+                control = _control_for_host(remote, host, debug_ssh)
+                if warm_only:
+                    result = _run_remote_capture(control, host, script, debug=debug_ssh)
+                else:
+                    result = _capture_over_tunnel(control, host, script,
+                                                  logger=logger, config=config, debug=debug_ssh)
+            except Exception as exc:  # noqa: BLE001 -- one host must not sink the rest
+                errors.append(f"{label}: not inspected ({exc})")
+                continue
+            if result.returncode != 0:
+                detail = (result.stderr or "").strip().splitlines()[-1:] or ["(no output)"]
+                errors.append(f"{label}: not inspected (exit {result.returncode}: {detail[0]})")
+                continue
+            records, live_text, live_rc = split_records_and_live(result.stdout)
+            statuses.extend(parse_listing(records, source=label))
+            if live_text is None:
+                errors.append(f"{label}: running sessions not inspected (tmux did not answer)")
+            elif live_rc != 0:
+                errors.append(f"{label}: running sessions not inspected (tmux exit {live_rc})")
+            else:
+                live.extend(live_from_tmux(live_text, target=label, host=host, mirror_tokens=mirror_tokens))
+    # Newest record per key wins, as before, except that no other copy ever
+    # displaces a scheduler target's record the capture read (and may bind).
+    claimed = {status.key for _, status in cluster}
+    rows = mark_untracked(merge_statuses([s for s in statuses if s.key not in claimed]), live)
+    scheduled = {name for name, remote in config.targets.items() if getattr(remote, "slurm", None)}
+    for row in rows:
+        row.row_kind = inv.LOCAL if row.source == "local" else inv.LOGIN_NODE
+        if row.row_kind == inv.LOGIN_NODE and row.target in scheduled:
+            # A scheduler target's record seen only through a login listing
+            # (the capture failed): unresolved, its state kept.
+            row.row_kind, row.hook_binding = inv.UNMATCHED_HOOK, inv.UNMATCHED
+    if capture is not None:
+        rows += inv.attention_rows(capture, cluster, time.time())
+        if inventory is not None:
+            inventory.update(inv.inventory_payload(capture))
+    # Compare actual event times to live processes before advancing a
+    # Codex Stop timestamp for the synthesized idle wait.
+    return synthesize_idle_waits(rows, time.time()), errors
 
-    mirror_tokens = {name: _sanitize_session_token(name) for name in config.mirrors}
-    squeue = f"squeue --me --noheader -o {shlex.quote(SQUEUE_FORMAT)}"
-    clusters, schedulerless = group_targets_by_cluster(config.targets)
-    # (label, remote, host, candidate targets, scheduler?)
-    plan: List[Tuple[str, Any, str, List[str], bool]] = []
-    for cluster, names in clusters.items():
-        plan.append((cluster, config.targets[names[0]], _cluster_query_host(names) or "", names, True))
-    for name in schedulerless:
-        remote = config.targets[name]
-        hosts = login_hosts_for(name, remote, {})
-        if hosts:
-            plan.append((name, remote, hosts[0], [name], False))
-    for label, remote, host, names, scheduled in plan:
-        host = host or getattr(remote, "gateway", None) or ""
-        if not host:
-            continue
-        # The records and what is running, in one round trip: running
-        # sessions with no record are shown as untracked.
-        script = records_and_live_sh(squeue if scheduled else LOGIN_SESSION_SH)
+
+def _attention_capture(config, *, warm_only: bool, logger, debug_ssh):
+    """The scheduler half of ``attention``: one inventory capture.
+
+    The runner keeps attention's transports: the warm mux alone for the
+    watcher, the interactive tunnel for a listing.  A query prefers a login
+    node a session already pins (``_cluster_query_host``).
+    """
+    from . import inventory as inv
+    from .observations import identity
+
+    script = inv.capture_script(records=True)
+
+    def run(query):
+        host = _cluster_query_host(query.targets) or getattr(query.remote, "gateway", None) or ""
         try:
-            control = _control_for_host(remote, host, debug_ssh)
+            control = _control_for_host(query.remote, host, debug_ssh)
             if warm_only:
                 result = _run_remote_capture(control, host, script, debug=debug_ssh)
             else:
                 result = _capture_over_tunnel(control, host, script,
                                               logger=logger, config=config, debug=debug_ssh)
         except Exception as exc:  # noqa: BLE001 -- one cluster must not sink the rest
-            errors.append(f"{label}: not inspected ({exc})")
-            continue
+            raise inv.QueryFailed("unavailable", "ROUTE_UNAVAILABLE", f"not inspected ({exc})") from None
         if result.returncode != 0:
             detail = (result.stderr or "").strip().splitlines()[-1:] or ["(no output)"]
-            errors.append(f"{label}: not inspected (exit {result.returncode}: {detail[0]})")
-            continue
-        records, live_text, live_rc = split_records_and_live(result.stdout)
-        statuses.extend(parse_listing(records, source=label))
-        what = "squeue" if scheduled else "tmux"
-        if live_text is None:
-            errors.append(f"{label}: running sessions not inspected ({what} did not answer)")
-        elif live_rc != 0:
-            errors.append(f"{label}: running sessions not inspected ({what} exit {live_rc})")
-        elif scheduled:
-            found, bad = live_from_squeue(live_text, label=label, targets=config.targets,
-                                          candidates=names, mirror_tokens=mirror_tokens)
-            live.extend(found)
-            errors.extend(f"{label}: could not parse squeue row: {line}" for line in bad)
-        else:
-            live.extend(live_from_tmux(live_text, target=label, host=host, mirror_tokens=mirror_tokens))
-    return finish(statuses), errors
+            timeout = result.returncode == 124
+            raise inv.QueryFailed("timeout" if timeout else "unavailable", "TIMEOUT" if timeout else "PROBE_FAILED",
+                                  f"not inspected (exit {result.returncode}: {detail[0]})")
+        return result.stdout
+
+    authority = identity()["configuration_authority"]
+    queries = inv.plan(config.targets, authority,
+                       lambda name, remote: _ssh_resolution(remote, remote.gateway, debug_ssh))
+    return inv.take(queries, run, targets=config.targets, mirrors=list(config.mirrors), authority=authority)
+
+
+def _ssh_resolution(remote, host: str, debug_ssh: bool) -> Optional[str]:
+    """``ssh -G`` for *host* as attention reaches it; evaluates config, never connects.
+
+    Targets whose output is identical share one capture query; ``None``
+    (resolution failed) keeps a target apart.
+    """
+    try:
+        control = _control_for_host(remote, host, debug_ssh)
+        result = subprocess.run(["ssh", "-G", *control.ssh_options(with_fallback=True), "--", host],
+                                capture_output=True, text=True, timeout=10, check=False,
+                                stdin=subprocess.DEVNULL)
+    except Exception:  # noqa: BLE001 -- unresolved stays apart
+        return None
+    return result.stdout if result.returncode == 0 and result.stdout else None
 
 
 def _attention_local_live(config, logger) -> list:
     """Agent sessions running on this host, from the process table."""
-    from .attention import AGENT_COMMANDS, local_live_sessions, scan_local_launches
+    from .attention import AGENT_COMMANDS, local_live_sessions, scan_local_launches, scan_local_project_servers
 
     try:
         entry = pwd.getpwnam(config.agent_user)
@@ -5361,9 +5466,11 @@ def _attention_local_live(config, logger) -> list:
         str(Path(config.mirror_root) / settings.mirror_dirname).rstrip("/"): name
         for name, settings in config.mirrors.items()
     }
-    return local_live_sessions(launches, mirror_paths=mirror_paths,
-                               mirror_root=str(config.mirror_root), agent_home=agent_home,
-                               host=socket.gethostname())
+    host = socket.gethostname()
+    return (local_live_sessions(launches, mirror_paths=mirror_paths,
+                                mirror_root=str(config.mirror_root), agent_home=agent_home, host=host)
+            + scan_local_project_servers(agent_user=config.agent_user, agent_uid=agent_uid,
+                                         agent_home=agent_home, host=host))
 
 
 def _write_attention_cache(path: Path, payload) -> None:
@@ -5431,11 +5538,13 @@ def _attention_watch(config, interval: int, cache_path: Path, *, local_only: boo
     notified = None
     try:
         while True:
+            inventory: Dict[str, Any] = {}
             statuses, errors = _collect_attention(
                 config, local_only=local_only, warm_only=True, logger=logger, debug_ssh=debug_ssh,
+                inventory=inventory,
             )
             now = _time.time()
-            payload = cache_payload(statuses, errors=errors, now=now)
+            payload = cache_payload(statuses, errors=errors, now=now, inventory=inventory or None)
             _write_attention_cache(cache_path, payload)
             if notified is None:
                 notified = waiting_requests(statuses)
@@ -5479,15 +5588,20 @@ def message(
     ),
     force: bool = typer.Option(
         False, "--force",
-        help="Also send to a session whose pane could not be probed.  A pane "
-             "that IS a shell is never sent to, forced or not.",
+        help="Also send to an agent pane whose interaction mode could not be "
+             "probed.  It never stands in for a verified pane: a shell, a pane "
+             "that was not probed, or one of several agent panes is never sent to.",
     ),
     dry_run: bool = typer.Option(
-        False, "--dry-run", help="Show who would get it and stop.",
+        False, "--dry-run", help="Show who would get it, and in which pane, and stop.",
     ),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Increase console logging."),
 ) -> None:
-    """Type a line into a running agent's session, from here.
+    """Send a line to a local Codex conversation or a cluster agent.
+
+    A name first selects a loaded top-level conversation in a local managed
+    Codex mirror or NAME_agent project. local:NAME requires local delivery;
+    local:THREAD-UUID selects an exact conversation. -T selects a cluster.
 
     Two agents on one mirror have no channel (issue 26): the only link on
     2026-09-21 was a human copying between terminals.  For a terminal agent
@@ -5520,7 +5634,7 @@ def message(
     from . import replies as _replies
     from .messaging import (
         capture_pane_command, extract_reply, frame, frame_header, new_message_id,
-        parse_send_output, send_keys_command,
+        parse_send_output, send_keys_command, stale_sends, unsubmitted_sends,
     )
 
     if everyone:
@@ -5542,6 +5656,13 @@ def message(
 
     config = _get_config(ctx)
     target_name = ((ctx.obj or {}).get("target_name") if ctx else None)
+    if mirror and not target_name and not (ctx.obj or {}).get("relay_caller"):
+        from .local_messages import send_local
+        if send_local(config, _get_use_sudo_for_agent(ctx, config), mirror, text,
+                      sender, wait, dry_run):
+            return
+    elif mirror and mirror.startswith("local:"):
+        raise typer.BadParameter("Local addresses cannot be combined with a cluster target or relay")
     if _session_relay_applies(config):
         if force:
             typer.echo("--force is not available through session_relay: the relay only "
@@ -5594,7 +5715,8 @@ def message(
         ids[id(r)] = msg_id
     lines = {id(r): frame(text, who, when, ids[id(r)]) for r in chosen}
     for r in chosen:
-        typer.echo(f"  {'would send' if dry_run else 'sending'} to {r.label}")
+        typer.echo(f"  {'would send' if dry_run else 'sending'} to {r.label}, "
+                   f"pane {r.pane_id} ({r.pane})")
     if dry_run:
         for r in chosen:
             typer.echo(f"  line: {lines[id(r)]}")
@@ -5609,7 +5731,17 @@ def message(
     delivered = []
     sent_at: List[float] = []                 # per delivered recipient, taken before its trip
     for host, recipients in by_host.items():
-        script = "\n".join(send_keys_command(r, lines[id(r)]) for r in recipients)
+        scripts = []
+        for r in list(recipients):
+            try:
+                scripts.append(send_keys_command(r, lines[id(r)]))
+            except ValueError as exc:   # no verified pane: refused, never guessed at
+                typer.echo(f"! not delivered to {r.label}: {exc}", err=True)
+                failures += 1
+                recipients.remove(r)
+        if not recipients:
+            continue
+        script = "\n".join(scripts)
         control = _control_for_recipient(config, hosts, host, recipients[0], debug_ssh)
         if control is None:
             typer.echo(f"! {host}: no target configuration to reach it with", err=True)
@@ -5626,11 +5758,31 @@ def message(
             unreachable = True
             continue
         sent, failed = parse_send_output(result.stdout)
+        stale = stale_sends(result.stdout)
+        unsubmitted = unsubmitted_sends(result.stdout)
         for r in recipients:
             if r.session in sent:
                 typer.echo(f"  sent to {r.label}")
                 delivered.append(r)
                 sent_at.append(stamp)
+            elif r.session in stale:
+                failures += 1
+                typer.echo(
+                    f"! not delivered to {r.label}: pane {r.pane_id} ({r.pane}) failed its check "
+                    "at delivery (gone, running something else, or no longer the only agent); "
+                    "nothing was typed", err=True,
+                )
+            elif r.session in unsubmitted:
+                # Not retried, here or by the caller: the frame is in the
+                # agent's input line, and a second send would join two
+                # frames into one submission.
+                failures += 1
+                typer.echo(
+                    f"! not submitted to {r.label}: the text was typed into pane {r.pane_id} "
+                    f"({r.pane}) but the pane failed its check before Enter (gone, running "
+                    "something else, or no longer the only agent); clear that pane's input "
+                    "line before sending again", err=True,
+                )
             else:
                 failures += 1
                 detail = result.stderr.strip()
@@ -5712,6 +5864,7 @@ def _recipient_fields(r) -> Dict[str, Any]:
         "label": r.label, "host": r.host, "session": r.session, "socket": r.socket,
         "job_id": r.job_id, "node": r.node, "target": r.target, "pane": r.pane,
         "agent_mode": r.agent_mode, "mirror": r.mirror, "session_keys": list(r.session_keys),
+        "pane_id": r.pane_id,
     }
 
 
@@ -5720,6 +5873,7 @@ def _recipient_from_fields(fields: Dict[str, Any]):
 
     known = {k: fields[k] for k in (
         "label", "host", "session", "socket", "job_id", "node", "target", "pane", "agent_mode", "mirror",
+        "pane_id",
     ) if k in fields and fields[k] is not None}
     return Recipient(session_keys=tuple(fields.get("session_keys") or ()), **known)
 
@@ -6173,7 +6327,7 @@ def peek(
         None, "--reply", metavar="ID",
         help="Instead of the pane, the status and reply of message ID, from the "
              "sent-message log and the recipient's transcript.  MIRROR narrows "
-             "a broadcast to one recipient.",
+        "a broadcast to one recipient. Use local:ID for the distinct-account local broker.",
     ),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Increase console logging."),
 ) -> None:
@@ -6196,6 +6350,16 @@ def peek(
     mirror = mirror if isinstance(mirror, str) else None
     config = _get_config(ctx)
     target_name = ((ctx.obj or {}).get("target_name") if ctx else None)
+    if reply and reply.startswith("local:"):
+        if mirror or target_name or (ctx.obj or {}).get("relay_caller"):
+            raise typer.BadParameter("A local broker reply cannot be combined with a mirror, cluster target or relay.")
+        from .local_message_broker import peek_delegated_reply
+        peek_delegated_reply(reply[6:])
+        return
+    if reply and not target_name and not (ctx.obj or {}).get("relay_caller"):
+        from .local_messages import peek_local
+        if peek_local(config, _get_use_sudo_for_agent(ctx, config), reply, mirror):
+            return
     _delegate_to_session_relay(config, "peek", [
         *(["-T", target_name] if target_name else []), "--lines", str(lines),
         *(["--reply", reply] if reply is not None else []),
@@ -6243,7 +6407,7 @@ def peek(
             continue
         try:
             got = _capture_over_tunnel(
-                control, r.host, capture_pane_command(r, lines=max(lines, 200)),
+                control, r.host, capture_pane_command(r, lines=max(lines, 200), name_pane=True),
                 logger=logger, config=config, debug=debug_ssh, timeout=90,
             )
         except Exception as exc:  # noqa: BLE001
@@ -6254,12 +6418,57 @@ def peek(
             typer.echo(f"! {r.label}: pane read failed: {got.stderr.strip() or '(no output)'}", err=True)
             failures += 1
             continue
-        typer.echo(f"--- {r.label}" + (f" ({r.pane})" if r.pane else ""))
+        screen = got.stdout or ""
+        if r.pane_id:
+            typer.echo(f"--- {r.label}" + (f" ({r.pane})" if r.pane else ""))
+        else:
+            # No single agent pane: the session's active pane was read, and
+            # the capture named it on its first line.
+            named, _, screen = screen.partition("\n")
+            pane_id, _, command = named.strip().partition(" ")
+            typer.echo(f"--- {r.label}, active pane {pane_id or '?'}"
+                       + (f" ({command})" if command else ""))
         if r.agent_mode == CODEX_REMOTE_CONTROL:
             typer.echo("Remote-control service log; read and steer chats in the connected Codex client.")
-        typer.echo(pane_tail(got.stdout or "", lines))
+        typer.echo(pane_tail(screen, lines))
     if failures:
         raise typer.Exit(code=1)
+
+
+@app.command("resume")
+def resume(
+    ctx: typer.Context,
+    receipt: str = typer.Argument(
+        ..., metavar="local:ID",
+        help="A delegated local message receipt ID, as `message local:NAME_agent` printed it.",
+    ),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Report what resume would do and change nothing."),
+    as_json: bool = typer.Option(False, "--json", help="Print one machine-readable object."),
+    retry: bool = typer.Option(
+        False, "--retry",
+        help="Start the resume unit again after this receipt's earlier start failed or ended. "
+             "A plain repeat never starts it twice.",
+    ),
+) -> None:
+    """Bring back the local Codex conversation a delegated message receipt names.
+
+    For a distinct account using the operator's local message broker. The
+    broker resumes only the conversation recorded in the caller's own receipt
+    of an allowlisted project, as the agent account and in headless server
+    mode. It never starts a fresh conversation, sends a message or starts a
+    turn. Exit 0 when the conversation is loaded; 4 while it is starting, or
+    after a dry run that would act (repeat the same ID to check); 1 for an
+    unknown receipt or a project busy with another conversation; 3 when
+    resume is refused before anything was placed, is unavailable, or when
+    this receipt's earlier unit start failed or ended (only --retry starts
+    it again).
+    """
+    if not receipt.startswith("local:"):
+        raise typer.BadParameter("Expected local:ID, a delegated local message receipt.")
+    if (ctx.obj or {}).get("target_name") or (ctx.obj or {}).get("relay_caller"):
+        raise typer.BadParameter("A local resume cannot be combined with a cluster target or relay.")
+    from .local_message_broker import resume_delegated
+    resume_delegated(receipt[6:], dry_run, as_json, retry)
 
 
 def _peek_reply(ctx, config, msg_id: str, *, mirror: Optional[str], verbose: bool) -> None:
@@ -6271,7 +6480,7 @@ def _peek_reply(ctx, config, msg_id: str, *, mirror: Optional[str], verbose: boo
     if not _replies.valid_message_id(msg_id):
         typer.echo(f"--reply needs a message id of 8 hex characters, not {msg_id!r}.", err=True)
         raise typer.Exit(code=2)
-    entries = _replies.lookup_sent(msg_id)
+    entries = [entry for entry in _replies.lookup_sent(msg_id) if not entry.get("local_codex")]
     caller = (ctx.obj or {}).get("relay_caller") if ctx else None
     if caller is not None:
         entries = [e for e in entries if e.get("account") == caller]
@@ -6422,6 +6631,7 @@ def _collect_sessions(config, *, probed: bool, login_nodes: bool, logger, debug_
             )
         except Exception as exc:  # noqa: BLE001 -- one cluster must not sink the rest
             errors.append(f"{cluster}: could not connect ({exc})")
+            cluster_hosts.pop(cluster, None)
             continue
         stdout = result.stdout
         if fused:
@@ -6443,18 +6653,28 @@ def _collect_sessions(config, *, probed: bool, login_nodes: bool, logger, debug_
                 cluster, host, remote.gateway,
             )
             try:
+                gateway_control = _control_for_host(remote, remote.gateway, debug_ssh)
                 result = _capture_over_tunnel(
-                    _control_for_host(remote, remote.gateway, debug_ssh),
-                    remote.gateway, squeue,
+                    gateway_control, remote.gateway, squeue,
                     logger=logger, config=config, debug=debug_ssh,
                 )
                 stdout = result.stdout
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"{cluster}: could not connect ({exc})")
+                cluster_hosts.pop(cluster, None)
                 continue
+            # The route that answered is the cluster's route from here on:
+            # the pane probe, the recipients and their delivery all read
+            # ``cluster_hosts``, and sending them back to the node that just
+            # failed refused a live Savio session (2026-12-02).
+            if result.returncode == 0:
+                cluster_hosts[cluster] = (remote.gateway, gateway_control)
         if result.returncode != 0:
             detail = result.stderr.strip() or stdout.strip() or "(no output)"
             errors.append(f"{cluster}: squeue failed (exit {result.returncode}): {detail}")
+            # No answer, no route: nothing is probed or sent through a host
+            # that was never shown to reach this cluster.
+            cluster_hosts.pop(cluster, None)
             continue
         jobs, bad = parse_squeue(stdout)
         for line in bad:
@@ -6959,7 +7179,7 @@ def _finish_login_probes(
         for sess in found:
             report.logins.append(LoginSession(
                 host=host, name=sess, target=name, pane=statuses[sess].command,
-                agent_mode=statuses[sess].agent_mode,
+                agent_mode=statuses[sess].agent_mode, panes=statuses[sess].panes,
             ))
 
 
@@ -7098,7 +7318,7 @@ def _probe_session_panes(
         for entry, _, _ in entries:
             status = panes.get(entry.job.job_id)
             if status is not None:
-                entry.pane, entry.agent_mode = status
+                entry.pane, entry.agent_mode, entry.panes = status
             entry.wip = wips.get(entry.job.job_id)
 
 

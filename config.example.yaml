@@ -29,6 +29,10 @@ system_prompt: /home/<your-username>/.sucoder/system_prompt.org
 #   checkout: true                 # read-only copy of the wiki at .sucoder/wiki, where
 #                                  # its project links resolve (local launches, publication)
 #   session_quiet_minutes: 30      # a session quiet this long, with no live launch, is finished
+#   reader_chunk_bytes: 131072     # `dream read-session`: rendered session bytes per reader call (1024-1048576)
+#   reader_effort: null            # Codex read-session roles: low, medium, high, xhigh, max, ultra (null uses the model default)
+#   reader_exclude_sessions: ["dcdc7362"]  # quoted session ids or 8+ hex prefixes never read;
+#                                  # dcdc7362 holds SuCoder's evaluation development set
 
 # Explicit plan/run budgets are CLI options; bare-launch defaults use dream
 # above. Native writer runs persist limits across restarts/--attempt changes.
@@ -86,6 +90,8 @@ system_prompt: /home/<your-username>/.sucoder/system_prompt.org
 # Requires a Codex build with `app-server --remote-control` and ChatGPT login
 # on the target. --remote-control / --remote-control-only / --no-remote-control
 # override this setting for one launch. Existing sessions keep their mode.
+# For a local `sucoder project` launch, use --sandbox to select a Codex
+# sandbox for that invocation. Without a configured policy it uses workspace-write.
 # Requires Linux bwrap namespace support. Every new remote server gets private
 # managed state and a fresh identity; renewals require pairing again. Without
 # local-tier clone placement, state uses a retained private /tmp root. An explicit
@@ -302,6 +308,7 @@ mirrors:
     agent_launcher:
       # Harness and model are independent. The default harness is claude.
       # command: [opencode]
+      # Antigravity CLI (Google's successor to the Gemini CLI): [agy]
       # Goose's interactive entry point is: [goose, run, --interactive]
       # Native Kimi Code CLI: [kimi]
       # Disposable Happier/Claude pilot: docs/happier-pilot.org.

@@ -20,6 +20,9 @@ What it does, per ``docs/codex-local-state.org`` ("Revision after Slice 0"):
   ``CODEX_HOME`` in a per-process user+mount namespace (``bwrap``), so the
   shared home is untouched for every other process; entries that do not
   exist in the home are skipped and recorded, never created;
+- with the experimental ``--private-home`` option, starts Codex directly in
+  the run's local ``home/``. A restart with the same local root and scope
+  reopens it. Codex applies its own sandbox when executing shell tools;
 - runs Codex as a child in the same process group, ignores SIGINT (the TTY
   delivers it to Codex), forwards SIGTERM and SIGHUP, and exits with the
   child's code;
@@ -1533,7 +1536,26 @@ def bwrap_argv(binds, command):
     return argv + list(command)
 
 
-def prepare_remote_identity(db_dir, home_local, codex_home_real):
+def seed_project_settings(source, home_local):
+    """Initialize a fresh private home with account settings and instructions."""
+    names = ["config.toml", "AGENTS.md", "AGENTS.override.md"]
+    if os.path.isdir(source):
+        names.extend(name for name in os.listdir(source) if name.endswith(".config.toml"))
+    for name in names:
+        path = os.path.join(source, name)
+        if not os.path.lexists(path):
+            continue
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as src:
+            st = os.fstat(src.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+                raise Refused("project settings must be owned regular files: %s" % path)
+            with open(os.path.join(home_local, name), "xb") as dst:
+                os.fchmod(dst.fileno(), 0o600)
+                shutil.copyfileobj(src, dst)
+
+
+def prepare_remote_identity(db_dir, home_local, codex_home_real, direct=False):
     """A new owner's identity and private enrollment cache (ledger 3--5).
 
     Called only after the runner owns and has restored its private stores,
@@ -1541,7 +1563,7 @@ def prepare_remote_identity(db_dir, home_local, codex_home_real):
     the shared database. Installation identity is not conversation history.
     """
     target = os.path.join(codex_home_real, "installation_id")
-    if not os.path.isfile(target) or os.path.islink(target):
+    if not direct and (not os.path.isfile(target) or os.path.islink(target)):
         raise Refused("remote control needs an existing regular CODEX_HOME/installation_id; initialize Codex in the shared home first")
     installation = str(uuid.uuid4())
     local = os.path.join(home_local, "installation_id-" + installation)
@@ -1855,7 +1877,8 @@ def place_thread_cwds(helper, binds, env, db_dir, local_root, pending, timeout, 
         record["failed"] = [dict(m, error="not attempted") for m in moves][:CWD_REPORT_LIMIT]
         return record
     started = time.monotonic()
-    results, code, error = move_thread_cwds(bwrap_argv(binds, helper), env, cwd, moves, timeout, log_path)
+    argv = helper if binds is None else bwrap_argv(binds, helper)
+    results, code, error = move_thread_cwds(argv, env, cwd, moves, timeout, log_path)
     record["helper"] = {"exit": code, "seconds": round(time.monotonic() - started, 2), "error": error}
     try:
         now = dict((row[0], row[1]) for row in (thread_cwds(db_dir) or []))
@@ -2049,12 +2072,14 @@ def elide(command):
 
 
 def command_pids(child):
-    """The sandboxed command under bwrap: bwrap's direct children, or bwrap
+    """Signal a directly launched command itself. Under bwrap, use its children, or bwrap
     itself when none is visible.  bwrap stays alive as the parent of the
     command and does not relay signals; delivered to bwrap itself, SIGTERM
     would end it and --die-with-parent would then SIGKILL Codex before it
     could shut down.  Signalled directly, the command exits on its own terms
     and bwrap propagates its exit status."""
+    if child.args[0] != "bwrap":
+        return [child.pid]
     return [pid for pid in descendants(child.pid) if parent_of(pid) == child.pid] or [child.pid]
 
 
@@ -3570,16 +3595,20 @@ def run(args):
     staging = None
     terminal = terminal_mode(args.unattended)    # before anything else owns the terminal
     try:
-        if shutil.which("bwrap") is None:
+        private_home = args.private_home
+        if not private_home and shutil.which("bwrap") is None:
             raise Refused("bwrap is not installed on this node; managed placement is unavailable and SuCoder will not fall back to shared SQLite")
         if getattr(args, "temporary_local_root", False):
             # No clone placement is implied. Keep the root after exit: a
             # failed checkpoint may leave the only unsynced state here.
             os.environ["SUCODER_LOCAL_ROOT"] = tempfile.mkdtemp(prefix="sucoder-codex-state-", dir="/tmp")
         local_root = resolve_local_root()
-        codex_home, codex_home_real = resolve_codex_home(args.codex_home)
-        check_conflicts(args.command, args.placeholder, codex_home_real)
-        check_bind_targets(codex_home_real)
+        if private_home and not os.path.isabs(local_root):
+            raise Refused("--private-home needs an absolute SUCODER_LOCAL_ROOT for stable transcript paths")
+        if not private_home:
+            codex_home, codex_home_real = resolve_codex_home(args.codex_home)
+            check_conflicts(args.command, args.placeholder, codex_home_real)
+            check_bind_targets(codex_home_real)
         durable_base = resolve_durable_base(args.durable_root, local_root)
         selector = parse_selector(args.restore) if args.restore else None    # a bad selector touches nothing
         scope_dir = os.path.join(local_root, "state", "codex", args.scope)
@@ -3596,6 +3625,10 @@ def run(args):
         # Within one allocation local state takes precedence over every
         # archived generation: an intact run is reused in place unless --fresh.
         run_id, owner_before = (None, None) if args.fresh else reusable_run(scope_dir)
+        if args.require_run and run_id != args.require_run:
+            # A resume relaunch continues exactly one run, never a fresh one.
+            raise Refused("this launch may only reuse run %s in place, but %s; nothing starts" % (
+                args.require_run, "the reusable latest run is %s" % run_id if run_id else "the scope has no reusable latest run"))
         if run_id is not None:
             mode = "reuse"
         else:
@@ -3604,6 +3637,17 @@ def run(args):
         local = os.path.join(scope_dir, run_id)
         db_dir = os.path.join(local, "db")
         home_local = os.path.join(local, "home")
+        if owner_before and bool(owner_before.get("private_home")) != private_home:
+            raise Refused("this run uses a different Codex home layout; use its original layout or start a fresh run")
+        if private_home:
+            # The stored rollout paths must resolve to exactly this home after
+            # restart. Reuse takes the same run under the scope's startup lock.
+            codex_home = codex_home_real = os.path.realpath(home_local)
+            if mode == "reuse":
+                for directory in (home_local, os.path.join(home_local, "sessions")):
+                    if os.path.islink(directory) or not os.path.isdir(directory):
+                        raise Refused("the private home for this run is missing an original directory: %s" % directory)
+            check_conflicts(args.command, args.placeholder, codex_home_real)
         for path in (local, home_local, os.path.join(local, "snapshots")):
             mkdir_private(path)
         status = Status(os.path.join(local, "status.json"))
@@ -3678,11 +3722,33 @@ def run(args):
                   "reuse": "reuse of run %s" % run_id[:8]}[mode]
         step = "preparing the binds"
         try:
-            binds, skipped = prepare_binds(codex_home_real, home_local, keep_existing=(mode == "reuse"))
+            if private_home:
+                mkdir_private(os.path.join(home_local, "sessions"))
+                binds, skipped = [], []
+            else:
+                binds, skipped = prepare_binds(codex_home_real, home_local, keep_existing=(mode == "reuse"))
             if getattr(args, "remote_helper", None):
                 step = "isolating remote-control identity"
-                installation, binding = prepare_remote_identity(db_dir, home_local, codex_home_real)
-                binds.append(binding)
+                source = codex_home_real
+                if private_home:
+                    source = os.path.realpath(os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex"))
+                    if mode == "fresh":
+                        seed_project_settings(source, home_local)
+                        check_conflicts(args.command, args.placeholder, home_local)
+                installation, binding = prepare_remote_identity(db_dir, home_local, source, direct=private_home)
+                if private_home:
+                    os.replace(binding[0], os.path.join(home_local, "installation_id"))
+                    if args.project_login and sys.stdin.isatty():
+                        step = "checking the project login"
+                        try:
+                            login_code = subprocess.call(json.loads(args.project_login), env=env)
+                        except KeyboardInterrupt:
+                            raise Refused("Codex project login was cancelled; reopen the project to retry")
+                        if login_code:
+                            raise Refused("Codex project login did not complete; reopen the project to retry")
+                    log("private project CODEX_HOME=%s" % codex_home)
+                else:
+                    binds.append(binding)
                 env["SUCODER_CODEX_REMOTE_ID"] = installation
                 env["SUCODER_CODEX_REMOTE_HELPER"] = args.remote_helper
                 # The helper runs under this runner's own interpreter (the
@@ -3690,12 +3756,13 @@ def run(args):
                 if os.path.isabs(sys.executable):
                     env["SUCODER_CODEX_REMOTE_PYTHON"] = sys.executable
                 status.note(remote_control={"installation_id": installation, "helper": args.remote_helper})
-            argv = bwrap_argv(binds, command)
+            argv = command if private_home else bwrap_argv(binds, command)
             owner = {
                 "scope": args.scope, "run": run_id, "local": local, "db": db_dir, "codex_home": codex_home,
                 "codex_home_real": codex_home_real, "job": meta["allocation"]["job"], "node": meta["allocation"]["node"],
                 "durable_root": durable_base, "durable": durable_run,
                 "bound": [{"local": l, "target": t} for l, t in binds], "skipped": skipped,
+                "private_home": private_home,
                 "runner_pid": os.getpid(), "started": time.time(), "command": elide(command),
                 "runner_starttime": read_starttime(os.getpid()),
                 "reused_run": mode == "reuse", "restored_from": restored, "pending_work": pending, "terminal": terminal,
@@ -3745,6 +3812,8 @@ def run(args):
                 rollouts += len([n for n in filenames if n.startswith("rollout-") and n.endswith(".jsonl")])
             log("run %s: reusing this allocation's run with its local databases and %d rollout(s) at %s; its managed history, "
                 "replicas and generations continue under %s; pending work: %s" % (run_id[:8], rollouts, local, durable_run, describe_pending(pending)))
+        elif private_home:
+            log("the new run has a private CODEX_HOME at %s; rollout replicas and database generations go to %s" % (codex_home, durable))
         else:
             log("the managed Codex history for this mirror starts empty and is separate from the shared history in %s; rollout replicas and database generations go to %s" % (codex_home, durable))
         if mode in ("restore", "reuse"):
@@ -3758,7 +3827,7 @@ def run(args):
                 helper = exc
             try:
                 helper_env = dict(env, CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED="1") if getattr(args, "remote_helper", None) else env
-                thread_cwd = place_thread_cwds(helper, binds, helper_env, db_dir, local_root, pending,
+                thread_cwd = place_thread_cwds(helper, None if private_home else binds, helper_env, db_dir, local_root, pending,
                                                thread_cwd_timeout(args.checkpoint_timeout), os.path.join(local, "thread-cwd.log"))
             except Exception as exc:
                 log("placing the restored threads' cwd failed:\n%s" % traceback.format_exc())
@@ -3863,6 +3932,10 @@ def main(argv=None):
     parser.add_argument("--scope", required=True, help="stable scope digest from the launcher")
     parser.add_argument("--placeholder", default=PLACEHOLDER_DEFAULT)
     parser.add_argument("--codex-home", default=None)
+    parser.add_argument("--project-login", help="native login helper argv for an interactive private project")
+    parser.add_argument("--private-home", action="store_true",
+                        help="experimental local restart: launch directly with this run's own CODEX_HOME. "
+                             "Uses a persistent SUCODER_LOCAL_ROOT and starts with an empty home, including credentials and configuration.")
     parser.add_argument("--temporary-local-root", action="store_true",
                         help="create a private /tmp root for remote-control state without moving the working tree; retain it on exit")
     parser.add_argument("--remote-helper", default=None,
@@ -3891,6 +3964,9 @@ def main(argv=None):
                         help="no interactive client is attached: a restore accepts sealed generations only, and both restore and reuse "
                              "refuse (exit 70) while the stores hold an active goal or queued items, because an active goal drives "
                              "unprompted model requests on resume and a queued item executes once; pause the goal in Codex first")
+    parser.add_argument("--require-run", default=None, metavar="RUN",
+                        help="reuse exactly this run (32 hex characters) in place or refuse with exit 70; never a fresh or "
+                             "restored run (a headless resume relaunch)")
     parser.add_argument("--app-server", default=None, metavar="JSON",
                         help="the Codex app-server command as a JSON list of strings carrying the sqlite_home placeholder once; "
                              "on a restore or reuse, before Codex starts, it is run under the same binds to move threads recorded "
@@ -3905,6 +3981,11 @@ def main(argv=None):
         parser.error("no command given after --")
     if args.restore and args.fresh:
         parser.error("--restore and --fresh are mutually exclusive")
+    if args.require_run is not None and (args.restore or args.fresh or not RUN_ID.fullmatch(args.require_run)):
+        parser.error("--require-run takes a run ID and excludes --restore and --fresh")
+    if args.private_home and (args.restore or args.temporary_local_root or args.codex_home):
+        parser.error("--private-home currently supports local fresh launches and restarts only; "
+                     "omit --restore, --temporary-local-root and --codex-home")
     if not re.fullmatch(r"^[0-9a-f]{8,64}$", args.scope):
         parser.error("--scope must be a hex digest")
     if args.checkpoint_minutes <= 0 or args.checkpoint_timeout <= 0:

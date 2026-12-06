@@ -104,6 +104,9 @@ def citations(value, unit, chunk, raw):
 
 
 class Coordinator:
+    # Per-call cap when no budget wallet is attached; the run deadline still bounds it.
+    call_seconds = 180
+
     def __init__(self, plan, fd, harness, model, deadline, transport=None, *, native_version=None, attempt=1):
         self.plan, self.fd, self.harness, self.model = plan, fd, harness, model
         self.deadline = deadline
@@ -160,7 +163,7 @@ class Coordinator:
             dream_run._store(self.fd, key + "-started.json", canonical(dict(state="started", assignment_id=task["assignment_id"])) + b"\n")
             # The wallet transport applies the shared deadline and closeout
             # reserve; an extra fixed cap can discard otherwise bounded work.
-            deadline = self.deadline if budget is not None else min(self.deadline, time.monotonic() + 180)
+            deadline = self.deadline if budget is not None else min(self.deadline, time.monotonic() + self.call_seconds)
             result, usage, trace = self.transport(self.harness, self.model, task, self.result_schema(role),
                                                  deadline,
                                                  **(dict(request=request) if request is not None else {}))
@@ -318,6 +321,10 @@ def run(config, mirror, plan_path, harness, model, attempt=1, *, transport=None,
             raise DreamError("Native candidate publication requires explicitly shareable sources")
         if any(name != mirror and value["provisional"] for name, value in plan["repositories"].items()):
             raise DreamError("External sources require an accepted repository UUID")
+        cached = dream_run.check_run(config, plan, plan_path, fd, harness=harness, model=model, attempt=attempt,
+                                     budget_path=budget_path, budget_limits=budget_limits)
+        if cached is not None:
+            return cached
         from . import dream_budget
         with dream_budget.open_job(plan, directory, budget_path, budget_limits) as budget:
             if not budget.remaining():
@@ -336,6 +343,7 @@ def run(config, mirror, plan_path, harness, model, attempt=1, *, transport=None,
                 attempt=attempt, budget=budget.descriptor())) + b"\n")
             with run_lock(fd, prefix):
                 path, content, receipt, entry = coordinator.prepare()
+                dream_run.check_publication(plan, sources[mirror])
                 return dream_run.publish(plan, fd, directory, sources, deadline, path, content, receipt, entry,
                                          receipt_name=prefix + "-receipt.json", result_name=prefix + "-run.json")
 

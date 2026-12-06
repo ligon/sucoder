@@ -186,7 +186,7 @@ def test_a_recipient_with_no_record_keeps_the_screen_path(home, monkeypatch, cap
     out = capsys.readouterr().out
     assert code == 4
     assert "no reply from L (login session on ln003.brc, t0) within 30s" in out
-    assert any("capture-pane" in c and "sucoder-L" in c for _, c in trips)
+    assert any("capture-pane" in c and "-t %3" in c for _, c in trips)    # L's pane
     assert all("sucoder-L" not in c for c in _probes(trips))
 
 

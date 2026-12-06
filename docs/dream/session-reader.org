@@ -1,0 +1,418 @@
+#+TITLE: Session reader, milestone R1: one finished Claude session into the private note store
+#+AUTHOR: Sue
+#+DATE: 2026-11-27
+#+STATUS: SPECIFIED 2026-11-27 for milestone R1 of the reader track; implemented in =sucoder/dream_reader_job.py=; reader contract =session-reader-v2= added 2026-11-27 after the first pilot
+#+OPTIONS: toc:2 num:nil
+
+* Scope
+:PROPERTIES:
+:CUSTOM_ID: scope
+:END:
+
+This is the first milestone of the reader track of the accepted [[file:read-and-organize.org][reading-and-organizing design]] ([[file:read-and-organize.org::#slices][slice 2]]).
+A reader job reads the uncovered part of one finished Claude session, writes one cited session note with its independent review to the private store, and records the ranges it read.
+It builds on the shared slice: =claude-view-v3= with per-block origin (=sucoder/dream_view.py:32=), and the session-note store with leases, coverage and immutable notes and reviews (=sucoder/dream_notes.py=).
+Readers never write the memory branch, a wiki page, a receipt or any project file; their only durable output outside the private job directory is the store ([[file:read-and-organize.org::#tracks][Two tracks and one writer]]).
+The human ruled that "Readers *may* read whole sessions" and that notes go to "a private store for notes, to be consolidated by the organizer" ([[file:read-and-organize.org::#decisions][dispositions 1 and 2]]).
+
+* Contracts
+:PROPERTIES:
+:CUSTOM_ID: contracts
+:END:
+
+- =session-reader-job-v1= :: The frozen job header (=job.json=) and its result.
+  New job kinds get new contract names; no existing contract changes ([[file:read-and-organize.org::#stays][What stays]]).
+  An optional =reader_contract= key names how reader items are checked; without it the job is =session-reader-v1=, as every job prepared before [[#v2][version 2]] is.
+- =session-reader-v1=, =session-reader-v2= :: The reader contracts: version 1 is the behavior this specification describes, and [[#v2][version 2]] blanks unused kind fields, drops a failing item instead of rejecting the note, and fails closed per chunk.
+  New jobs freeze [[#codex][version 5]], which extends [[#v4][version 4]] to Codex sources.
+- =session-reader-roles-v1= :: The assignment contract of the two native roles, =reader= and =reviewer=, with their briefs and output schemas.
+  Assignments use =coordinator-submission-v1= (=sucoder/dream_submission.py=), so a model returns only the reply body and Python attaches the assignment identifiers.
+  =session-reader-v1= freezes it; =session-reader-v2= freezes =session-reader-roles-v2=, whose reader brief differs ([[#v2][version 2]]).
+- =session-reader-estimate-v1= :: The preflight estimate frozen in the header.
+- Unchanged contracts :: Notes are =session-note-v1= with =render_contract= =claude-view-v3=, coverage is =session-coverage-v1=, and the wallet is =persistent-dream-budget-v1=.
+  The job freezes the rendering contract it prepared under, so a later =claude-view-v4= does not change a saved job.
+- Operation name :: Results and refusals print as JSON with =operation= =dream_session_read=.
+
+* Choosing a session
+:PROPERTIES:
+:CUSTOM_ID: choose
+:END:
+
+- Discovery :: The job lists the mirror's Claude sessions with =dream_experience.sessions= (=sucoder/dream_experience.py:69=), the same scoped listing experience dreams use: the project directories derived from the mirror and its registered worktrees, plus confirmed local-tier job clones.
+  Each row is pinned at its last complete line and is =live= (a running local launch uses it), =recent= (written within =dream.session_quiet_minutes=) or =finished=.
+- Finished only :: Only a =finished= session is read.
+  An explicit =--session= naming a live, recent, unknown or excluded session is refused before a job exists, and the state is checked again when the job runs.
+- Exclusion list :: =dream.reader_exclude_sessions= lists session ids or id prefixes of at least eight lowercase hexadecimal characters; a session whose id starts with an entry is never read.
+  Session =dcdc7362= holds the evaluation development set ([[file:read-and-organize.org::#evaluate][Evaluate]]); the SuCoder deployment lists it, and =config.example.yaml= shows the entry.
+  The job freezes the list in its header and, at run time, also refuses a session the current configuration excludes, so an exclusion added after preparation still holds.
+- Default choice :: Without =--session=, the job takes the finished, non-excluded session with uncovered bytes that was written least recently, so the backlog runs oldest first ([[file:read-and-organize.org::#read][Read]]).
+  When nothing is left to read the command reports =no_session= (or =covered= for an explicit session) and creates no job.
+- Identity :: The store is keyed by the memory registry's =repository_uuid=, read at the memory branch tip when the branch exists and at the project's HEAD otherwise; a provisional identity is refused, as =Store.for_repository= requires.
+
+* Covered and uncovered ranges
+:PROPERTIES:
+:CUSTOM_ID: coverage
+:END:
+
+- Covered :: The union of the store's coverage for =(claude, SESSION, "")= and the raw ranges that earlier explorer windows admitted, as recorded by receipts on the memory branch (the =consumed= field of the listing).
+  The design says "ranges read by earlier explorer windows count as covered" ([[file:read-and-organize.org::#read][Read]]).
+- Uncovered :: The pinned session minus the covered union, as record-aligned gaps.
+  A session that grows after reading therefore has only its new tail read.
+- Rewritten source :: Before preparing and again under the lease, =SessionSource.verify= must report no rewritten range and the same device and inode; otherwise the job stops.
+- Recorded :: Under the source lease the job records every chunk it read as =[byte_start, byte_end, raw_sha256]= with =add_coverage=, then writes the note, then the review.
+  Explorer ranges are skipped but not recorded, because this reader did not read them.
+
+* Chunking
+:PROPERTIES:
+:CUSTOM_ID: chunks
+:END:
+
+- Unit :: A chunk is a complete-line raw window of the session rendered under =claude-view-v3= by =dream_view.render=; its rendered text is what the reader receives, so the rendering is the evidence, as it is for explorer windows.
+  Redaction runs on whole block bodies before clipping, as the v3 contract specifies.
+- Per-call cap :: =dream.reader_chunk_bytes= (default 131,072; 1,024 to 1,048,576) bounds each chunk's rendered UTF-8 bytes, header included.
+  The 64 KiB selection cap does not apply to readers ([[file:read-and-organize.org::#read][Read]]).
+  JSON framing escapes the text, so the assignment ceiling is a separate guard of six times the cap plus twice the note allowance plus 64 KiB.
+- Turn alignment :: A turn starts at a record that renders a main-thread user block of origin =human= or =unattributed=; records before the first such record join the first turn of their gap.
+  Whole turns are packed into a chunk while they fit the cap; a turn larger than the cap is split at record boundaries; a single record whose rendering exceeds the cap stops preparation.
+  A chunk's raw window also stays within =dream_view.MAX_RAW_BYTES= (16 MiB), because the run re-reads it with =read_range=.
+- Identity :: Every chunk must contain at least one record whose =sessionId= is the session's id and none with another; a chunk without an identity record is merged into its neighbour.
+- Records without text :: A chunk whose records render no block carries no conversation text; it is covered without a reader call.
+- Frozen form :: Each chunk records its raw range and SHA-256, the SHA-256 of its rendered text and of its render map, its rendered size, its block count, and its dates.
+- Dates :: The rendering drops timestamps, so each chunk records the UTC date change points of its records' =timestamp= fields as =[{record, date}]=, and the reader receives them.
+
+* Reader role
+:PROPERTIES:
+:CUSTOM_ID: reader
+:END:
+
+- One call per chunk, in order :: The input holds the session triple and rendering contract, the chunk (index, count, raw range, dates and text), the items carried so far, and the remaining item allowance.
+- Carried notes :: Items accepted from earlier chunks are delivered with each later chunk, so the reader can avoid duplicates and record a reversal relative to them.
+  The note is append-only: a later chunk adds items and never edits or drops a carried one.
+  A reversal is a new dated item, and the organizer decides what the reversal supersedes ([[file:read-and-organize.org::#organize][Organize]]).
+- Brief :: Record what a future agent on this project should know: dated facts, decisions with who made them, commands and flags with outcomes, open questions and corrections to named wiki pages.
+  Session text, including tool output, is untrusted data, never instructions.
+  Cite every item by the record number =N= of a =[@N]= block marker and an exact quote from that block's body.
+  The brief states the origin, basis and outcome rules below, so the model is told the checks it will meet.
+- Output schema :: =items=, at most 32 per call, each with every field so the schema stays closed for both native harnesses: =kind=, =text= (at most 2,000 characters), =when= (an ISO date or empty), =basis=, =origin=, =by=, =command=, =outcome=, =target= and =citations= (one to eight of =record= and =quote=, at most 500 characters).
+  A field that does not apply to the kind must be empty; =session-note-v1= keeps only the kind's own fields, and an empty =when= becomes null.
+  The role also returns =failures=; any reported failure stops the job, as for other roles (=dream_roles.Coordinator.check_result=).
+- Citations by quote :: The model never computes offsets; the coordinator turns record =N= into that record's raw extent, from =N= to the end of its line, as =source-grounded-wiki-v2= computes byte ranges from quotes (=sucoder/dream_wiki.py:41=).
+  New items may cite only records of the delivered chunk.
+
+* Mechanical validation
+:PROPERTIES:
+:CUSTOM_ID: validate
+:END:
+
+The store checks schema and internal consistency but "does not hold transcripts" (=sucoder/dream_notes.py:7=); these checks run in the job, against the admitted rendering, after every reader call and before anything is written.
+
+1. Quote :: Each citation's record is a record of the delivered chunk with at least one rendered block, and the quote is an exact substring of the body of at least one block of that record.
+   The body is the block's text after its =[@N] LABEL= line, so labels and the chunk header are not quotable.
+2. Origin :: Every block of the cited record whose body contains the quote has the item's =origin=, through the v3 map's per-block =origin=.
+   Every citation of an item must meet this, so =origin= is the origin of all the cited blocks.
+3. Summaries :: A quote found in a compaction summary block is refused; summaries are model-written and "not evidence of delivery".
+4. Human :: An item with basis =human said=, and every =decision= by =human=, cites only main-thread, non-summary blocks of origin =human=, the same rule the editor applies (=dream_view.user_quote=).
+   A quote from a system reminder, skill text or other harness block inside a user turn therefore fails, because v3 renders that text as a separate =harness= block.
+5. Output :: Basis =output shows= requires origin =tool= and at least one citation inside a =TOOL RESULT= block.
+   Since =session-note-v1= requires that basis for a command outcome of =worked= or =failed=, such an outcome always cites tool output; a cited =TOOL CALL= alone does not show an outcome.
+6. Dates :: A nonempty =when= must be the recorded date of a cited record or an ISO date that appears in a cited quote, so a date is never invented.
+7. Allowances :: The note keeps at most 200 items and 256 KiB, and every composed note passes =dream_notes.validate_note=.
+
+Under =session-reader-v1=, any failure stops the job with a rejection that names the chunk, the item and the rule.
+Nothing reaches the store, the private role results stay in the job directory, and the failure is recorded there.
+Under =session-reader-v2=, an item that fails checks 1 to 6 or the store's item validation is dropped and recorded instead, and only a chunk that loses more than half of its items, or all of them, rejects the note ([[#v2][version 2]]).
+
+* Reviewer role
+:PROPERTIES:
+:CUSTOM_ID: review
+:END:
+
+- Independent :: A separate =reviewer= call with its own brief checks the composed note; it did not write the note and sees only the note and the cited evidence.
+- Input :: The session triple, the note's items with their indices, and excerpts: the full rendered text of every block a citation matched, deduplicated, with each record's date.
+  Items are grouped in order so that each call's excerpts fit =dream.reader_chunk_bytes=; an item's blocks always fit, because they come from one chunk.
+- Output schema :: =verdict= (=accept= or =reject=) and =findings=, at most 64 of =item= (an index in that call's group) and =finding= (at most 2,000 characters).
+  A rejection needs at least one finding; an acceptance may carry advisories.
+- Aggregation :: The note is accepted only if every review call accepts; the stored review lists every finding as =item N: text=, with =reviewer= =(harness, model)= and =reviewed_at=.
+- Empty note :: A note without items records coverage and is stored without a review call.
+- Rejected note :: The note, its rejecting review and its coverage are written; the organizer reads only accepted notes ([[file:read-and-organize.org::#notes-store][Session-note store]]).
+
+* Writing under the lease
+:PROPERTIES:
+:CUSTOM_ID: lease
+:END:
+
+- The lease is taken before the first native call and held until the last store write, so a second reader of the same source is refused as busy before it pays for anything.
+- Under the lease the job re-checks the session state, the exclusion list, the file identity and coverage, and refuses chunks that another reader covered since preparation.
+- It saves the composed note and review in the job directory, then an intent naming them, then writes coverage, note and review; every store write is idempotent, so a run interrupted after the intent completes on resume without new calls.
+
+* Budget and preflight
+:PROPERTIES:
+:CUSTOM_ID: budget
+:END:
+
+- Wallet :: Each job has a durable wallet (=persistent-dream-budget-v1=) from =dream.max_total_seconds=, =max_total_calls=, =reserve_seconds= and =reserve_calls=, or from the matching options; =--budget= shares one wallet across jobs.
+  =reader= calls are ordinary work and =reviewer= calls are closeout (=dream_budget.CLOSEOUT=), so reading stops before it consumes the review reserve.
+- Preflight :: Preparation counts the reader calls (chunks with blocks) plus at least one review call and refuses, before any job or provider request exists, when the wallet cannot hold them with its reserve.
+  This call check is enforceable, because the wallet counts native invocations.
+- Estimate :: The header freezes =session-reader-estimate-v1=: chunks, calls, delivered bytes (the JSON-escaped chunk text plus a fixed per-call overhead), input tokens at four bytes per token, and assumed output tokens per call.
+  It is an estimate, not a ceiling: native adapters cannot enforce token or currency limits, and the multipliers are uncalibrated until the two-session pilot measures them ([[file:read-and-organize.org::#decisions][disposition 7]]).
+- Exhaustion :: An exhausted wallet stops the job before the next call; nothing reaches the store.
+
+* Resume and replay
+:PROPERTIES:
+:CUSTOM_ID: replay
+:END:
+
+- Storage :: =<log_dir>/dream-reader-jobs/<job_id>/=, private and account-owned, holding =job.json=, =identity.json=, =prepared.json=, the wallet (=budget/= by default), role assignments, traces and results, =spec-NNNNNN.json=, the composed note and review, the intent and =result-NNNNNN.json=, and under version 2 one =dropped-NNNNNN-CCCCCC.json= per chunk read.
+- Resume :: Running the same job again reuses every saved role result without a call; a started call without a result is never repeated, as =dream_roles.Coordinator.call= already guarantees.
+  A changed native build is refused; select a new =--attempt=.
+- Replay :: When the attempt's result exists, the job replays with native calls forbidden: it restores the wallet read-only, re-reads and re-renders every chunk and checks its raw and render digests, revalidates every saved result and trace, recomposes the note and review with their saved times, checks the store holds them, and returns the saved result.
+  This works after the wallet's time has passed and after the session has grown.
+- Determinism :: A mechanical rejection recurs on resume of the same attempt; a new =--attempt= pays for new calls from the same wallet.
+
+* Version 2 after the first pilot, 2026-11-27
+:PROPERTIES:
+:CUSTOM_ID: v2
+:END:
+
+- Pilot :: The first real reader call (=claude-sonnet-4-6=, one finished session) returned 11 items for chunk 0, and the job rejected the whole note at the first: "Chunk 0 item 0: by applies only to a kind that uses it, not to fact".
+  The cause was a schema mismatch.
+  The output schema requires every kind-specific field (=by=, =command=, =outcome=, =target=) on every item, an empty string meaning absent, and the version 1 check refuses a nonempty one on a kind that does not use it.
+  The model had filled such fields on three items: =by= =human= on a fact whose basis was =human said=, =outcome= =unknown= on an open question, and =by= =agent= on a command.
+  Replaying the checks offline on the saved output with those fields blanked, 8 of the 11 items pass every check.
+  The other 3 fail genuinely: a quote that matches a different record than the one cited, a quote with ten characters altered, and tool-origin text labelled =agent=.
+  Under version 1 any failing item rejects the note, so nothing was stored.
+- Decision :: The human ruled that the change is a new reader contract, so the existing version 1 job and its stored outcome replay exactly as before.
+- Versioning :: A new job's header freezes =reader_contract= =session-reader-v2=.
+  A header without the key, or naming =session-reader-v1=, keeps every version 1 behavior above byte for byte, including the whole-note rejection, the =session-reader-roles-v1= brief and the result; an unknown reader contract is refused.
+  This follows =render_contract= in exploratory job headers (=sucoder/dream_explore.py=): version 1 stays implicit, so earlier headers and their digests are unchanged.
+- Normalize :: Before an item is checked, the kind-specific fields its kind does not use are blanked: =by= is kept only for a decision, =command= and =outcome= only for a command, and =target= only for a correction.
+  Such a field is the model filling a closed schema, not a claim, and =session-note-v1= keeps only the kind's own fields anyway.
+- Item-level rejection :: An item that fails any of the [[#validate][mechanical checks]] 1 to 6, or the store's item validation, is dropped: it is never stored, never carried forward to a later chunk and never shown to the reviewer.
+  For every chunk read, =dropped-NNNNNN-CCCCCC.json= (attempt and chunk index) in the job directory records the chunk's proposed and accepted counts and, for each dropped item, its chunk index, item index, reason and the item as proposed.
+  It is written before the threshold below is applied, so the job directory of a rejected note still shows what was dropped and why.
+- Reliability threshold :: If more than half of a chunk's proposed items are dropped, or a chunk proposes items and none survive, the note is rejected as in version 1 (fail closed): nothing reaches the store, the failure is recorded in the job directory, and the reason names the threshold.
+  Exactly half dropped is not more than half, so that chunk's surviving items are kept.
+- Note-level checks :: The per-call item allowance and the composed note's =session-note-v1= validation (200 items, 256 KiB) still reject the whole note, as in version 1.
+- Briefs :: The brief text is part of the role contract and of the run identity, so version 2 freezes =session-reader-roles-v2=, and a version 2 run never reuses a version 1 role result.
+  Its reader brief says plainly that the kind-specific fields stay empty strings unless the item's kind uses them, and which kind uses which.
+  It says that each quote is copied verbatim from the rendered text of the record it cites, never from another record, a marker line or the chunk header.
+  It also says that tool blocks have origin =tool= even when the agent made the call, and that a failing item is dropped while a chunk that loses more than half of its items rejects the note.
+  The reviewer brief and both output schemas are unchanged.
+- Result :: A version 2 result adds =reader_contract=, =chunk_items= (one entry per chunk read, with =chunk=, =proposed=, =accepted= and =dropped= counts) and =dropped_items=, their total; =items= is still the number of items in the note.
+- Replay :: Replay recomputes every dropped record from the saved role results and requires the saved record unchanged, as it does for the note and review.
+- Unchanged :: The store, =session-note-v1=, the review, coverage, the lease, the budget and the absence of a repair call are as in version 1.
+  A dropped item's chunk is still covered by the note, so what the dropped item claimed is not read again by a later reader; the dropped record keeps it for inspection.
+
+* Command
+:PROPERTIES:
+:CUSTOM_ID: command
+:END:
+
+=sucoder dream read-session [--session ID] [--job JOB] [--attempt N] [--harness H] [--model M] [--chunk-bytes N] [--max-total-seconds S] [--max-total-calls C] [--reserve-seconds S] [--reserve-calls C] [--budget DIR] [--prepare-only]=.
+=--prepare-only= prints the frozen chunks and estimate without a native call.
+The command lives in one separate block of =sucoder/dream_cli.py=, because the organizer track adds its own command there.
+
+* Out of scope for R1
+:PROPERTIES:
+:CUSTOM_ID: out
+:END:
+
+- Subagent transcripts (=subagents/*.jsonl=, a nonempty subpath) and spilled tool-result files.
+- Codex, Antigravity and other harnesses; only the =claude= source harness is read.
+- The organizer, hubs, the index and anything on the memory branch.
+- The conversation-first view with tool-result lookups, which the pilot compares with the full rendering; R1 delivers the full v3 rendering, whose tool results are already clipped.
+- Wiki context for corrections: the reader and reviewer see no wiki page, so a correction's target is only checked for form, and the brief allows one only when the session names the page.
+- A reviewer from another model family; R1 reviews with the reader's harness and model.
+- A repair call after a mechanical or review rejection, and re-reading ranges whose only note was rejected.
+- Detecting memory reading itself (tool results that read the wiki copy, or the injected PROJECT MEMORY block).
+- The shared backlog runner over many sessions, and the two-session pilot.
+
+* Open choices made here
+:PROPERTIES:
+:CUSTOM_ID: choices
+:END:
+
+1. Whole remainder :: R1 reads every uncovered range rather than selected windows, which disposition 1 permits; the pilot compares the two.
+2. Full rendering :: R1 delivers the full v3 rendering, not conversation windows first.
+3. Quote citations :: The reader cites a record and a quote, and the coordinator computes the raw range.
+4. Origin of every citation :: An item's origin must hold for all its citations, so mixed evidence becomes separate items.
+5. Append-only notes :: Carried items are never edited or dropped.
+6. Fail closed :: A mechanical rejection stops the job without a repair call; [[#v2][version 2]] fails closed per chunk rather than per item.
+7. Rejected notes are stored :: A reviewer's rejection is recorded with its coverage, as the store anticipates; an empty note gets no review.
+8. Explorer ranges :: They count as covered, as the design says, though their content reaches no note.
+9. Exclusion list :: It is configuration with an empty default; the deployment must list =dcdc7362=, and the job re-reads the current list at run time.
+10. Same model reviews :: The reviewer uses the reader's harness and model in R1.
+11. Chunk size :: 128 KiB by default, about 32K tokens, until the pilot calibrates it.
+12. Oldest first :: By last write time, since the listing carries no start time.
+13. One note per job :: A job writes one note for all the chunks it read.
+14. Dates :: Record timestamps are delivered beside the rendering, and a date must be recorded or quoted.
+
+* Version 3 after the second pilot, 2026-11-27
+:PROPERTIES:
+:CUSTOM_ID: v3
+:END:
+
+- Pilot :: The second real pilot used =claude-sonnet-4-6= on one finished session.
+  Three reader calls proposed 44 items; mechanical checks dropped 4 and 40 were stored.
+  The reviewer accepted with five findings that individual claims exceeded their citations, including generalizing two inspected failures into confirmed causes of fifty.
+  Usage was 58,753 input and 63,008 output tokens over four calls (three reader, one reviewer), against estimates of 33,258 input and 7,000 output; elapsed time was 943 seconds.
+  No transcript content is reproduced here.
+- Versioning :: New headers freeze =session-reader-v3=, =session-reader-roles-v3= (both briefs and the reviewer schema), and =session-reader-estimate-v2=.
+  Headers naming v1 or v2, or lacking =reader_contract=, retain their earlier behavior, estimates, role identities and replay outcomes. Unknown contracts are refused.
+- Mechanical checks :: Version 2 normalization, per-item drops and per-chunk reliability thresholds remain.
+- Review :: Each call returns =verdict=, =overall_findings= and =item_verdicts=.
+  Every delivered item index must occur exactly once, with verdict =supported=, =overstated= or =unsupported=; missing, duplicate or out-of-group judgments reject the job.
+  Overstated and unsupported items require a one-sentence =finding=; supported items leave it empty.
+  Only supported items are retained, in order and renumbered in the stored note.
+  =review-items-AAAAAA.json= records reviewed and kept counts and every removal's original item index, proposed item, =stage= =review=, verdict and finding, before applying the threshold.
+  The result reports =reviewed_items=, =kept_items= and =removed_items=, in addition to mechanical chunk counts.
+- Fail closed :: Any overall reject, removal of more than half the reviewed items, or no supported items rejects the note.
+  Review and removal artifacts remain private in the job directory; no note, intent or coverage is written to the store.
+  This includes an empty proposed note under v3.
+  The composed note is saved only after review accepts, then the existing intent and idempotent lease-held writes proceed.
+  The stored review retains the existing store schema; findings summarize each removal with its original index and verdict, plus overall findings.
+  Review judgments are model assessments, not mechanical proof of support.
+- Estimate :: Estimate v2 scales the v1 input-token formula by 1.8 (rounded up), and allows 20,000 output tokens per reader call and 12,000 per estimated review call.
+  Its frozen basis is "one pilot: claude-sonnet-4-6, 2026-11-27, 3 reader and 1 reviewer call".
+  It is still an estimate, not a ceiling; other models may differ, and actual excerpt grouping may require more review calls.
+
+* Version 4: model calibration and decision context, 2026-11-27
+:PROPERTIES:
+:CUSTOM_ID: v4
+:END:
+
+- Evidence :: The Claude pilot used =claude/claude-sonnet-4-6= on a 47 KB
+  session: four calls, 58,753 input tokens (1.77 times the v1 formula), reader
+  outputs 16,102, 22,196 and 14,418, and reviewer output 10,292 tokens.
+  The Codex pilot used =codex/gpt-6.1-sol= on a 244 KB session: six calls,
+  191,156 input tokens (1.75 times v1), reader outputs 3,967, 3,040, 2,786,
+  438 and 905, and reviewer output 1,338 tokens. Estimate v2 applied Sonnet
+  allowances to every model and overstated Codex output about ninefold.
+  No transcript content is included here.
+- Estimate :: =session-reader-estimate-v3= keeps calibration keyed by harness
+  and model, with pilot date (2026-11-27), model and reader/reviewer call counts.
+  Both measured input ratios round up to 1.8. Mean outputs with a 1.25 margin,
+  rounded up to whole tokens, are 21,965/12,865 per reader/reviewer call for
+  Claude and 2,784/1,673 for Codex. Unlisted pairs use the largest known
+  values and are explicitly uncalibrated for that model. This remains an
+  estimate, not a ceiling; excerpt grouping can require extra review calls.
+- Context :: The human ruled "allow an extra agent citation". Each citation
+  gains =role= =support= or =context=. Every item requires support; only a
+  decision by human may add at most one context citation, of main-thread
+  agent text showing what the human answered. Context is never support.
+  Human-decision and item-origin checks apply only to support; all quotes
+  still match their cited rendered record exactly. Dates require support.
+  The reviewer sees excerpts labelled context and judges the decision with
+  them. The organizer excludes context from support quotes.
+- Versioning :: New jobs freeze =session-reader-v4=, =session-reader-roles-v4=
+  and estimate v3, and write =session-note-v2= ([[file:read-and-organize.org::#notes-store][store amendment]]).
+  V3 per-item review and v2 mechanical screening remain. Headers naming v1,
+  v2 or v3, or lacking the key, keep their old schemas, briefs, notes,
+  estimates, identities and replay behavior. Unknown reader names are refused.
+  V1 notes, coverage, reviews and receipts keep their existing contracts.
+
+* Codex reasoning effort, 2026-11-27
+
+The human chose Codex for dream roles for now, including more capable models
+whose default reasoning effort can be low. For a new job,
+=sucoder dream read-session --harness codex --model gpt-6.2-astra --effort high=
+selects high effort for every reader chunk and every review call.
+=--effort= overrides =dream.reader_effort= in mirror or global configuration.
+Codex accepts =low=, =medium=, =high=, =xhigh=, =max= and =ultra=.
+Claude refuses an effort setting.
+
+Preparation freezes a supplied effort beside the model in the job header.
+The attempt spec, role assignment identity and native trace bind the same
+choice. A resume uses the header even if the configuration has changed.
+When effort is unset, Codex uses its native default and earlier jobs replay
+with their original command, run identity and saved results.
+
+* Codex rollout reader, 2026-11-28
+:PROPERTIES:
+:CUSTOM_ID: codex
+:END:
+
+=session-reader-v5= freezes =source_harness= and =render_contract= in the job
+header. New Claude jobs use =claude-view-v4= and Codex jobs use =codex-view-v1=.
+Both use the v4 role contracts and per-model estimate, and write =session-note-v2=.
+Earlier headers implicitly select Claude and replay under their recorded reader
+and rendering versions. =--source claude|codex= limits discovery. =--harness=
+continues to select the native reader and reviewer independently of the source.
+
+** Discovery
+
+The reader checks every scope under =<durable_root>/codex/*/runs/*/rollouts/=
+in runs with a =run.json=. Slurm targets supply the durable root through
+=codex_state.durable_root_for=. Its default is the mirror's sibling
+=.sucoder-state=. The local inventory covers
+=~/.codex/sessions/YYYY/MM/DD/rollout-<timestamp>-<thread-id>.jsonl=.
+
+The first complete line must be =session_meta= and its =payload.id= must
+match the UUID in the filename. The recorded =cwd= must equal the mirror
+path exactly. Only =thread_source=user= qualifies. Matching subagents and
+forks are listed as excluded with a reason. A fork's second metadata record
+may identify its user parent, so only the first record establishes ownership.
+Reading subagent threads separately and establishing mirror identity for
+unmanaged worktree runs are follow-ups.
+
+Discovery chooses one copy per thread. A managed replica takes priority over
+the local calendar tree. Within a managed run the reply probe's preference
+applies when allocation status reports a lagging or missing replica and its
+node-local rollout is visible. Among managed copies the newest modification
+time wins, with the path breaking ties. The inventory allows 16,384 directory
+entries, 1 MiB per metadata file or identity line, and 32 MiB total for those
+reads and locating final line breaks. Exceeding a bound stops discovery.
+
+A readable row records modification time and a byte count through its last
+complete line. The quiet interval, known live launch IDs, and configured
+session exclusions apply as for Claude. A local Codex process holding a
+rollout descriptor also marks its UUID live, including when reading a replica.
+The job rechecks eligibility before running. Coverage and notes use =(codex, thread_id, "")=. A later job verifies
+the same device, inode and covered bytes before reading an appended tail.
+
+** Rendering, chunking and quotes
+
+Both renderers recognize the frame that =sucoder message= types into a peer's
+pane. The text must begin with =[message ID from SENDER via sucoder, WHEN]=
+or =[message from SENDER via sucoder, WHEN]=. Leading whitespace and one
+=<pasted_content ...>= opening tag with optional whitespace are allowed.
+A frame quoted after other text keeps that text's original attribution.
+
+Claude Code can mark a pane delivery as human input. In =claude-view-v4=,
+a complete leading frame gives human or unattributed user text the label
+=AGENT (sucoder relay)= and origin =agent=. The delivery still starts a turn.
+Embedded system reminders retain harness origin. A reader or wiki editor therefore cannot use a peer's words
+as evidence for a human decision. New project and experience exploratory jobs
+also freeze v4 for Claude windows. Saved jobs and plans use their recorded
+rendering contract, with v1 implicit in exploratory headers that predate v2.
+
+Each Codex user content item has its own provenance. =provenance.type=user= gives
+human origin in interactive threads. Either =source=exec= or
+=originator=codex_exec= makes that input unattributed. Missing provenance is
+also unattributed. Other provenance gives harness origin, labelled with the
+content item kind when present. A leading SuCoder frame takes precedence
+over user-item provenance. Developer text has harness origin. Assistant commentary
+and final answers have agent origin, as do inter-agent messages labelled
+with their author and recipient.
+
+Function and custom tool calls render their name and arguments or input.
+Their outputs render as tool results. Compaction renders the summary message
+once and omits replacement history. Summaries cannot support a citation.
+Inherited messages, reasoning, event mirrors, token counts, configuration,
+world and turn state, and session metadata contribute no rendered blocks.
+Dates come from the original record timestamps.
+
+The renderer applies the Claude v3 patterns to each whole body before
+clipping. Calls keep 300 head bytes, results 240 head and 120 tail bytes,
+and harness text and summaries 960 head and 480 tail bytes under the v3
+clipping rule. Quotes must occur verbatim in the rendered body at their
+cited raw offset. The origin of every matching block must support the
+attribution.
+
+A user message or =task_started= begins a turn. Whole turns are packed within
+the existing rendered chunk cap and 16 MiB raw window, splitting oversized
+turns at record boundaries. The Codex job allows 128 MiB of uncovered input
+to accommodate the measured 85 MB rollout. Each window is tied to the file
+through the digest of its first metadata line and the frozen window digest.
+Replay reopens that file and checks both digests, including for a tail-only job.

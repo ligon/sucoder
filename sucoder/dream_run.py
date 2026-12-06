@@ -17,7 +17,7 @@ import time
 import uuid
 from urllib.parse import quote
 
-from . import dream
+from . import dream, dream_memory
 from . import dream_transcript
 from . import dream_view
 from .dream import DreamError, canonical, digest
@@ -321,6 +321,32 @@ def _remaining(deadline):
     return min(5, remaining)
 
 
+# Each emacs start spends ~0.5 s of CPU entering Org before it parses anything,
+# and one dream re-parses identical frozen pages for planning, its snapshot
+# check, preparation, every proposal check and replay. With -Q --batch these
+# scripts read only argv, environment and stdin, so an identical successful
+# request is answered from this bounded record. Failures always rerun.
+_ORG_RESULTS: dict[str, bytes] = {}
+ORG_RESULT_LIMIT = 32
+
+
+def _native_org(command, payload, deadline, env=None):
+    """subprocess.run for the pure native Org scripts (stdout/returncode only)."""
+    timeout = _remaining(deadline)
+    key = digest(canonical([command, dict(os.environ if env is None else env)]) + b"\n" + payload)
+    stdout = _ORG_RESULTS.pop(key, None)
+    if stdout is None:
+        result = subprocess.run(command, input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=timeout, env=env, check=False)
+        if result.returncode or len(result.stdout) > MAX_PLAN_BYTES:
+            return result
+        stdout = result.stdout
+    _ORG_RESULTS[key] = stdout
+    for stale in list(_ORG_RESULTS)[:-ORG_RESULT_LIMIT]:
+        _ORG_RESULTS.pop(stale, None)
+    return subprocess.CompletedProcess(command, 0, stdout, b"")
+
+
 def _git_write(source, index, args, deadline, data=None):
     """Only coordinator-owned plumbing; never use the user's git index/hooks."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -347,9 +373,7 @@ def _git_write(source, index, args, deadline, data=None):
 def _validate_org(files, deadline):
     """Native Org parsing, with no init files, Babel evaluation or export."""
     try:
-        result = subprocess.run(["emacs", "--batch", "-Q", "--script", str(ORG_VALIDATOR)],
-            input=canonical(files), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            timeout=_remaining(deadline), check=False)
+        result = _native_org(["emacs", "--batch", "-Q", "--script", str(ORG_VALIDATOR)], canonical(files), deadline)
     except (OSError, subprocess.TimeoutExpired):
         raise DreamError("Native Org validation unavailable or timed out", 3) from None
     if result.returncode:
@@ -408,6 +432,59 @@ def _index_entry(run_id):
             "\n:END:\n[[file:topics/dream-" + run_id + ".org::#source-1][Admitted quotations]]\n")
 
 
+def check_publication(plan, source):
+    """Check the legacy writer's frozen base and current publication destinations."""
+    if in_place_plan(plan):
+        dream_memory.check_dream_ref(source, plan["integration_ref"], base=plan["base_commit"],
+                                    origin=plan.get("memory_origin"))
+
+
+def check_run(config, plan, plan_path, fd, *, harness="fixture", model=None, attempt=1, purpose=None,
+              budget_path=None, budget_limits=None):
+    """On organizer memory only an already completed run can replay."""
+    if not in_place_plan(plan):
+        return None
+    mirror = plan["repository"]
+    source = dream.GitSource(config, mirror, time.monotonic() + 30)
+    try:
+        check_publication(plan, source)
+    except dream_memory.OrganizerMemory:
+        if harness == "fixture":
+            run_id = digest(canonical([CONTRACT, plan["plan_id"]]))
+            cached = replay_publication(config, mirror, plan_path, fd, run_id, "run.json")
+        else:
+            from . import dream_budget
+            if not any(name.endswith("-spec.json") for name in os.listdir(fd)):
+                raise
+            with dream_budget.open_job(plan, Path(plan_path).parent, budget_path, budget_limits) as budget:
+                cached = dream_budget.completed(config, mirror, plan_path, fd, budget, harness, model, attempt, purpose,
+                                                recover_published=True)
+        if cached is None:
+            raise
+        return cached
+    return None
+
+
+def replay_publication(config, mirror, plan_path, fd, run_id, result_name):
+    """Recover even an interruption between the ref transaction and the run record."""
+    checked = status(config, mirror, plan_path, run_id)
+    if checked["state"] != "published":
+        return None
+    commit = checked["candidate_commit"]
+    plan = _load(fd, checked["plan_id"], mirror)
+    source = _sources(config, plan, time.monotonic() + 30)[mirror]
+    receipt_name = "fixture-receipt.json" if result_name == "run.json" else "native-" + run_id + "-receipt.json"
+    limit = plan["limits"]["max_proposal_bytes"] + 1  # publish() appends a newline to the canonical receipt.
+    receipt = _read(fd, receipt_name, limit)
+    blob = source.entry(commit, ".sucoder/wiki/receipts/" + run_id + ".json")
+    if (source.git("show", "-s", "--format=%P", commit).decode().strip() != plan["base_commit"] or
+            blob is None or source.blob(blob, limit) != receipt):
+        raise DreamError("Published generation differs from the frozen base or receipt", 3)
+    result = _run_result(plan, dream._json(receipt), commit)
+    _store(fd, result_name, canonical(result) + b"\n")
+    return result
+
+
 def run_fixture(config, mirror, plan_path, harness):
     if harness != "fixture":
         raise DreamError("Only the deterministic fixture harness is implemented; no native agent is invoked")
@@ -420,8 +497,12 @@ def run_fixture(config, mirror, plan_path, harness):
             raise DreamError("Fixture publication requires every selected unit to be explicitly shareable")
         if any(name != mirror and item["provisional"] for name, item in plan["repositories"].items()):
             raise DreamError("External source repositories need an accepted UUID before fixture publication")
+        cached = check_run(config, plan, plan_path, fd)
+        if cached is not None:
+            return cached
         _, sources = _snapshot(config, mirror, plan, fd, deadline)
         path, content, receipt = _fixture(plan, fd)
+        check_publication(plan, sources[mirror])
         return publish(plan, fd, directory, sources, deadline, path, content, receipt, _index_entry(receipt["run_id"]))
 
 

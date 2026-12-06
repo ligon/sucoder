@@ -108,7 +108,8 @@ def _job(path):
         header = _read(fd, "job.json")
         dream._object(header, ("contract", "job_id", "directory", "created_at", "project", "settings", "purpose", "budget_path"),
                       ("mode", "navigation_version", "leads", "memory_origin", "navigation_limits", "processing",
-                       "inventory_sha256", "discovery_allocation", "prompt_profile", "submission_contract", "authoring_version"))
+                       "inventory_sha256", "discovery_allocation", "prompt_profile", "submission_contract", "authoring_version",
+                       "render_contract"))
         if "authoring_version" in header and (type(header["authoring_version"]) is not int or header["authoring_version"] not in (6, 7, 8, 9)):
             raise DreamError("Invalid frozen authoring version", 3)
         from . import dream_submission
@@ -123,6 +124,8 @@ def _job(path):
         navigation = header.get("navigation_version", 1)
         if type(navigation) is not int or not 1 <= navigation <= dream_discover.NAVIGATION:
             raise DreamError("Invalid frozen exploratory navigation version", 3)
+        if "render_contract" in header and (navigation < 3 or header["render_contract"] not in dream_view.CONTRACTS[1:]):
+            raise DreamError("Invalid frozen session rendering contract", 3)
         if navigation >= 3:
             dream_session_scan.validate_limits(header.get("navigation_limits"))
             dream_isolate.validate(header.get("processing"))
@@ -185,28 +188,36 @@ def prepare(config, job_path=None, *, cwd=None, overrides=None, budget_path=None
         raise DreamError("Configure dream.model (or agent_launcher.model), or supply --model; dreaming never prompts")
     dream._text(model, "configured native model")
     settings = replace(settings, harness=harness, model=model)
-    prompt_profile = None
-    if settings.prompt_layout == "stable":
-        from . import dream_prompt_native
-        prompt_profile = dream_prompt_native.load_profile(config, harness, model, time.monotonic() + 15)
     memory_ref = dream_memory.branch_ref(settings.memory_branch) if settings.memory_branch else None
     if memory_ref == "refs/heads/" + branch:
         raise DreamError("dream.memory_branch must differ from the launch branch", 3)
     frozen = asdict(settings)
+    del frozen["reader_effort"]  # Only read-session uses this setting.
     # Capability rejection precedes job creation, native probes and all calls.
     dream_budget.limits(dict(limits=dict(max_elapsed_seconds=settings.max_total_seconds,
         max_role_invocations=settings.max_total_calls)), dict(_limits(frozen), **hard))
     logs = (config.log_dir or Path("~/.sucoder/logs")).expanduser().resolve() / "dream-jobs"
     if logs == root or logs.is_relative_to(root):
         raise DreamError("Keep dream job storage outside the project")
+    job_id = uuid.uuid4().hex
+    directory = logs / job_id
+    project_binding = dict(name=name, path=str(root), base_ref="refs/heads/" + branch, base_commit=commit)
+    recognized = dream_local.recognize(config, root) if memory_ref else None
+    if memory_ref:
+        project_binding["memory_ref"] = memory_ref
+        source = _source(config, dict(project=project_binding, directory=directory), time.monotonic() + 30)
+        origin = dict(recognized, expected_tip=None) if recognized is not None else None
+        dream_memory.check_dream_ref(source, memory_ref, seed=commit, origin=origin)
+    prompt_profile = None
+    if settings.prompt_layout == "stable":
+        from . import dream_prompt_native
+        prompt_profile = dream_prompt_native.load_profile(config, harness, model, time.monotonic() + 15)
     logs.parent.mkdir(parents=True, exist_ok=True)
     parent_fd = dream._open_private_directory(logs)
     try:
         _probe_locks(parent_fd, logs)
     finally:
         os.close(parent_fd)
-    job_id = uuid.uuid4().hex
-    directory = logs / job_id
     fd = dream._open_private_directory(directory)
     try:
         target = Path(budget_path).expanduser().absolute() if budget_path is not None else directory / "budget"
@@ -233,9 +244,6 @@ def prepare(config, job_path=None, *, cwd=None, overrides=None, budget_path=None
                     reserve_calls=reserve, author_calls=1, wallet=budget.descriptor())
             elif frozen["max_discovery_calls"] is None:
                 frozen["max_discovery_calls"] = 8
-            project_binding = dict(name=name, path=str(root), base_ref="refs/heads/" + branch, base_commit=commit)
-            if memory_ref:
-                project_binding["memory_ref"] = memory_ref
             header = dict(contract=CONTRACT, job_id=job_id, directory=str(directory), created_at=time.time(),
                 project=project_binding, settings=frozen, purpose=purpose, budget_path=str(target), mode=mode,
                 authoring_version=9)
@@ -249,7 +257,9 @@ def prepare(config, job_path=None, *, cwd=None, overrides=None, budget_path=None
             if allocation is not None:
                 header.update(discovery_allocation=allocation, navigation_limits=dict(dream_session_scan.LIMITS),
                               processing=dict(dream_isolate.POLICY))
-            recognized = dream_local.recognize(config, root) if memory_ref else None
+                if dream_view.CONTRACT != dream_view.CONTRACT_V1:
+                    # Version 1 rendering stays implicit, so earlier headers (and their digests) are unchanged.
+                    header["render_contract"] = dream_view.CONTRACT
             if recognized is not None:
                 header["memory_origin"] = dream_local.synchronize(_source(config, header, time.monotonic() + 30),
                     recognized, memory_ref, directory)
@@ -281,8 +291,9 @@ def _source(config, header, deadline):
 def _base(source, header):
     project = header["project"]
     if project.get("memory_ref"):
-        # The memory branch, not the launch branch, is the publication base;
-        # evidence stays pinned to base_commit and publish checks the memory tip.
+        # On first use ensure() seeds memory from the launch commit's wiki.
+        dream_memory.check_dream_ref(source, project["memory_ref"], seed=project["base_commit"],
+                                    origin=header.get("memory_origin"))
         return
     if (source.git("symbolic-ref", "--quiet", project["base_ref"], missing=True) is not None or
             source.commit(project["base_ref"]) != project["base_commit"]):
@@ -337,7 +348,8 @@ def _inventory(source, header, sessions):
         return dream_discover.Inventory(source, header["project"]["base_commit"],
             sessions=sessions["sessions"] if sessions is not None else None,
             navigation=header["navigation_version"], limits=header["navigation_limits"], processing=header["processing"],
-            session_coverage=sessions["coverage"] if sessions is not None else None)
+            session_coverage=sessions["coverage"] if sessions is not None else None,
+            render_contract=header.get("render_contract"))
     return dream_discover.Inventory(source, header["project"]["base_commit"], sessions=sessions,
                                    navigation=header.get("navigation_version", 1))
 
@@ -396,6 +408,7 @@ def _plan(config, fd, header, chosen, deadline):
             if proposed["kind"] == dream_view.KIND:
                 if (unit["kind"] != dream_view.KIND or unit["path"] != locator["path"] or
                         unit["thread_id"] != locator["thread_id"] or
+                        unit["render"]["contract"] != proposed.get("render_contract", dream_view.CONTRACT_V1) or
                         [unit["raw"]["byte_start"], unit["raw"]["byte_end"]] != [locator["byte_start"], locator["byte_end"]]):
                     raise DreamError("Saved plan evidence differs from the exploratory choice", 3)
                 continue

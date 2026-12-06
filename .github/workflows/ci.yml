@@ -20,6 +20,8 @@ jobs:
     # ubuntu-latest moved to 26.04, which has no Python 3.9 build.
     runs-on: ubuntu-24.04
     strategy:
+      # Let each Python version report; by default one failure cancels the rest.
+      fail-fast: false
       matrix:
         python-version: ["3.9", "3.11"]
     steps:
@@ -46,6 +48,109 @@ jobs:
 
       - name: Run tests
         run: poetry run pytest
+
+  privileged:
+    # The root-only broker tests (issues 160, 162, 166 and 167) with real
+    # distinct Unix accounts, the example system socket unit, and a lingering
+    # user manager for the worker. Elsewhere these tests skip; here a skip fails.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # Bump deliberately, with tests/claude_fixture.py's PINNED (issue 167):
+      # the inbox line, peer entries and status receipts are internal to
+      # Claude Code and can change with any release.
+      CLAUDE_CODE_VERSION: "2.1.334"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Codex for the provider-free app-server
+        run: |
+          set -euo pipefail
+          sudo npm install --global --prefix /usr/local --no-fund --no-audit @openai/codex@0.172.0
+          # Units run with PATH=/usr/local/bin:/usr/bin:/bin; codex.js needs node there.
+          test -x /usr/local/bin/node || sudo ln -s "$(command -v node)" /usr/local/bin/node
+          /usr/local/bin/codex --version
+
+      - name: Install the pinned Claude Code and tmux for the provider-free sessions
+        run: |
+          set -euo pipefail
+          grep -qx "PINNED = \"${CLAUDE_CODE_VERSION}\"" tests/claude_fixture.py \
+            || { echo "::error::CLAUDE_CODE_VERSION and tests/claude_fixture.py PINNED differ"; exit 1; }
+          if ! command -v tmux >/dev/null; then
+            sudo rm -f /etc/apt/sources.list.d/google-chrome*
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq tmux
+          fi
+          sudo npm install --global --prefix /usr/local --no-fund --no-audit \
+            "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+          test "$(/usr/local/bin/claude --version | cut -d' ' -f1)" = "${CLAUDE_CODE_VERSION}"
+          tmux -V
+
+      - name: Install SuCoder where every test account can read it
+        run: |
+          set -euo pipefail
+          sudo install -d -o "$(id -u)" /opt/sucoder-ci
+          python -m venv /opt/sucoder-ci
+          /opt/sucoder-ci/bin/pip install --quiet . pytest pytest-timeout
+          sudo chown -R root:root /opt/sucoder-ci
+
+      - name: Create the test accounts and the worker's user manager
+        run: |
+          set -euo pipefail
+          test "$(cat /proc/1/comm)" = systemd
+          sudo useradd --create-home --user-group --shell /bin/bash sc-worker
+          sudo useradd --create-home --user-group --shell /bin/bash sc-caller
+          uid=$(id -u sc-worker)
+          echo "enabling linger for sc-worker (uid $uid)"
+          sudo timeout 60 loginctl enable-linger sc-worker
+          # /run/user/$uid is the worker's own 0700 directory, so look as root.
+          # systemctl --user reaches the manager on systemd/private; the user
+          # bus would also need dbus-user-session.
+          manager="/run/user/$uid/systemd/private"
+          for _ in $(seq 90); do sudo test -S "$manager" && break; sleep 1; done
+          if ! sudo test -S "$manager"; then
+            echo "::error::no user manager for sc-worker at $manager"
+            loginctl show-user sc-worker || true
+            systemctl status "user@$uid.service" --no-pager || true
+            sudo journalctl -u "user@$uid.service" --no-pager -n 50 || true
+            sudo ls -la "/run/user/$uid" "/run/user/$uid/systemd" || true
+            exit 1
+          fi
+          sudo ls -la "/run/user/$uid"
+          sudo -u sc-worker env XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user is-system-running || true
+          id daemon && id nobody && id www-data
+
+      - name: Run the root-only broker tests (a skip fails)
+        run: |
+          set -o pipefail
+          sudo env SUCODER_REQUIRE_PRIVILEGED_TESTS=1 SUCODER_CI_WORKER=sc-worker SUCODER_CI_CALLER=sc-caller \
+            SUCODER_TEST_CLAUDE=/usr/local/bin/claude PATH=/usr/local/bin:/usr/bin:/bin \
+            /opt/sucoder-ci/bin/python -m pytest -p no:cacheprovider -rA \
+            "tests/test_local_message_broker.py::test_root_listener_and_distinct_accounts_with_same_socket_group" \
+            "tests/test_local_broker_replies.py::test_real_second_admitted_uid_cannot_read_another_callers_receipt" \
+            "tests/test_local_resume.py::test_root_resume_admission_and_receipt_ownership_with_real_uids" \
+            "tests/test_local_resume.py::test_root_resume_through_systemd_brings_back_the_exact_conversation" \
+            "tests/test_claude_live.py::test_root_claude_messaging_through_the_shipped_broker_units" \
+            2>&1 | tee privileged.log
+
+      - name: Check the Claude observations (issue 167)
+        run: |
+          set -euo pipefail
+          grep '^CLAUDE-OBSERVATIONS ' privileged.log
+          expect() { grep -Eq "^CLAUDE-OBSERVATIONS $1\$" privileged.log || { echo "::error::missing: $1"; exit 1; }; }
+          expect 'ci_admission=denied ci_unlisted=refused stub_requests_after_refusals=0'
+          expect "ci_send=accepted ci_delivery=verified ci_peer_pid=True ci_version=${CLAUDE_CODE_VERSION//./\\.} ci_stub_requests=1"
+          expect 'ci_reply="REPLY ([0-9a-f]{8}): stub received \1"'
+          expect 'ci_hold=held ci_refuse=refused'
+          expect 'ci_token_in_artifacts=0 ci_tokens_checked=4 ci_artifacts_checked=[1-9][0-9]*'
 
   docs:
     runs-on: ubuntu-latest

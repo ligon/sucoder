@@ -21,6 +21,7 @@ from tests.test_reply_launch import _claude_launch
 def _no_real_processes(monkeypatch):
     """The CLI scans /proc for live sessions; keep this host's out of tests."""
     monkeypatch.setattr(att, "scan_local_launches", lambda **kw: [])
+    monkeypatch.setattr(att, "scan_local_project_servers", lambda **kw: [])
 
 
 def _hook(key, payload, directory, *, event=None):
@@ -60,6 +61,19 @@ def test_each_event_replaces_the_record(tmp_path):
     _hook("P--local", _payload("Notification", message="waiting"), tmp_path)
     _hook("P--local", _payload("UserPromptSubmit"), tmp_path)
     assert att.parse_record("P--local", (tmp_path / "P--local.rec").read_text()).state == "working"
+
+
+@pytest.mark.parametrize("directory_mode, record_mode", [(0o700, 0o600), (0o770, 0o640), (0o2750, 0o640)])
+def test_hook_under_private_umask_respects_directory_sharing(tmp_path, directory_mode, record_mode):
+    records = tmp_path / "records"
+    records.mkdir()
+    records.chmod(directory_mode)
+    cmd = "umask 077; " + att.hook_shell_command("P--local")
+    result = subprocess.run(["sh", "-c", cmd], input=_payload("Stop"), text=True, capture_output=True,
+                            env={"PATH": "/usr/bin:/bin", att.DIR_ENV: str(records)}, timeout=10)
+    assert result.returncode == 0, result.stderr
+    assert records.stat().st_mode & 0o7777 == directory_mode
+    assert (records / "P--local.rec").stat().st_mode & 0o777 == record_mode
 
 
 def test_post_tool_use_records_the_event_name_and_not_the_tool_output(tmp_path):
@@ -467,6 +481,7 @@ from types import SimpleNamespace
 from sucoder.executor import CommandExecutor
 
 _SCAN = att.__dict__["scan_local_launches"]  # the real one, before the fixture patches it
+_SCAN_PROJECTS = att.scan_local_project_servers
 
 
 def _launch_argv(cwd, command, *, user="coder"):
@@ -522,6 +537,45 @@ def test_a_bare_bash_owned_by_another_account_is_ignored(tmp_path):
     _fake_proc(tmp_path, {11: _launch_argv("/m/A", ["claude"])[3:]})
     assert _SCAN(agent_user="coder", agent_uid=os.getuid() + 1, proc_root=str(tmp_path)) == []
     assert _SCAN(agent_user="coder", agent_uid=None, proc_root=str(tmp_path / "missing")) == []
+
+
+def _project_tree(tmp_path, *, valid_scope=True, state="S", parent_start=10):
+    from sucoder.codex_state import PLACEHOLDER, runner_command, scope_id
+
+    home = tmp_path / "coder"
+    project = home / "projects" / "PriceRisk_agent"
+    script = home / ".cache/sucoder/codex-state-runner-PriceRisk_agent-0123456789abcdef.py"
+    scope = scope_id("local", "coder", str(project)) if valid_scope else "0" * 64
+    wrapper = runner_command(str(script), scope, ["codex"], durable_root=str(project.parent / ".sucoder-state"),
+                             checkpoint_minutes=5, checkpoint_timeout_seconds=30,
+                             app_server=["codex", "-c", f'sqlite_home="{PLACEHOLDER}"', "app-server"],
+                             remote_helper="helper.py", publish_run=True)
+    server = ["/usr/local/bin/codex", "app-server", "--remote-control", "--listen", "unix:///tmp/server.sock"]
+    proc = tmp_path / "proc"
+    _fake_proc(proc, {12: wrapper, 13: ["bash", "-c", "supervise"], 14: server, 15: server, 16: ["codex"]})
+    hz = os.sysconf("SC_CLK_TCK")
+    # Kernel comm can contain parentheses. Fields 4 and 22 are PPID and starttime.
+    for pid, process_state, parent, start in ((12, "S", 1, parent_start), (13, "S", 12, 20),
+                                               (14, state, 13, 30), (15, "S", 1, 15), (16, "S", 12, 20)):
+        fields = [process_state, str(parent), *(["0"] * 17), str(start * hz)]
+        (proc / str(pid) / "stat").write_text(f"{pid} (process) name) " + " ".join(fields))
+    (proc / "stat").write_text("cpu  1 2 3\nbtime 1000\n")
+    args = dict(agent_user="coder", agent_uid=os.getuid(), agent_home=str(home), host="vantage", proc_root=str(proc))
+    return project, args
+
+
+def test_a_managed_local_project_server_is_discovered_without_private_files(tmp_path):
+    project, args = _project_tree(tmp_path)
+    (server,) = _SCAN_PROJECTS(**args)
+    assert (server.mirror, server.cwd, server.host, server.started_at) == (project.name, str(project), "vantage", 1030)
+    assert not project.exists()  # no reads of receipts, sockets or the project itself
+    assert _SCAN_PROJECTS(**{**args, "agent_uid": os.getuid() + 1}) == []
+
+
+@pytest.mark.parametrize("failure", [{"valid_scope": False}, {"state": "Z"}, {"parent_start": 25}])
+def test_a_runner_alone_wrong_scope_or_reused_parent_does_not_prove_a_live_project(tmp_path, failure):
+    _, args = _project_tree(tmp_path, **failure)
+    assert _SCAN_PROJECTS(**args) == []
 
 
 def test_local_launches_map_to_configured_mirrors_with_a_transcript():
@@ -614,6 +668,15 @@ def test_a_record_under_any_candidate_target_tracks_the_session():
     assert [s.key for s in out] == ["P--b"]
 
 
+def test_a_live_project_replaces_an_old_status_but_keeps_current_hooks():
+    live = att.LiveSession(mirror="Proj_agent", targets=(None,), label="local", started_at=30)
+    key = "Proj_agent--local"
+    for state in ("waiting", "working", "ended"):
+        assert att.mark_untracked([_status(key, state, 29.0)], [live])[0].state == "untracked"
+    current = _status(key, "working", 30.0)
+    assert att.mark_untracked([current], [live]) == [current]
+
+
 def test_untracked_sessions_show_in_the_table_and_the_status_line_and_never_notify():
     now = time.time()
     statuses = att.mark_untracked([_waiting("W--local", now - 5)], [_live("Bare", (None,))])
@@ -666,6 +729,10 @@ def test_a_cluster_job_without_a_record_is_collected_as_untracked(tmp_path, monk
                                                                    expect_state, expect_error):
     monkeypatch.setenv(att.DIR_ENV, str(tmp_path / "none"))
     _fake_bin(tmp_path / "bin", "squeue", squeue_body)
+    # Issue 172: one round trip needs identical ssh -G resolution, and one
+    # source needs the remote to report its Slurm cluster.
+    _fake_bin(tmp_path / "bin", "scontrol", "echo 'ClusterName             = hpc'\n")
+    monkeypatch.setattr(cli, "_ssh_resolution", lambda remote, host, debug: "host hpc.example\n")
     hosts = []
 
     def run_there(control, host, script, **kw):
@@ -812,6 +879,28 @@ def test_the_listing_shows_an_idle_codex_session_as_waiting(tmp_path, monkeypatc
                                           "--local-only", "--cache", str(tmp_path / "c.json")])
     assert result.exit_code == 0, result.output
     assert "[idle] Codex is waiting for your input" in result.output
+
+
+def test_project_stop_is_checked_for_staleness_before_synthesizing_idle(tmp_path, monkeypatch):
+    records = tmp_path / "records"
+    records.mkdir()
+    key = "Proj_agent--local"
+    _codex_hook("Stop", _payload("Stop"), records, key=key)
+    path = records / f"{key}.rec"
+    header, body = path.read_text().split("\n", 1)
+    fields = header.split("\t")
+    start = int(time.time()) - 100
+    fields[1] = str(start - 5)
+    path.write_text("\t".join(fields) + "\n" + body)
+    monkeypatch.setenv(att.DIR_ENV, str(records))
+    monkeypatch.setattr(cli, "run_startup_checks", lambda *a, **k: None)
+    server = att.LiveSession(mirror="Proj_agent", targets=(None,), label="local", started_at=start)
+    monkeypatch.setattr(att, "scan_local_project_servers", lambda **kw: [server])
+    result = CliRunner().invoke(cli.app, ["--config", str(_cli_config(tmp_path)), "attention",
+                                          "--local-only", "--json", "--cache", str(tmp_path / "c.json")])
+    assert result.exit_code == 0, result.output
+    (row,) = json.loads(result.output)["sessions"]
+    assert row["key"] == key and row["state"] == "untracked"
 
 
 # -- Codex launches -------------------------------------------------------------------

@@ -59,12 +59,13 @@ def schema(role, contract=CONTRACT):
     return object_schema(fields)
 
 
-def inventory(files, deadline):
+def inventory(files, deadline, *, collect_page_errors=False):
     """Reuse the native parser with an opt-in richer, read-only inventory."""
+    command = ["emacs", "--batch", "-Q", "--script", str(dream_run.ORG_VALIDATOR), "--inventory"]
+    if collect_page_errors:
+        command.append("--collect-page-errors")
     try:
-        result = subprocess.run(["emacs", "--batch", "-Q", "--script", str(dream_run.ORG_VALIDATOR), "--inventory"],
-            input=canonical(files), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            timeout=dream_run._remaining(deadline), check=False)
+        result = dream_run._native_org(command, canonical(files), deadline)
     except (OSError, subprocess.TimeoutExpired):
         raise DreamError("Native wiki inventory unavailable or timed out", 3) from None
     if result.returncode:
@@ -114,11 +115,15 @@ def prior_bundle(plan, fd):
     return files
 
 
-def validate_proposal(plan, proposal, prior, sources, deadline, contract=CONTRACT, *, approved_tasks=None, archive_paths=(), derived_targets=(), reference_validator=None, report_issue=None):
+def validate_proposal(plan, proposal, prior, sources, deadline, contract=CONTRACT, *, approved_tasks=None, archive_paths=(), derived_targets=(), reference_validator=None, report_issue=None, editable=None, collect_page_errors=False):
     """Check edit scope, source ranges, retained anchors/tasks and wiki links.
 
     Human meaning and salience are reviewed separately against this full input.
     No claim that these mechanical checks prove semantic fidelity is made.
+    ``editable`` replaces editable_path for a contract with its own writable
+    pages (wiki-organizer-v1 writes hubs/); every earlier contract omits it.
+    With collect_page_errors the native parser returns the complete inventory
+    so independent target, link, manifest and task errors can be reported here.
     """
     def reject(message, *, path, target="", code="structure_invalid"):
         if report_issue is None:
@@ -132,7 +137,7 @@ def validate_proposal(plan, proposal, prior, sources, deadline, contract=CONTRAC
             if not path.startswith(".sucoder/wiki/archive/") or not path.endswith(".org"):
                 raise DreamError("Invalid coordinator archive path")
         else:
-            path = editable_path(page["path"])
+            path = (editable or editable_path)(page["path"])
         if path in existing and path not in prior:
             raise DreamError("Existing page is outside the delivered prior context; include it before editing")
         if path in pages or not page["content"].strip():
@@ -146,7 +151,10 @@ def validate_proposal(plan, proposal, prior, sources, deadline, contract=CONTRAC
     for path, change in changes.items():
         before = digest(prior[path].encode()) if path in prior else ""
         if change["before_sha256"] != before or not change["reason"].strip():
-            raise DreamError("Edit does not bind its frozen base or explain its disposition")
+            message = "Edit does not bind its frozen base or explain its disposition"
+            if not collect_page_errors:
+                raise DreamError(message)
+            reject(message, path=path)
     files = dict(prior, **pages)
     if INDEX not in files:
         raise DreamError("The companion needs a short navigable index")
@@ -156,7 +164,13 @@ def validate_proposal(plan, proposal, prior, sources, deadline, contract=CONTRAC
     if sum(len(text.encode()) for text in files.values()) > plan["limits"]["max_consolidation_bytes"]:
         raise DreamError("Wiki validation context exceeds max_consolidation_bytes", 3)
     old = inventory(prior, deadline) if prior else {}
-    parsed = inventory(files, deadline)
+    parsed = inventory(files, deadline, collect_page_errors=True) if collect_page_errors else inventory(files, deadline)
+    if collect_page_errors:
+        for path, details in parsed.items():
+            counts = Counter(h["target"] for h in details["headings"] if h["target"])
+            for target, count in counts.items():
+                if count > 1:
+                    reject("Duplicate custom target", path=path, target=target)
     for path in pages:
         # Active inclusion/configuration directives are unnecessary in this
         # prose-only editor. Existing shared settings may be included by path.
@@ -177,7 +191,10 @@ def validate_proposal(plan, proposal, prior, sources, deadline, contract=CONTRAC
             new_tasks = Counter(h["sha256"] for h in parsed[path]["headings"] if h["state"])
             approved = Counter((approved_tasks or {}).get(path, []))
             if old_tasks - new_tasks - approved:
-                raise DreamError("Existing editorial tasks must be preserved until explicit transition validation")
+                message = "Existing editorial tasks must be preserved until explicit transition validation"
+                if not collect_page_errors:
+                    raise DreamError(message)
+                reject(message, path=path)
     # Any regular file of the project the dream inventoried may be linked (S5);
     # citations still need admitted evidence.
     project = frozenset(plan.get("project", {}).get("paths", ()))
@@ -428,7 +445,11 @@ def run(config, mirror, plan_path, harness, model, attempt=1, mode="wiki", purpo
         raise DreamError("Invalid native attempt number")
     with dream_run._directory(config, plan_path) as (fd, directory):
         plan = dream_run._load(fd, directory.name, mirror)
+        cached = dream_run.check_run(config, plan, plan_path, fd, harness=harness, model=model, attempt=attempt,
+                                     purpose=purpose, budget_path=budget_path, budget_limits=budget_limits)
         prompt_profile = frozen_profile(config, plan, fd, harness, model, attempt, purpose, layout, prompt_profile)
+        if cached is not None:
+            return cached
         if any(not unit["shareable"] for unit in plan["units"]):
             raise DreamError("Wiki publication requires shareable sources")
         if any(name != mirror and item["provisional"] for name, item in plan["repositories"].items()):
@@ -476,6 +497,7 @@ def run(config, mirror, plan_path, harness, model, attempt=1, mode="wiki", purpo
                 pages, receipt = coordinator.prepare()
                 if not pages:
                     return dream_curate.record_unchanged(plan, fd, source_readers, receipt, deadline)
+                dream_run.check_publication(plan, source_readers[mirror])
                 return dream_run.publish(plan, fd, directory, source_readers, deadline, INDEX, pages.get(INDEX, ""), receipt, "",
                     receipt_name=prefix + "-receipt.json", result_name=prefix + "-run.json", wiki_files=pages)
 
