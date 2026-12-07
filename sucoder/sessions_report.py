@@ -477,6 +477,8 @@ class Report:
     # Clusters whose scheduler could not be asked (connection, auth or
     # squeue failure): their sessions are unknown, never absent (issue 52).
     uninspected: List[str] = field(default_factory=list)
+    # Login targets not swept because their shared gateway route was unverified.
+    unverified_login_targets: Dict[str, str] = field(default_factory=dict)
 
 
 def cluster_key(remote) -> Optional[str]:
@@ -644,6 +646,7 @@ def build_report(
     schedulerless: Sequence[str] = (),
     errors: Sequence[str] = (),
     uninspected: Sequence[str] = (),
+    unverified_login_targets: Optional[Mapping[str, str]] = None,
 ) -> Report:
     """Join scheduler truth to local state.
 
@@ -654,7 +657,8 @@ def build_report(
     scheduler no longer has.  Both directions matter, and neither alone is
     enough.
     """
-    report = Report(schedulerless=list(schedulerless), errors=list(errors), uninspected=list(uninspected))
+    report = Report(schedulerless=list(schedulerless), errors=list(errors), uninspected=list(uninspected),
+                    unverified_login_targets=dict(unverified_login_targets or {}))
     live: set = set()
     by_target: Dict[str, List[SessionEntry]] = {}
 
@@ -684,6 +688,7 @@ def build_report(
     # not stale: calling it "gone" (and suggesting ``release``) is the
     # issue 52 mistake of reading "could not look" as "absent".
     unseen_targets = {name for cluster in uninspected for name in clusters.get(cluster, ())}
+    unseen_targets.update(report.unverified_login_targets)
     for key, job_id in sorted(recorded.items()):
         if job_id not in live:
             # ``<mirror>--<target>``, or a bare ``<mirror>`` from an older
@@ -772,7 +777,7 @@ def render_report(report: Report, *, probed: bool = True) -> str:
                     f"  {sess.name.ljust(width)}  {sess.host}  "
                     f"{pane_description(sess.pane, sess.agent_mode)}{flag}"
                 )
-        elif report.login_probed:
+        elif report.login_probed and name not in report.unverified_login_targets:
             out.append(f"{name}   no scheduler; no login-node sessions")
         else:
             out.append(f"{name}   no scheduler (login-node sessions not inspected)")
@@ -786,7 +791,7 @@ def render_report(report: Report, *, probed: bool = True) -> str:
             out.append("")
 
     if not report.groups and not report.unmatched:
-        out.append("No SuCoder jobs found.")
+        out.append("No SuCoder jobs found on inspected schedulers." if report.uninspected else "No SuCoder jobs found.")
         out.append("")
 
     if report.stale:

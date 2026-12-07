@@ -5119,10 +5119,9 @@ def sessions(
     only ``scancel`` can touch them.  They are flagged ``no session record``.
     The reverse sweep flags records naming jobs the scheduler has forgotten.
 
-    Targets sharing a gateway share a ``$HOME`` and a scheduler, so they are
-    queried once between them and sorted out afterwards by
-    partition/account/qos.  No ``-T`` is needed: this reports on everything
-    configured.
+    Targets with the same verified SSH route through a gateway share a
+    query, then are sorted by partition/account/qos. Groups whose route
+    cannot be verified are left uninspected. No ``-T`` is needed.
 
     Unless ``--fast``, each job's tmux pane is probed for what is actually
     running in it.  A confined job's window ends in ``exec bash -l``, so it
@@ -6126,7 +6125,7 @@ def _uninspected_clusters(config, report, target_name) -> List[str]:
         return []
     remote = config.targets.get(target_name) if target_name else None
     if remote is not None:
-        key = cluster_key(remote)
+        key = cluster_key(remote) or report.unverified_login_targets.get(target_name)
         return [c for c in report.uninspected if c == key]
     return list(report.uninspected)
 
@@ -6575,6 +6574,29 @@ def _control_for_recipient(config, cluster_hosts, host, recipient, debug_ssh):
     return _control_for_host(remote, host, debug_ssh)
 
 
+def _shared_session_route(targets, host, debug_ssh) -> bool:
+    """Can these targets use one account's answer from this SSH route?"""
+    from .observations import account_for
+
+    resolution = None
+    for remote in targets:
+        # The legacy tunnel does not apply per-target route options. Equal
+        # output from it cannot vouch for those configured destinations.
+        if not getattr(remote, "host", None) and any(
+            key.lower() != "user" for key in (getattr(remote, "ssh_options", None) or {})
+        ):
+            return False
+        resolved = _ssh_resolution(remote, host, debug_ssh)
+        if not resolved or (resolution is not None and resolution != resolved):
+            return False
+        user = next((line.partition(" ")[2].strip() for line in resolved.splitlines()
+                     if line.startswith("user ")), None)
+        if not user or account_for(remote) not in (None, user):
+            return False
+        resolution = resolved
+    return True
+
+
 def _collect_sessions(config, *, probed: bool, login_nodes: bool, logger, debug_ssh):
     """Everything ``sessions`` knows, as a :class:`Report`, plus the warm
     ``{cluster: (host, control)}`` it queried so a caller can reuse them.
@@ -6599,6 +6621,15 @@ def _collect_sessions(config, *, probed: bool, login_nodes: bool, logger, debug_
     }
     jobs_by_cluster: Dict[str, list] = {}
     errors: List[str] = []
+    sweep_logins = probed and login_nodes
+    login_targets_by_gateway: Dict[str, List[str]] = {}
+    if sweep_logins:
+        for name in schedulerless:
+            remote = config.targets[name]
+            gateway = getattr(remote, "gateway", None) or getattr(remote, "host", None)
+            if gateway:
+                login_targets_by_gateway.setdefault(gateway, []).append(name)
+    unverified_login_targets: Dict[str, str] = {}
 
     # Where each cluster is queried, resolved before anything is asked: a
     # host that answers BOTH the scheduler query and the login sweep must be
@@ -6606,6 +6637,18 @@ def _collect_sessions(config, *, probed: bool, login_nodes: bool, logger, debug_
     # session at a time.
     cluster_hosts: Dict[str, Tuple[str, Any]] = {}
     for cluster, names in clusters.items():
+        login_names = login_targets_by_gateway.get(cluster, [])
+        shared_names = [*names, *login_names]
+        if len(shared_names) > 1 and not _shared_session_route(
+            [config.targets[name] for name in shared_names], cluster, debug_ssh,
+        ):
+            # The legacy mux and the downstream pane routes are keyed by
+            # host. Merely issuing distinct squeue commands would not make
+            # those sockets (or a fused login answer) account-specific.
+            errors.append(f"{cluster}: SSH account or scheduler grouping is unverified for "
+                          f"{', '.join(shared_names)}; not inspected")
+            unverified_login_targets.update(dict.fromkeys(login_names, cluster))
+            continue
         remote = config.targets[names[0]]
         try:
             # Resolved inside the try: ssh_control_kwargs() reads a direct
@@ -6625,9 +6668,11 @@ def _collect_sessions(config, *, probed: bool, login_nodes: bool, logger, debug_
     # the pane probe instead of following them.  The sweep is BatchMode
     # throughout, so it cannot collide with a credential prompt below.
     login_plan = None
-    if probed and login_nodes:
+    if sweep_logins:
         login_plan = _start_login_probes(
-            _plan_login_probes(config, schedulerless, debug_ssh), debug_ssh,
+            _plan_login_probes(
+                config, [name for name in schedulerless if name not in unverified_login_targets], debug_ssh,
+            ), debug_ssh,
             deferred_hosts={host for host, _ in cluster_hosts.values()},
         )
 
@@ -6706,6 +6751,7 @@ def _collect_sessions(config, *, probed: bool, login_nodes: bool, logger, debug_
         recorded=RemoteSession.recorded_jobs(),
         schedulerless=schedulerless, errors=errors,
         uninspected=[cluster for cluster in clusters if cluster not in jobs_by_cluster],
+        unverified_login_targets=unverified_login_targets,
     )
 
     if probed:

@@ -4317,6 +4317,7 @@ def _install_sessions_fakes(monkeypatch, *, pinned=None):
     # Nothing in these tests may reach the wire, including on the paths a
     # regression would take.
     monkeypatch.setattr(cli, "_connect_with_retry", lambda *a, **kw: None)
+    monkeypatch.setattr(cli, "_ssh_resolution", lambda *a: "user one\n")
     monkeypatch.setattr(
         RemoteSession, "login_nodes_for_target",
         staticmethod(lambda name: dict(pinned or {})),
@@ -4327,6 +4328,69 @@ def _install_sessions_fakes(monkeypatch, *, pinned=None):
     )
 
 
+@pytest.mark.parametrize("difference", ["remote_user", "ssh_user", "resolved_route", "unresolved"])
+def test_text_sessions_does_not_claim_coverage_for_unverified_group(monkeypatch, capsys, difference):
+    from sucoder.session import RemoteSession
+
+    harness = _SessionsHarness()
+    target = harness._Remote("hpc.brc", harness._Slurm())
+    harness.config.targets["savio-other"] = target
+    harness.config.targets["unrelated"] = harness._Remote("independent.example", harness._Slurm())
+    _install_sessions_fakes(monkeypatch)
+    monkeypatch.setattr(RemoteSession, "recorded_jobs", staticmethod(lambda: {"M--savio-other": 999}))
+    if difference == "remote_user":
+        target.remote_user = "separate-account"
+    elif difference == "ssh_user":
+        target.ssh_options = {"uSeR": "separate-account"}
+    resolution = {"resolved_route": "user another\n", "unresolved": None}.get(difference, "user one\n")
+    monkeypatch.setattr(cli, "_ssh_resolution", lambda route, *a: resolution if route is target else "user one\n")
+    asked = []
+
+    def capture(control, host, command, **kw):
+        asked.append(host)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(cli, "_capture_over_tunnel", capture)
+    monkeypatch.setattr(cli, "_run_remote_capture", capture)
+    ctx = SimpleNamespace(obj={"config": harness.config}, params={})
+    with pytest.raises(typer.Exit) as exc:
+        cli.sessions(ctx, fast=False, login_nodes=True, verbose=False)
+    captured = capsys.readouterr()
+    assert exc.value.exit_code == cli.EXIT_UNAVAILABLE
+    assert asked == ["independent.example"]
+    assert "grouping is unverified" in captured.out
+    assert "savio-other" in captured.out and "savio-login" in captured.out
+    assert "sessions there are unknown, not absent" in captured.err
+    assert "999" not in captured.out
+    assert "No SuCoder jobs found on inspected schedulers" in captured.out
+    assert "no login-node sessions" not in captured.out
+
+
+@pytest.mark.parametrize("target_name", ["savio-other", "savio-login"])
+def test_message_refuses_unverified_shared_gateway_even_when_forced(monkeypatch, capsys, target_name):
+    harness = _SessionsHarness()
+    target = harness._Remote("hpc.brc", harness._Slurm())
+    target.remote_user = "separate-account"
+    harness.config.targets["savio-other"] = target
+    _install_sessions_fakes(monkeypatch)
+    monkeypatch.setattr(cli, "_ssh_resolution", lambda *a: "user one\n")
+    asked = []
+
+    def capture(control, host, command, **kw):
+        asked.append((host, command))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(cli, "_capture_over_tunnel", capture)
+    monkeypatch.setattr(cli, "_run_remote_capture", capture)
+    ctx = SimpleNamespace(obj={"config": harness.config, "target_name": target_name}, params={})
+    with pytest.raises(typer.Exit) as exc:
+        cli.message(ctx, recipient="M", text="status", everyone=False, sender="test", wait=0,
+                    force=True, dry_run=False, verbose=False)
+    assert exc.value.exit_code == cli.EXIT_UNAVAILABLE
+    assert "grouping is unverified" in capsys.readouterr().err
+    assert not asked
+
+
 def test_sessions_asks_a_shared_host_one_question(monkeypatch, capsys):
     """The gateway is both the cluster's scheduler host and a login host
     worth sweeping.  Asked separately, the two requests collide on a
@@ -4335,6 +4399,7 @@ def test_sessions_asks_a_shared_host_one_question(monkeypatch, capsys):
     from sucoder.sessions_report import FUSED_SECTION_MARKER
 
     harness = _SessionsHarness()
+    harness.config.targets["savio-alias"] = harness._Remote("hpc.brc", harness._Slurm())
     _install_sessions_fakes(monkeypatch)
 
     asked = []
