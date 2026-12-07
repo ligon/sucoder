@@ -113,6 +113,7 @@ def _wire(monkeypatch, *, pinned_answers=True, gateway_answers=True,
         return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
 
     monkeypatch.setattr(cli, "_capture_over_tunnel", capture)
+    monkeypatch.setattr(cli, "_run_remote_capture", capture)
     return trips
 
 
