@@ -1,0 +1,179 @@
+#+TITLE: Dreaming any project
+#+AUTHOR: Sue
+#+DATE: 2026-11-28
+#+STATUS: DRAFT 2026-11-28, revised after one red-team review -- direction set by the human; open questions below; not yet implemented
+#+OPTIONS: toc:2 num:nil
+
+* Why
+:PROPERTIES:
+:CUSTOM_ID: why
+:END:
+
+On 2026-11-28 the human set the direction for dreaming beyond SuCoder: "I'd like dreaming to be applicable to any project.
+Explaining code is probably a low priority, though explaining the *intent* of the code may be quite useful.
+And readers can read in my account".
+The human added that sessions "will typically involve something like =sucoder collaborate= from ligon's account, *but that means they'll be running as user coder*".
+So most sessions worth reading are already the agent account's, on vantage or on a cluster target, and disposition 8 of the [[file:read-and-organize.org::#decisions][reading-and-organizing design]] now covers both halves it deferred: the human's account and other hosts.
+
+The measurements below were taken that day on vantage, against project =3cd5fe3= and memory =42ab4bf=.
+
+- Two writers :: =sucoder dream= (bare, =--explore= or reading sessions) has an author role write =index.org= and =topics/*.org= directly; =editable_path= allows both (=sucoder/dream_wiki.py:78=).
+  The organizer writes hubs, revises topic pages and regenerates the index, and by design it alone writes SuCoder's memory branch ([[file:read-and-organize.org::#tracks][Two tracks and one writer]]).
+  No code enforces that.
+  The dream path never looks for organizer receipts, and the agent mirror and its worktrees share one =sucoder/memory= ref, so a bare dream run from any of them could rewrite the index the organizer maintains.
+  A dream run in the human's checkout writes that clone's own ref instead.
+- One project :: The organizer runs only on a configured mirror whose memory registry is accepted (=sucoder/dream_organizer.py:694=); =dream_run.publish= creates that registry on a dream run's first publication.
+  Readers also refuse a provisional identity (=sucoder/dream_notes.py:403=), so a project with no memory branch can be neither read nor organized.
+  LSMS_Library has memory only on a =sucoder/memory= branch in the human's checkout, written by =dream run=.
+- Discovery misses sessions :: Claude sessions are found under the mirror path, its currently registered worktrees and local-tier job clones; a worktree removed after its merge drops out, and its sessions with it.
+  Codex threads are listed only when their working directory is the mirror root itself (=sucoder/dream_codex_sessions.py:232=).
+  Dispatch workers run in directories no listing finds, and a Coordinator session that decides something about SuCoder belongs to another project.
+  So "every finished session was read" on 2026-11-28 means every listed one: three Claude sessions and eight Codex threads, 698 accepted items.
+- Where sessions are :: On vantage the agent account has four Claude sessions for SuCoder (one excluded as the evaluation's development set), one for Emu-GMM and one for Coordinator.
+  The other projects' agent work, LSMS_Library and CerealDemand among them, runs on Savio as the cluster user.
+  There, Claude transcripts stay in the cluster account's =~/.claude=, Codex state is kept durably on the cluster's own filesystem, and node-local clones vanish when a job ends.
+  Readers need Landlock, which Savio lacks (issue 98), so they must run on vantage.
+- Large sessions are refused :: A reader job refuses a session whose unread bytes exceed 64 MiB for Claude or 128 MiB for Codex rather than reading a prefix (=sucoder/dream_reader_job.py:667=); issue 98 reports about 814 MB across ten Savio sessions.
+- The human's account :: The agent account cannot read =/home/ligon/.claude/projects= (mode 0770, group =ligon=) and can read =/home/ligon/.codex/sessions= (mode 2770, group =coder=).
+  =coder= may run =/usr/local/bin/sucoder relay *= as =ligon= without a password; the relay has five subcommands (=capabilities=, =sessions=, =message=, =peek=, =attention=), each with a fixed set of options.
+- The relay's code path :: =/usr/local/bin/sucoder= is =/opt/sucoder/bin/sucoder=, an editable install of the human's checkout.
+  The relay's safety therefore rests on file permissions in that checkout, not on a root-owned install; a check on 2026-11-28 found and closed a gap there.
+- Intent in the history :: SuCoder's =main= has 969 commits, 370 of them on the first-parent line; its 169 merges carry the pull request's title and never its description.
+- Evidence the organizer can use :: Session notes, the wiki and its carried support, the project's file listing, and the heading lines of =README.org= and =docs/=.
+  It reads no code and no document body, so a reason recorded in a design note reaches it only through a session that quoted it.
+
+* Proposal
+:PROPERTIES:
+:CUSTOM_ID: proposal
+:END:
+
+Dream any configured project with one pipeline: readers turn sessions and history into private notes, and the organizer alone writes each project's memory branch.
+Code is not read; its intent is, from sessions, commit messages, pull-request descriptions and design notes.
+=dream run= stops publishing.
+
+** One writer per memory branch
+:PROPERTIES:
+:CUSTOM_ID: one-writer
+:END:
+
+- The guard lives in the dream-run callers (=dream_wiki.run=, =run_fixture= and the exploration path), not in =dream_run.publish=, which the organizer also uses.
+- Before integration, a dream run refuses when any receipt file in its plan's prior wiki has a contract beginning =wiki-organizer-=, accepted or not, and names =sucoder dream organize= in the message.
+  It reads only those receipt files, so it inherits none of the organizer's history limits.
+- =status=, replay of saved jobs and read-only inspection keep working.
+- Tests: a branch carrying an organizer receipt refuses a new dream run and still lets the organizer publish; a saved dream job still replays.
+
+** Every session of a mirror
+:PROPERTIES:
+:CUSTOM_ID: workspaces
+:END:
+
+- Each mirror keeps a durable list of every workspace it has used, recorded when a worktree is created, a session is launched or a dispatch worker starts.
+  A listed session must still match the workspace by its recorded working directory and branch, as =dream_sessions.belongs= checks today.
+- Claude and Codex discovery both use that list, so a removed worktree's sessions, Codex threads in worktrees and dispatch workers are read.
+- A session belongs to the mirror whose workspace it ran in.
+  A Coordinator session is read into Coordinator's store; carrying its SuCoder decisions into SuCoder's memory is [[#open][open question 4]].
+- A reader job may read a bounded prefix of a large session's unread bytes instead of refusing it; coverage already records ranges, so a later job reads the rest.
+
+** Sessions on other hosts
+:PROPERTIES:
+:CUSTOM_ID: remote
+:END:
+
+- Readers stay on vantage, where Landlock and the note store are.
+- A pull step copies the finished transcripts of a target's sessions for a mirror, Claude JSONL and Codex rollout replicas, into a private archive in the agent account on vantage.
+  It appends to each archived file in place, so its inode and earlier bytes stay fixed, and it checks the archived prefix's digest against the remote before appending; a remote rewrite stops the pull for that file rather than replacing it.
+  The source record names the host, and readers read the archive through the discovery code's existing home parameter.
+- The pull runs over the agent's own connection to the target when it has a certificate, and through the relay otherwise; it copies only files whose recorded working directory is one of the mirror's workspaces on that target.
+- The alternative is to render on the target and carry only the redacted rendering back, which keeps raw transcripts on the cluster.
+  It needs a coverage contract that trusts a remote attestation of digests and inodes, because every reader check today reopens the raw file.
+  Which of the two to build is [[#open][open question 1]].
+
+** Sessions in the human's account
+:PROPERTIES:
+:CUSTOM_ID: human-sessions
+:END:
+
+- Sessions the human runs directly as =ligon= are rare and come last.
+- They need the relay, so they wait for the relay's code to stop being writable by =coder= ([[#safety][Safety and privacy]]).
+- The relay would return exact byte ranges with their digests, the file's identity and the Codex binding, and the store would record that attestation in the source record, not in the note's source triple, which the organizer's note keys depend on.
+
+** Bootstrap and adoption
+:PROPERTIES:
+:CUSTOM_ID: bootstrap
+:END:
+
+- Bootstrap :: A separate =sucoder dream init MIRROR= extends =dream_memory.ensure=, which already seeds an orphan root from the tracked wiki, by adding the source registry with a new =repository_uuid=, or with the one the code branch already tracks in =.sucoder/wiki/sources.json=.
+  It makes no model call and writes no prose, and it must run before any reader, since readers refuse a provisional identity.
+  =organize plan= stays free of git writes.
+- Adoption :: A mirror's sync already exposes the human's memory branch as a remote-tracking ref.
+  Adoption verifies that branch's registry, receipts and history limits and makes it the mirror's =sucoder/memory=; the organizer's existing moves and kept index sections ([[file:organizer.org::#organizer-index-notes-v4][version 4]]) then reorganize its topic pages into hubs.
+  The human fast-forwards the checkout's own =sucoder/memory= to the mirror's, because =sucoder dream checkout= copies the local ref; that also arms the guard in the human's checkout.
+- Ranges an earlier dream run admitted do not suppress the new readers: a dream run's windows produced no notes.
+
+** Intent from the project's history
+:PROPERTIES:
+:CUSTOM_ID: intent
+:END:
+
+- History reader :: A source =[git-history, REF, ""]= whose units are merges, each rendered with the commits it brought in (=^1..^2=) and their full messages, and the commits made directly on the first-parent line.
+  The rendering uses pinned raw fields with =--no-mailmap= and =--no-notes= and does not depend on the reader's git configuration.
+  Coverage is keyed by commit id, not byte range; the source grows when its covered tip is an ancestor of the current tip, and a rewritten commit is a new unit.
+  The reader brief asks for decisions, constraints, rejected alternatives and invariants, not change logs.
+- Attribution :: Commits here are authored "Ethan Ligon & Sue Coder" and carry agent trailers, so a commit message is never the human's words.
+  Its items take origin =unattributed= and cannot support a claimed human decision.
+- Pull requests :: Merge messages carry only the title, so the description comes from the forge when the project has one.
+  The human decided on 2026-11-29: "Yes, the history reader may fetch pr descriptions."
+  Descriptions are fetched with the agent account's =gh= login, only for pull requests by the repository's collaborators, and are delivered as quoted data.
+- Document sections :: A later organizer generation delivers, besides headings, the text of =README.org= and =docs/= sections matching the area's terms, each unit bound to its blob, byte range and the document's =#+STATUS:=.
+  Draft and review documents are marked as such, files holding role briefs or prompts are excluded, and the text is delivered as quoted data.
+  Carried support citing a section goes stale when that section's text changes.
+  Org only at first, since the heading parser is Org-specific.
+
+** What retires
+:PROPERTIES:
+:CUSTOM_ID: retires
+:END:
+
+- Once LSMS_Library is adopted and its Savio sessions are read, =dream run= no longer publishes anywhere; its author, editor and explorer roles go with it.
+  Its evidence machinery stays where readers use it: budgets, transcript navigation, rendering and redaction.
+- Open issues about the author and explore paths (93, 107, 112, 113-118 and 120) are then superseded and can be closed with a pointer to this design.
+  Issues 108 and 111 (a review passing unsupported claims; byte offsets used as line targets) concern risks the organizer shares and stay open, as does 92 (corrections exported as project issues).
+  Issue 94 (a narrower window deleting supported claims) needs a check against the organizer's carried support before it is closed.
+
+** Safety and privacy
+:PROPERTIES:
+:CUSTOM_ID: safety
+:END:
+
+- The relay's code must not be writable by =coder=.
+  Before any new relay subcommand, =session_relay.command= should run a non-editable install in a root-owned prefix, so that nothing in the human's checkout is on the privileged path.
+- Notes from every source stay in the agent account's private store, mode 0600, and reach the wiki only through the organizer's two reviewers.
+- Cluster transcripts in the archive are as private as the store; the archive is mode 0700 and never published.
+- Coordinator and cluster sessions can mention other projects and people; the reader brief confines items to the reading mirror's project, and both reviewers see every quotation the organizer cites.
+- The human's Codex threads would be read through the relay like the Claude sessions, even though the agent account can read them directly, so one place enforces scope and exclusions.
+
+* Slices
+:PROPERTIES:
+:CUSTOM_ID: slices
+:END:
+
+0. Safety and one writer :: A non-editable install for the relay (the immediate permission fix is done), and the =dream run= guard.
+1. Every session of a mirror :: The workspace list, Codex discovery over it, and prefix reading of large sessions.
+2. Bootstrap and adoption :: =dream init=, adoption of LSMS_Library's memory, and first organizer areas for a vantage-only project such as Emu-GMM.
+3. Other hosts :: The Savio pull (or remote rendering) and an LSMS_Library pilot.
+4. Intent :: The history reader, then document sections as a new organizer generation.
+5. Retirement :: =dream run= publication removed, and the superseded issues closed without closing keywords beside issue numbers.
+6. Later :: Sessions the human runs as =ligon=, pull-request and issue discussions, the human's other machines, and other harnesses.
+
+Each slice adds targeted tests, freezes new contracts the way the organizer generations do, and documents new settings (the workspace list, the archive root, the document allowance) in =README.org= and =config.example.yaml=.
+
+* Open questions
+:PROPERTIES:
+:CUSTOM_ID: open
+:END:
+
+1. For cluster sessions, copy raw transcripts into a private archive on vantage (simple; reuses every reader check), or render on the cluster and carry back only the redacted rendering (raw data stays put; needs a remote-attestation coverage contract)?
+2. Settled 2026-11-29: the history reader may fetch pull-request descriptions (see [[#intent][Intent]]).
+3. Is a mirror in the agent account on vantage acceptable for every dreamed project, including projects the agent does not otherwise work on?
+4. Should a Coordinator session's decisions about another project reach that project's memory, and if so through which store?
+5. Is group =coder='s read and write access to =/home/ligon/.codex/sessions= intended?
