@@ -957,6 +957,27 @@ Batch jobs write to =~/.savio-run/<jobid>.{out,err}= on the target; a lone
 quoted argument is run as a shell string (pipes/=&&= work), multiple args
 are treated as argv.
 
+For a batch job you may need to recover, choose a fresh request ID before
+submission and keep it with the target, command and resources:
+
+#+begin_src shell
+request=$(python3 -c 'import uuid; print(uuid.uuid4().hex)')
+id=$(savio-run -T carleton-htc --batch --request-id "$request" -- printf '%s\n' 1024)
+savio-run -T carleton-htc --fetch "$id" --strict  # prints 1024 after successful completion
+#+end_src
+
+A batch exit of 3 means submission is unknown. Repeat the same batch command
+with the same request ID and target/account to recover the original Slurm job
+ID. The helper prints the ID it generated on stderr if none was supplied.
+An existing claim with no confirmed job is never resubmitted. Keep the private
+=~/.savio-run/requests/= records through retries and reconciliation.
+An explicit request ID with a different command or resources is refused.
+
+=--fetch --strict= exits 0 for =COMPLETED= with exit code =0:0= and readable
+logs, 2 for an active job, 3 for unavailable or ambiguous evidence, and 4 for a
+failed job. It prints the accounting state and exit code when available.
+Plain =--fetch= remains a log-reading command.
+
 *** What happens under the hood
 
 1. *Authenticate once* --- =sucoder= establishes an SSH ControlMaster

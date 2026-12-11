@@ -11,9 +11,17 @@
 #                                      until it finishes, then releases the node.
 #   savio-run --batch [opts] [--] CMD  submit CMD with `sbatch`; prints the
 #                                      JOBID and returns immediately.
+#   savio-run --batch --request-id ID ...
+#                                      use or recover this batch request on
+#                                      the same target with the same options.
 #   savio-run --fetch JOBID            show the job's state; if it has finished,
 #                                      print its stdout (and stderr, if any).
+#   savio-run --fetch JOBID --strict   0 completed with exit code 0:0 and logs,
+#                                      2 active, 3 unavailable, 4 failed.
 #   savio-run --status [JOBID]         squeue/sacct status (all my jobs if none).
+#
+# Batch exit 3 means submission is unknown. Retry only with the reported
+# request ID, command, resources and target. Successful batch stdout is JOBID.
 #
 # CMD is run as `bash -lc` on the node (login shell, so modules/conda resolve).
 # It is reconstructed faithfully, so `savio-run -- python -c 'print(1)'` works;
@@ -39,6 +47,8 @@ set -euo pipefail
 
 MODE=run
 JOBID=""
+REQUEST_ID=""
+STRICT_FETCH=0
 DRYRUN=""
 o_part=""; o_acct=""; o_qos=""; o_cpus=""; o_mem=""; o_time=""; o_chdir=""; o_name="savio-run"
 TARGET="${TARGET:-carleton-htc}"
@@ -46,14 +56,16 @@ CMD=()
 
 say(){ printf '%s\n' "$*" >&2; }
 die(){ say "ERROR: $*"; exit 1; }
-show_help(){ sed -n '2,32p' "$0" | sed 's/^#\{0,1\} \{0,1\}//'; }
+show_help(){ sed -n '2,/^set -/p' "$0" | sed '$d; s/^#\{0,1\} \{0,1\}//'; }
 
 # ---------------------------------------------------------------- parse args
 while [ $# -gt 0 ]; do
   case "$1" in
     --batch)        MODE=batch ;;
+    --request-id)   shift; REQUEST_ID="${1:?--request-id needs an ID}" ;;
     --fetch)        MODE=fetch;  shift; JOBID="${1:?--fetch needs a JOBID}" ;;
-    --status)       MODE=status; if [[ "${2:-}" =~ ^[0-9] ]]; then shift; JOBID="$1"; fi ;;
+    --strict)       STRICT_FETCH=1 ;;
+    --status)       MODE=status; if [[ -n "${2:-}" && "$2" != -* ]]; then shift; JOBID="$1"; fi ;;
     -n|--dry-run)   DRYRUN=1 ;;
     -T|--target)    shift; TARGET="${1:?}" ;;
     -p|--partition) shift; o_part="${1:?}" ;;
@@ -72,10 +84,29 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+if [[ -n "$REQUEST_ID" ]]; then
+  [[ "$MODE" == batch ]] || die "--request-id requires --batch"
+  [[ "$REQUEST_ID" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] || die "invalid batch request ID"
+fi
+if [[ -n "$JOBID" && ! "$JOBID" =~ ^[0-9]+(_[0-9]+)?$ ]]; then
+  die "expected a numeric Slurm job ID or array element"
+fi
+if [[ "$STRICT_FETCH" == 1 && "$MODE" != fetch ]]; then
+  die "--strict requires --fetch"
+fi
+
 LN="${TARGET}-ln"
 SSH=(ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20)
 
-warm_tunnel(){ sucoder -T "$TARGET" tunnel up 1>&2 || die "tunnel up failed for $TARGET"; }
+warm_tunnel(){
+  if ! sucoder -T "$TARGET" tunnel up 1>&2; then
+    if (( STRICT_FETCH )); then
+      say "tunnel unavailable for $TARGET while fetching job $JOBID"
+      exit 3
+    fi
+    die "tunnel up failed for $TARGET"
+  fi
+}
 
 # --dry-run: print the dispatch plan (key=value) and exit, before any ssh.
 dryrun_out(){
@@ -94,6 +125,14 @@ cmd_str(){ local a out=(); for a in "${CMD[@]}"; do out+=("$(printf '%q' "$a")")
 # what actually runs under `bash -lc`: a lone arg is taken as a shell string so
 # pipes/&&/redirects work verbatim; multiple args are treated as argv (re-quoted).
 payload(){ if [ ${#CMD[@]} -eq 1 ]; then printf '%s' "${CMD[0]}"; else cmd_str; fi; }
+
+# SSH passes a command string to the login shell. Quote each remote argument.
+remote_args(){
+  local arg
+  for arg in "$@"; do
+    printf " '%s'" "${arg//\'/\'\\\'\'}"
+  done
+}
 
 read_cfg(){
   local cfg P A Q C M T
@@ -120,42 +159,138 @@ PY
   return 0
 }
 
+submit_batch(){
+  local encoded=$1
+  "${SSH[@]}" "$LN" "bash -s --$(remote_args "$REQUEST_ID" "$encoded" "${RES[@]}")" <<'REMOTE'
+set -euo pipefail
+umask 077
+request_id=$1
+encoded=$2
+shift 2
+root="$HOME/.savio-run"
+record="$root/requests/$request_id"
+comment="savio-run:$request_id"
+digest=$(printf '%s\0' "$encoded" "$@" | sha256sum)
+mkdir -p -- "$root/requests"
+
+if mkdir -- "$record" 2>/dev/null; then
+  # Claim the ID before invoking Slurm. A claim survives an interrupted reply.
+  date +%F > "$record/date"
+  printf '%s\n' "$digest" > "$record/digest.tmp"
+  mv -- "$record/digest.tmp" "$record/digest"
+  wrap="bash -lc \"\$(printf %s '$encoded' | base64 -d)\""
+  receipt=$(sbatch --parsable "$@" --comment="$comment" \
+    --output="$root/%j.out" --error="$root/%j.err" --wrap "$wrap") || exit 3
+  [[ "$receipt" =~ ^[0-9]+(\;[^[:space:];]+)?$ ]] || exit 3
+  job=${receipt%%;*}
+else
+  [[ -s "$record/digest" ]] || exit 3
+  if [[ "$(cat -- "$record/digest")" != "$digest" ]]; then
+    printf 'Request %s already has a different command or resource specification.\n' "$request_id" >&2
+    exit 2
+  fi
+  if [[ -f "$record/job" ]]; then
+    cat -- "$record/job"
+    exit
+  fi
+
+  # Slurm may have accepted the original job before its receipt was saved.
+  # Match the comment exactly and refuse absent or ambiguous observations.
+  queued=$(timeout 15s squeue --me -h -o '%i|%k' 2>/dev/null) || queued=""
+  accounted=$(timeout 15s sacct --allocations --noheader --parsable2 --starttime "$(cat -- "$record/date")" \
+    --format=JobIDRaw,Comment%128 2>/dev/null) || accounted=""
+  job=$(printf '%s\n' "$queued" "$accounted" |
+    awk -F '|' -v comment="$comment" '$2 == comment && $1 ~ /^[0-9]+$/ && !seen[$1]++ {print $1}')
+  [[ "$job" =~ ^[0-9]+$ ]] || exit 3
+fi
+
+receipt_file=$(mktemp "$record/.job.XXXXXXXX")
+printf '%s\n' "$job" > "$receipt_file"
+mv -- "$receipt_file" "$record/job"
+printf '%s\n' "$job"
+REMOTE
+}
+
+fetch_job(){
+  "${SSH[@]}" "$LN" "bash -s --$(remote_args "$JOBID" "$STRICT_FETCH")" <<'REMOTE'
+set -u
+job=$1
+strict=$2
+root="$HOME/.savio-run"
+status=3
+active=$(timeout 15s squeue -j "$job" -h -o %T 2>/dev/null) || active=""
+if [[ -n "$active" ]]; then
+  printf 'job %s is %s. Partial stdout so far:\n' "$job" "$active" >&2
+  cat -- "$root/$job.out" 2>/dev/null || true
+  (( strict )) && exit 2
+  exit 0
+fi
+
+state=""
+code=""
+row=$(set -o pipefail
+  timeout 15s sacct -j "$job" -n -X -P -o 'JobID%64,State%64,ExitCode' 2>/dev/null |
+    awk -F '|' -v job="$job" '$1 == job {print $2 "|" $3}'
+) || row=""
+if [[ -n "$row" && "$row" != *$'\n'* ]]; then
+  IFS='|' read -r state code <<< "$row"
+  case "${state%% *}" in
+    COMPLETED)
+      if [[ "$code" == 0:0 ]]; then status=0
+      elif [[ "$code" =~ ^[0-9]+:[0-9]+$ ]]; then status=4
+      fi ;;
+    BOOT_FAIL|CANCELLED|DEADLINE|FAILED|NODE_FAIL|OUT_OF_MEMORY|PREEMPTED|REVOKED|TIMEOUT) status=4 ;;
+    PENDING|RUNNING|CONFIGURING|COMPLETING|REQUEUED|REQUEUE_FED|REQUEUE_HOLD|RESIZING|SUSPENDED) status=2 ;;
+  esac
+fi
+printf 'job %s accounting state: %s (exit code %s)\n' "$job" "${state:-unknown}" "${code:-unknown}" >&2
+printf '%s\n' "---- stdout (~/.savio-run/$job.out) ----" >&2
+if ! cat -- "$root/$job.out" 2>/dev/null; then
+  printf 'stdout file is unavailable\n' >&2
+  if (( status == 0 )); then status=3; fi
+fi
+if [[ -s "$root/$job.err" ]]; then
+  printf '%s\n' "---- stderr (~/.savio-run/$job.err) ----" >&2
+  cat -- "$root/$job.err" || { if (( status == 0 )); then status=3; fi; }
+fi
+(( strict )) && exit "$status"
+exit 0
+REMOTE
+}
+
 case "$MODE" in
   run)
     [ ${#CMD[@]} -gt 0 ] || die "no command given (savio-run [opts] -- CMD ...)"
     read_cfg; dryrun_out; warm_tunnel
     b64=$(payload | base64 | tr -d '\n')
     say "srun on $TARGET  (${CPUS} cpu / ${MEM}, ${PART}) ..."
-    "${SSH[@]}" "$LN" "srun --unbuffered ${RES[*]} bash -lc \"\$(printf %s $b64 | base64 -d)\"" || exit $?
+    "${SSH[@]}" "$LN" "srun --unbuffered$(remote_args "${RES[@]}") bash -lc \"\$(printf %s $b64 | base64 -d)\"" || exit $?
     ;;
   batch)
     [ ${#CMD[@]} -gt 0 ] || die "no command given (savio-run --batch [opts] -- CMD ...)"
     read_cfg; dryrun_out; warm_tunnel
     b64=$(payload | base64 | tr -d '\n')
-    say "sbatch on $TARGET  (${CPUS} cpu / ${MEM}, ${PART}, t=${TIME}) ..."
-    jid=$("${SSH[@]}" "$LN" "mkdir -p \$HOME/.savio-run; sbatch --parsable ${RES[*]} --output=\$HOME/.savio-run/%j.out --error=\$HOME/.savio-run/%j.err --wrap 'bash -lc \"\$(printf %s $b64 | base64 -d)\"'") \
-      || die "sbatch failed"
-    jid="${jid%%;*}"
+    REQUEST_ID=${REQUEST_ID:-$("${SUCODER_PYTHON:-python3}" -c 'import uuid; print(uuid.uuid4().hex)')}
+    say "sbatch on $TARGET (${CPUS} cpu / ${MEM}, ${PART}, t=${TIME}), request $REQUEST_ID ..."
+    rc=0
+    jid=$(submit_batch "$b64") || rc=$?
+    if (( rc == 2 )); then exit 2; fi
+    if (( rc != 0 )) || [[ ! "$jid" =~ ^[0-9]+$ ]]; then
+      say "submission_unknown for request $REQUEST_ID on $TARGET. Repeat with --request-id $REQUEST_ID and the original command and resources to reconcile."
+      exit 3
+    fi
     say "submitted batch job $jid   (fetch: savio-run --fetch $jid)"
     printf '%s\n' "$jid"
     ;;
   fetch)
     dryrun_out; warm_tunnel
-    st=$("${SSH[@]}" "$LN" "squeue -j $JOBID -h -o %T 2>/dev/null" || true)
-    if [ -n "$st" ]; then
-      say "job $JOBID is $st — not finished. Partial stdout so far:"
-      "${SSH[@]}" "$LN" "tail -n +1 \$HOME/.savio-run/$JOBID.out 2>/dev/null" || true
-      exit 0
+    rc=0
+    fetch_job || rc=$?
+    if (( rc == 255 && STRICT_FETCH )); then
+      say "SSH unavailable while fetching job $JOBID"
+      exit 3
     fi
-    final=$("${SSH[@]}" "$LN" "sacct -j $JOBID -n -o State -X 2>/dev/null | head -1 | tr -d ' '" || true)
-    say "job $JOBID final state: ${final:-unknown}"
-    say "---- stdout (~/.savio-run/$JOBID.out) ----"
-    "${SSH[@]}" "$LN" "cat \$HOME/.savio-run/$JOBID.out 2>/dev/null" || say "(no stdout file)"
-    errsz=$("${SSH[@]}" "$LN" "wc -c < \$HOME/.savio-run/$JOBID.err 2>/dev/null || echo 0" | tr -d ' ')
-    if [ "${errsz:-0}" -gt 0 ]; then
-      say "---- stderr (~/.savio-run/$JOBID.err) ----"
-      "${SSH[@]}" "$LN" "cat \$HOME/.savio-run/$JOBID.err 2>/dev/null" || true
-    fi
+    exit "$rc"
     ;;
   status)
     dryrun_out; warm_tunnel
