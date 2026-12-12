@@ -30,7 +30,9 @@ Out of scope: storing or generating the second factor; holding or releasing allo
 - Liveness :: =SshControl.is_active(deep=...)= (=sucoder/tunnel.py:269=) layers a structural =ssh -O check= (=_mux_alive=, =:338=) under an end-to-end =ssh ... true= (=_probe_end_to_end=, =:359=).
   The deep probe is what catches a zombie, mux alive and TCP dead; it costs a session open of about ten seconds on a BRC login node (=:42=--=:65=) and is retried three times before a verdict.
   Upstream =3ad1803= exposes it as =tunnel status --deep=.
-- Establishment :: =SshControl.establish= (=:435=) is idempotent on a live socket, removes a stale socket first, presents the certificate on the direct hop only (=_identity_options=, =:562=), and under =set_noninteractive(True)= (=:31=) adds =BatchMode=yes= so a stale certificate fails fast instead of prompting.
+- Establishment :: =SshControl.establish= is idempotent on a live socket and removes a stale socket first.
+  =_identity_options= offers the certificate on every hop by default, or only at the gateway with =cert_hops: gateway=.
+  Under =set_noninteractive(True)= it adds =BatchMode=yes= so a stale certificate fails fast instead of prompting.
   That switch exists for the relay and is exactly what the keeper needs.
 - Warm-up and retry :: =_warm_free_tunnels= (=sucoder/cli.py:6784=) brings up gateway, login node and DTN in order, pins the login node into the =tunnel-<target>= session record, and tolerates a missing DTN.
   =_connect_with_retry= (=:248=) retries only failures =is_transient_ssh_error= (=tunnel.py:168=) recognises, and calls =_maybe_offer_cert_mint= (=:188=), which is inert when non-interactive or when the certificate is valid.

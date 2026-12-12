@@ -197,7 +197,7 @@ system_prompt: /home/<your-username>/.sucoder/system_prompt.org
 #     # ssh_options:
 #     #   Port: 2222
 #     #   IdentityFile: ~/.ssh/workstation
-#     # host excludes gateway, transfer_host, slurm, and BRC cert_file.
+#     # host excludes gateway, transfer_host, slurm, cert_file and cert_hops.
 #     # No scheduler or watchdog; Git, bash, tmux, and the harness run as this user.
 #   savio:
 #     gateway: hpc.brc.berkeley.edu
@@ -231,13 +231,16 @@ system_prompt: /home/<your-username>/.sucoder/system_prompt.org
 #     control_persist: 7d
 #     # Platform-specific prompt snippet appended to the base system prompt.
 #     system_prompt_extra: ~/.sucoder/prompts/savio-node.org
-#     # Local SSH cert (private-key path) presented on the gateway hop, so
-#     # `tunnel up` (and a plain `ssh savio-node-gw`/TRAMP) authenticate with
-#     # no PIN/OTP for the cert's lifetime.  Mint it with `sucoder -T <target>
+#     # Local SSH cert (private-key path). Set remote_user to its principal.
+#     # Use it for SuCoder connections and the managed SSH/TRAMP aliases.
+#     # Mint it with `sucoder -T <target>
 #     # cert` (the BRC/Savio MSM CA caps a cert at 12h); an interactive sucoder
 #     # command also offers to mint one before connecting when it's stale.
 #     # `tunnel doctor` reports its validity.
 #     cert_file: ~/.ssh/ssh_certs/brc_cert
+#     # Default: all hops. Use gateway to keep separate identities on
+#     # login, transfer and compute hosts. Ignored without cert_file.
+#     cert_hops: all
 #     # Interpreter for SuCoder's staged helpers on the target (the managed
 #     # Codex state runner, context installer, remote-control helper, reply
 #     # probe): a command name or absolute path, Python 3.9 or newer.  The

@@ -21,6 +21,7 @@ import yaml
 
 from .observation_process import Budget, Capture, ObservationFailure, capture
 from .session import RemoteSession
+from .tunnel import certificate_options
 from .sessions_report import SESSION_PANE_PROBE_SH, match_target, parse_pane_status
 from .mirror import _sanitize_session_token, confined_tmux_target
 
@@ -323,8 +324,9 @@ class Transport:
         if host != remote.gateway:
             jump, _ = self.options(remote, remote.gateway)
             opts += ["-o", "ProxyCommand=" + shlex.join(["ssh", *jump, "-W", "%h:%p", "--", remote.gateway])]
-        elif remote.cert_file:
-            opts += ["-i", str(remote.cert_file)]
+        identity = certificate_options(remote.cert_file, remote.cert_hops, jumped=host != remote.gateway)
+        for key, value in identity.items():
+            opts += ["-o", f"{key}={value}"]
         return opts, lock_key
 
     def resolve(self, remote, host):

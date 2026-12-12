@@ -3,6 +3,7 @@ import copy
 import json
 import os
 import re
+import shlex
 from pathlib import Path
 import subprocess
 import sys
@@ -203,6 +204,19 @@ def test_transport_never_ensure_and_account_options(config):
     assert argv.index("BatchMode=yes") < argv.index("BatchMode=no")
     assert "ControlMaster=no" in argv and "ClearAllForwardings=yes" in argv
     assert "--" in argv
+
+
+@pytest.mark.parametrize("policy", ["all", "gateway"])
+def test_observation_cert_hops_keep_nonpersistent_route(config, policy):
+    target = remote(cert_file=Path("/example/cert"), cert_hops=policy)
+    opts, _ = Transport(Budget(3)).options(target, "pin")
+    proxy = next(opt for opt in opts if opt.startswith("ProxyCommand="))
+    gateway = shlex.split(proxy.removeprefix("ProxyCommand="))
+    for arg in ("ControlMaster=no", "BatchMode=yes", "StrictHostKeyChecking=yes", "ForwardAgent=no"):
+        assert arg in opts and arg in gateway
+    for arg in ("IdentityFile=/example/cert", "CertificateFile=/example/cert-cert.pub", "IdentitiesOnly=yes"):
+        assert arg in gateway
+        assert (arg in opts) == (policy == "all")
 
 
 def test_cli_json_skips_mutation_startup(config, tmp_path, monkeypatch):

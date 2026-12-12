@@ -26,7 +26,7 @@ def test_direct_host_validation(bad):
         _parse_remote_config({"host": bad})
 
 
-@pytest.mark.parametrize("key", ["gateway", "transfer_host", "slurm", "cert_file"])
+@pytest.mark.parametrize("key", ["gateway", "transfer_host", "slurm", "cert_file", "cert_hops"])
 def test_direct_host_rejects_cluster_fields(key):
     with pytest.raises(ConfigError, match="cannot be combined"):
         _parse_remote_config({"host": "box", key: "unused"})

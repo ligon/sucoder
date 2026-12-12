@@ -199,8 +199,8 @@ def _maybe_offer_cert_mint(
 
     A missing/expired ``cert_file`` otherwise degrades to a per-connection
     PIN+OTP prompt from ssh; minting once buys a ~12h OTP-free window instead.
-    Strictly opt-in and interactive -- it fires only on the *gateway* hop (the
-    only one that presents the cert, tunnel.py:348), when the mux is cold, at a
+    Strictly opt-in and interactive -- it fires only on the *gateway* hop
+    (inner hops can reuse the same certificate), when the mux is cold, at a
     real TTY, and when the cert actually reads stale -- so agents, cron, and
     warm reuse are untouched.  Any failure is non-fatal: we fall through to
     ssh's own prompt.  ``getattr`` guards keep it inert for the fake controls

@@ -1,15 +1,10 @@
-"""Tests for gateway SSH-certificate auth (per-target ``cert_file``).
-
-Covers the four wiring points: config parsing/expansion, ``SshControl.
-establish()`` presenting the cert on the gateway hop only, ``render_block``
-emitting it on the ``-gw`` alias only, and the ``tunnel doctor`` cert-status
-helpers.
-"""
+"""Per-target SSH certificate policy, control connections and tunnel doctor."""
 
 from __future__ import annotations
 
 import datetime
 import logging
+import shlex
 
 import pytest
 
@@ -40,22 +35,29 @@ def test_parse_remote_config_cert_file_absent_is_none() -> None:
     assert rc.cert_file is None
 
 
+@pytest.mark.parametrize("value", [None, False, 1, "", "login", ["gateway"], {}])
+def test_parse_remote_config_rejects_invalid_cert_hops(value) -> None:
+    with pytest.raises(ConfigError, match="cert_hops"):
+        _parse_remote_config({"gateway": "gw", "transfer_host": "dtn",
+                              "cert_file": CERT, "cert_hops": value})
+
+
 def test_parse_remote_config_cert_file_wrong_type() -> None:
     with pytest.raises(ConfigError, match="cert_file"):
         _parse_remote_config({"gateway": "gw", "transfer_host": "dtn", "cert_file": 123})
 
 
-def test_cert_file_misplaced_under_slurm_warns() -> None:
-    """cert_file is a target-level key; nested under `slurm:` it warns + is ignored."""
+@pytest.mark.parametrize("key, value", [("cert_file", CERT), ("cert_hops", "gateway")])
+def test_cert_setting_misplaced_under_slurm_warns(key, value) -> None:
     with pytest.warns(ConfigWarning, match="target-level"):
         cfg = _parse_slurm_config(
-            {"partition": "savio4_htc", "account": "co_carleton", "cert_file": CERT}
+            {"partition": "savio4_htc", "account": "co_carleton", key: value}
         )
-    assert not hasattr(cfg, "cert_file")
+    assert not hasattr(cfg, key)
 
 
 # --------------------------------------------------------------------------
-# establish(): cert on the direct/gateway hop only
+# establish(): the destination authenticates independently of the jump
 # --------------------------------------------------------------------------
 
 def _establish_capture_cmd(monkeypatch, control) -> list:
@@ -118,14 +120,37 @@ def test_establish_batch_mode_precedence(monkeypatch, tmp_path, noninteractive, 
     assert f"batchmode {expected}" in result.stdout.splitlines()
 
 
-def test_establish_no_cert_on_jumped_hop(monkeypatch, tmp_path) -> None:
-    """Login/DTN hops (jump_host set) authenticate by publickey through the
-    mux and must NOT be forced onto the gateway cert."""
+def test_establish_presents_cert_with_plain_jump(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(SshControl, "socket_path", property(lambda self: tmp_path / "ln.sock"))
     control = SshControl(gateway="ln001", jump_host="gw", cert_file=CERT)
     cmd = _establish_capture_cmd(monkeypatch, control)
-    assert not any(str(c).startswith("IdentityFile=") for c in cmd)
-    assert "IdentitiesOnly=yes" not in cmd
+    assert cmd[cmd.index("-J") + 1] == "gw"
+    assert f"IdentityFile={CERT}" in cmd
+    assert f"CertificateFile={CERT}-cert.pub" in cmd
+    assert "IdentitiesOnly=yes" in cmd
+
+
+@pytest.mark.parametrize("policy", [{}, {"cert_hops": "all"}, {"cert_hops": "gateway"}])
+def test_jump_master_and_fallback_obey_target_policy(monkeypatch, tmp_path, policy) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    remote = _parse_remote_config({"gateway": "gw", "transfer_host": "dtn",
+                                   "remote_user": "alice", "cert_file": CERT, **policy})
+    kwargs = remote.ssh_control_kwargs()
+    gw = SshControl(gateway="gw", **kwargs)
+    monkeypatch.setattr(gw, "is_active", lambda: True)
+    cert_opts = (f"IdentityFile={CERT}", f"CertificateFile={CERT}-cert.pub", "IdentitiesOnly=yes")
+    for host in ("ln", "dtn"):
+        hop = SshControl(gateway=host, jump_host="gw", jump_control=gw, **kwargs)
+        cmd = _establish_capture_cmd(monkeypatch, hop)
+        assert cmd[-2:] == ["-fN", f"alice@{host}"]
+        for args in (cmd, hop.ssh_options(with_fallback=True)):
+            proxy = next(arg for arg in args if arg.startswith("ProxyCommand="))
+            via = shlex.split(proxy.removeprefix("ProxyCommand="))
+            assert via[-3:] == ["-W", "%h:%p", "alice@gw"]
+            assert "BatchMode=yes" in via
+            for opt in cert_opts:
+                assert via.count(opt) == 1
+                assert args.count(opt) == (policy.get("cert_hops") != "gateway")
 
 
 def test_establish_no_cert_when_unset(monkeypatch, tmp_path) -> None:
@@ -136,13 +161,13 @@ def test_establish_no_cert_when_unset(monkeypatch, tmp_path) -> None:
 
 
 # --------------------------------------------------------------------------
-# render_block(): cert on the -gw alias only
+# render_block(): preserve the gateway-only opt-out
 # --------------------------------------------------------------------------
 
 def test_render_block_emits_cert_on_gateway_only() -> None:
     block = sshconfig.render_block(
         "savio-node", "hpc.brc.berkeley.edu", "dtn.brc.berkeley.edu",
-        login_node="ln003.brc", cert_file=CERT,
+        login_node="ln003.brc", cert_file=CERT, cert_hops="gateway",
     )
     gw_stanza = block.split("Host savio-node-ln")[0]  # everything before the ln alias
     assert f"IdentityFile {CERT}" in gw_stanza
@@ -150,6 +175,7 @@ def test_render_block_emits_cert_on_gateway_only() -> None:
     assert "IdentitiesOnly yes" in gw_stanza
     # Exactly once each => gateway only, never the proxied ln/dtn aliases.
     assert block.count("IdentityFile ") == 1
+    assert block.count("CertificateFile ") == 1
     assert block.count("IdentitiesOnly yes") == 1
 
 

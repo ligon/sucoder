@@ -692,8 +692,8 @@ choosing a shared connection, so edits to SSH aliases or included config files
 do not reuse a connection to the previous account or host. Prefer an SSH alias for settings that should also
 apply to standalone =ssh= and =git= commands.
 
-=host= cannot be combined with =gateway=, =transfer_host=, =slurm=, or the
-BRC-specific =cert_file= option. Standard SSH certificates can instead use
+=host= cannot be combined with =gateway=, =transfer_host=, =slurm=,
+=cert_file= or =cert_hops=. Standard SSH certificates can instead use
 =IdentityFile= and =CertificateFile= in SSH config or =ssh_options=.
 No scheduler allocation, deadline watchdog, or WIP snapshotter is started.
 The mirror uses persistent storage on that host.
@@ -719,7 +719,8 @@ targets:
     control_persist: 7d          # warm-tunnel idle lifetime (optional)
     keepalive_interval: 30       # ServerAliveInterval, seconds (optional)
     keepalive_count_max: 120     # ServerAliveCountMax (optional)
-    cert_file: ~/.ssh/ssh_certs/brc_cert  # gateway SSH cert (optional)
+    cert_file: ~/.ssh/ssh_certs/brc_cert  # SSH certificate's private key (optional)
+    cert_hops: all               # default; use gateway for separate inner credentials
     x11: false                   # disable the default X11 forwarding (optional)
     python: /usr/bin/python3.12  # interpreter for SuCoder's helpers (optional)
 #+end_src
@@ -749,19 +750,15 @@ values shown above; tune them per target:
   interval short (the probes also keep NAT/firewall mappings warm); raise
   =count_max= for a longer budget.  Neither can revive a connection the
   server already reaped or one whose IP changed --- those still re-auth.
-- =cert_file= --- path to a local SSH *certificate* private key, presented on
-  the gateway hop so =tunnel up= (and a plain =ssh <target>-gw= / TRAMP)
-  authenticate with *no* PIN/OTP for the cert's lifetime.  Mint one with
-  =sucoder -T <target> cert=, which prompts for your BRC PIN + one-time code,
-  POSTs them to the MSM CA, and writes the cert here (the CA caps a cert at
-  12h).  You rarely need to run it explicitly: when the cert is missing or
-  expired, an *interactive* =sucoder= command offers to mint a fresh one
-  before it connects (so one OTP buys a 12h window instead of an OTP per
-  connection); a non-interactive/agent run just falls back to ssh's own
-  prompt.  The cert is applied only to the gateway --- the login/DTN hops keep
-  their publickey auth through the mux.  =sucoder -T <target> tunnel doctor=
-  reports the cert's validity.  (=scripts/brc-cert.sh= still works as a
-  standalone minter if you prefer.)
+- =cert_file= --- path to the local private key paired with =<cert_file>-cert.pub=.
+  Set =remote_user= to the certificate principal if it differs from your local login.
+  The operator can mint a BRC certificate with =sucoder -T <target> cert= or =scripts/brc-cert.sh= and check its validity with =sucoder -T <target> tunnel doctor=.
+  Interactive SuCoder offers to renew a missing or expired certificate before connecting to a cold gateway.
+- =cert_hops= --- with =cert_file= configured, the default =all= offers that identity on the gateway, login, data-transfer and compute connections, including reconnects and the three managed aliases.
+  The key stays on the launcher.
+  Set =cert_hops: gateway= on targets whose inner hosts use other credentials to retain the previous behavior.
+  Without =cert_file=, neither setting changes authentication.
+  Run =tunnel up= again after upgrading or changing the setting to refresh the aliases.
 - =x11= --- trusted X11 forwarding (=ssh -Y= semantics) on the
   *interactive* hops (=collaborate= launch, =attach=), so programs started
   inside the remote session can open X windows on your local display.
@@ -794,6 +791,21 @@ values shown above; tune them per target:
   pins the submitting process's own interpreter and refuses (exit 72)
   on a receiving node that lacks it or has an older one.
 
+*** Checking the Savio route without an SSH agent
+
+From any directory on the launcher, with a valid certificate and the gateway host key already trusted, run
+
+#+begin_src shell
+env -u SSH_AUTH_SOCK sucoder -T savio tunnel up
+env -u SSH_AUTH_SOCK sucoder -T savio tunnel status --deep --json
+env -u SSH_AUTH_SOCK ssh -o BatchMode=yes savio-ln 'printf "%s\n" 1024'
+#+end_src
+
+Check for =ssh_config= set to true and three active hops (=gateway=, =login= and =dtn=).
+The last command prints =1024= without submitting a job.
+An inactive DTN affects bulk transfers.
+Check the login hop before submitting a batch, since =tunnel up= can still write aliases when a hop is down.
+
 *** Using a target from Emacs / TRAMP
 
 =sucoder -T <target> tunnel up= writes three =Host= aliases into your
@@ -801,8 +813,7 @@ values shown above; tune them per target:
 and =<target>-dtn= (DTN) --- each carrying =HostName=, =ProxyJump=, =User=,
 and a =ControlPath= that points at sucoder's warm socket.  TRAMP can ride
 those directly, so opening a remote file re-uses the warm =ControlMaster=
-with no fresh PIN/OTP (and with a minted =cert_file=, the first hop is
-OTP-free too).
+with no fresh PIN/OTP.
 
 One Emacs setting is required, because TRAMP otherwise injects its *own*
 =ControlMaster= options that override the alias's =ControlPath= and open a

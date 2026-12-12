@@ -33,7 +33,7 @@ _SHARE_KEYWORDS = {"controlpath", "controlmaster"}
 # "Keyword value" or "Keyword=value"; ssh keywords are case-insensitive.
 _DIRECTIVE_RE = re.compile(r"([A-Za-z]\w*)\s*=?\s+(.*)")
 
-from .tunnel import _control_socket_path
+from .tunnel import _control_socket_path, certificate_options
 
 
 def _begin_marker(target: str) -> str:
@@ -78,6 +78,7 @@ def render_block(
     keepalive_interval: int = 30,
     keepalive_count_max: int = 120,
     cert_file: Optional[str] = None,
+    cert_hops: str = "all",
 ) -> str:
     """Render the managed ssh_config block for *target*.
 
@@ -90,12 +91,8 @@ def render_block(
     for the same hops, so plain ``ssh`` and TRAMP riding these aliases get
     the same idle lifetime and keepalive tolerance as SuCoder itself.
 
-    ``cert_file`` (a local SSH cert private-key path), when given, is
-    emitted on the *gateway* alias only as ``IdentityFile`` +
-    ``CertificateFile <cert_file>-cert.pub`` + ``IdentitiesOnly yes``, so a
-    plain ``ssh <target>-gw`` / TRAMP presents the cert exactly as SuCoder's
-    own gateway connection does.  The login/DTN aliases are left untouched
-    because they authenticate by publickey through the gateway mux.
+    Plain SSH and TRAMP offer ``cert_file`` on the same hops as SuCoder.
+    Set ``cert_hops="gateway"`` for sites with separate inner credentials.
     """
     aliases = alias_names(target)
     hops = [
@@ -123,13 +120,9 @@ def render_block(
         lines.append(f"    ControlPersist {control_persist}")
         lines.append(f"    ServerAliveInterval {keepalive_interval}")
         lines.append(f"    ServerAliveCountMax {keepalive_count_max}")
-        # Gateway cert (direct hop only): present it so a plain `ssh
-        # <target>-gw` / TRAMP authenticates passwordlessly like SuCoder.
-        # The proxied hops keep their publickey-through-the-mux auth.
-        if cert_file and hop.proxy_jump is None:
-            lines.append(f"    IdentityFile {cert_file}")
-            lines.append(f"    CertificateFile {cert_file}-cert.pub")
-            lines.append("    IdentitiesOnly yes")
+        identity = certificate_options(cert_file, cert_hops, jumped=hop.proxy_jump is not None)
+        for key, value in identity.items():
+            lines.append(f"    {key} {value}")
         # Login/DTN are reached only through the gateway; their host keys
         # are stable but may be absent on a fresh client.
         if hop.proxy_jump:

@@ -248,7 +248,9 @@ Done 2026-10-30 for the non-secret part: both users' =config.yaml=, =prompts/= a
 Done 2026-10-30 by the human: =~/.ssh=, =~/.gnupg= and =~/.password-store= copied by =rsync=; the store is encrypted to a key whose secret decrypts unattended on vantage, so =pass show openrouter.ai/apikey= works without a prompt; the first certificate minted at 15:09 UTC.
 One gap the laptop never showed: SuCoder's generated =savio-node-ln= and =-dtn= blocks name no identity, and on the laptop those hops succeed only because its ssh-agent holds the passphrase-protected =id_rsa=; vantage runs no agent, so both hops were refused with the gateway ACTIVE.
 The BRC login nodes and the DTN accept the CA certificate when it is offered, verified against =ln002= and =dtn00=, so =~ligon/.ssh/config= on vantage carries a =Match host ln*.brc,dtn.brc.berkeley.edu= stanza offering it; =Match host= applies after =HostName= substitution, which is how it reaches the generated aliases without editing the managed block.
-The durable fix is for SuCoder to offer =cert_file= on every hop behind the gateway, not only the gateway; that is a code change with a test, not done here.
+With the issue 88 change, =cert_file= applies to all hops by default.
+Run =sucoder -T savio-node tunnel up= to refresh the managed aliases and check =sucoder -T savio-node tunnel status --deep= before retiring a local workaround.
+Use =cert_hops: gateway= where the inner hosts require separate credentials.
 
 ** DONE Clone the canonicals from their remotes
 Clone from GitHub, rsync.net and Bitbucket as the human user, not from the laptop.

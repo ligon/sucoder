@@ -124,11 +124,12 @@ class RemoteConfig:
     keepalive_count_max: int = 120                  # ServerAliveCountMax (probes before teardown)
     slurm: Optional[SlurmConfig] = None             # Compute-node allocation params
     system_prompt_extra: Optional[Path] = None      # Target-specific prompt snippet
-    cert_file: Optional[Path] = None                # Local SSH cert (private key) presented to the gateway
+    cert_file: Optional[Path] = None                # Local SSH certificate's private-key path
     host: Optional[str] = None                      # Direct SSH host or ~/.ssh/config alias
     python: str = "python3"                         # Interpreter for SuCoder's staged helpers
                                                     # on this target: a command name or an
                                                     # absolute path, at least PYTHON_FLOOR
+    cert_hops: Literal["all", "gateway"] = "all"    # Sites with separate inner credentials use "gateway"
 
     def __post_init__(self) -> None:
         if self.host:
@@ -142,11 +143,10 @@ class RemoteConfig:
 
         Keeping these in one place means the persistence/keepalive knobs
         (``control_persist`` + the two ``keepalive_*`` values) and the
-        optional gateway ``cert_file`` are applied identically everywhere a
+        optional certificate policy are applied identically everywhere a
         connection is built, so a target's config is honoured at every hop
         instead of silently falling back to the dataclass defaults at some
-        call sites.  ``cert_file`` is a string path (or ``None``); consumers
-        that only care about the gateway hop use it, others ignore it.
+        call sites.  ``cert_file`` is a string path (or ``None``).
         """
         direct_options = {}
         if self.host:
@@ -161,6 +161,7 @@ class RemoteConfig:
             "keepalive_interval": self.keepalive_interval,
             "keepalive_count_max": self.keepalive_count_max,
             "cert_file": str(self.cert_file) if self.cert_file else None,
+            "cert_hops": self.cert_hops,
             "user": self.remote_user,
             **direct_options,
         }
@@ -667,7 +668,7 @@ _VALID_SLURM_KEYS = frozenset({
 _TARGET_LEVEL_KEYS = frozenset({
     "gateway", "transfer_host", "mirror_root", "ssh_options",
     "control_persist", "keepalive_interval", "keepalive_count_max",
-    "system_prompt_extra", "cert_file", "x11", "python",
+    "system_prompt_extra", "cert_file", "cert_hops", "x11", "python",
 })
 
 
@@ -1607,7 +1608,7 @@ def _parse_remote_config(raw: Any) -> Optional[RemoteConfig]:
             or any(c.isspace() for c in host)
         ):
             raise ConfigError("`remote.host` must be a non-empty SSH hostname or alias.")
-        conflicts = {"gateway", "transfer_host", "slurm", "cert_file"}.intersection(raw)
+        conflicts = {"gateway", "transfer_host", "slurm", "cert_file", "cert_hops"}.intersection(raw)
         if conflicts:
             raise ConfigError("`remote.host` cannot be combined with: " + ", ".join(sorted(conflicts)))
     gateway = host or raw.get("gateway")
@@ -1659,6 +1660,9 @@ def _parse_remote_config(raw: Any) -> Optional[RemoteConfig]:
     # error if absent — the operator may not have minted one yet; ssh then
     # falls back to the interactive prompt (and `tunnel doctor` flags it).
     cert_file = _expand_path(cert_file_raw)
+    cert_hops = raw.get("cert_hops", "all")
+    if cert_hops not in ("all", "gateway"):
+        raise ConfigError("`remote.cert_hops` must be 'all' or 'gateway'.")
 
     # Runs on the target, so it is never expanded here. One shell word:
     # every call site passes it through tmux, ssh and bash -c unquoted.
@@ -1682,6 +1686,7 @@ def _parse_remote_config(raw: Any) -> Optional[RemoteConfig]:
         slurm=slurm,
         system_prompt_extra=prompt_extra,
         cert_file=cert_file,
+        cert_hops=cert_hops,
         python=python,
     )
 
