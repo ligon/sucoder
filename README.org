@@ -984,10 +984,11 @@ An existing claim with no confirmed job is never resubmitted. Keep the private
 =~/.savio-run/requests/= records through retries and reconciliation.
 An explicit request ID with a different command or resources is refused.
 
-=--fetch --strict= exits 0 for =COMPLETED= with exit code =0:0= and readable
-logs, 2 for an active job, 3 for unavailable or ambiguous evidence, and 4 for a
-failed job. It prints the accounting state and exit code when available.
-Plain =--fetch= remains a log-reading command.
+=--fetch --strict= exits 0 for =COMPLETED= with exit code =0:0= and readable logs, 2 for an active job, 3 for unavailable or ambiguous evidence, and 4 for a failed job.
+Only the job's standard output goes to stdout.
+Diagnostics, accounting state and exit code go to stderr.
+Check the return code before using the result since an active or failed job can have partial output.
+Plain =--fetch= still prints both job logs together.
 
 *** What happens under the hood
 
