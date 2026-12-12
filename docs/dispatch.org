@@ -14,6 +14,12 @@ bootstrap/runtime/data bindings, shared with deterministic verification jobs.
 The dispatch command runs under the coordinating agent's current account and bypasses interactive SuCoder startup checks.
 Use a release containing this command, and check =sucoder dispatch --help= outside a source checkout before relying on the installed executable.
 
+On a Slurm host where the agent account's =~/bin/sucoder= wrapper adds =--no-agent-sudo= and =--config=, even =dispatch --help= will reject the global options.
+Use =type -a sucoder= to locate the installed executable and call it directly for all dispatch commands.
+For the [[file:vps-control-plane.org][control-plane installation]] layout, check =/usr/local/bin/sucoder dispatch --help= for =submit=, =verify-stage= and =pool=.
+The executable still uses the current host's scheduler.
+For a deterministic command from Vantage, use =scripts/savio-run= with a configured Savio target as described in the [[file:../README.org][README]].
+
 The source repository, native configuration/authentication source, agent executable and result directory must be available from the receiving node.
 The source must be a full repository on shared storage.
 Partial/promisor repositories refuse before dispatch rather than hydrate excluded objects.

@@ -227,6 +227,9 @@ Laptop agents now log in as =coder= with their own =sucoder_control_plane= key.
 That key is listed in the root-owned =/etc/ssh/authorized_keys.d/coder= with =restrict,pty=, which a =Match User coder= block in =/etc/ssh/sshd_config.d/50-coder-keys.conf= names as =AuthorizedKeysFile=, so an agent on vantage cannot add a key for itself; deleting the file revokes the access.
 =sshd= ignores =~coder/.ssh/authorized_keys= while that block is in place.
 Ubuntu 24.04 refuses =pip install .= outside a virtual environment, so =sucoder= (2026.7.1.dev360+gc09d361) lives in a root-owned venv at =/opt/sucoder= linked from =/usr/local/bin/sucoder=, the laptop's shape (issue 52), and =coder='s =~/bin/sucoder= is the same thin wrapper as on the laptop.
+The wrapper supplies global options that [[file:dispatch.org][compute-side dispatch]] rejects.
+On the Slurm host use the installed executable directly, e.g. =/usr/local/bin/sucoder dispatch --help= for this layout.
+From Vantage use =scripts/savio-run= for deterministic Savio commands.
 GitNexus 1.6.12 is installed systemwide under =/usr/local=; both =ligon= and =coder= passed version, repository-indexing and symbol-context checks using disposable repositories, and the human's upstream-impact check found the expected caller.
 =/home/ligon= is =2750 ligon:coder= as on the laptop, so the agent can traverse to the group-readable =~/.sucoder=.
 Local launch acceptance, 2026-10-30: =sucoder collaborate --agent codex= initially failed because =/home/coder/mirrors= was =coder:coder 0775=; the launcher adjusts the root as the human, so it now has the required =ligon:coder 2770= ownership and mode.

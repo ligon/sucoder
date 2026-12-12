@@ -164,9 +164,10 @@ def test_dispatch_refuses_explicit_global_startup_options(monkeypatch, global_op
     assert "dispatch submit" in normalized
 
 
-def test_dispatch_keeps_clear_config_routing_refusal(monkeypatch):
+@pytest.mark.parametrize("prefix", [(), ("--no-agent-sudo",)], ids=["explicit", "agent-wrapper"])
+def test_dispatch_keeps_clear_config_routing_refusal(monkeypatch, prefix):
     _no_interactive(monkeypatch)
-    result = runner.invoke(cli.app, ["--config", "/shared/config.yaml", "dispatch", "--help"])
+    result = runner.invoke(cli.app, [*prefix, "--config", "/shared/config.yaml", "dispatch", "--help"])
     assert result.exit_code == 2, result.output
     assert "current Slurm cluster" in result.output
 
