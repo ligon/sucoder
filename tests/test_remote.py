@@ -115,6 +115,7 @@ def test_remote_config_ssh_control_kwargs() -> None:
         "keepalive_interval": 45,
         "keepalive_count_max": 80,
         "cert_file": None,
+        "cert_hops": "all",
         "user": None,  # remote_user is threaded through too (unset -> None)
     }
 
@@ -2826,15 +2827,17 @@ def test_gateway_fallback_presents_the_certificate(tmp_path) -> None:
     assert "IdentitiesOnly=yes" in opts
 
 
-def test_a_jumped_host_is_not_given_the_gateway_certificate(tmp_path) -> None:
-    """Login, DTN and compute hops authenticate by publickey through the
-    gateway's mux; forcing IdentitiesOnly + the gateway cert breaks them."""
+@pytest.mark.parametrize("policy", ["all", "gateway"])
+def test_jumped_fallback_respects_certificate_policy(tmp_path, policy) -> None:
+    """A plain ProxyJump fallback follows the same policy as a master."""
     from sucoder.tunnel import SshControl
 
     cert = tmp_path / "brc_cert"
     control = SshControl(
         gateway="ln003.brc", jump_host="hpc.brc.berkeley.edu", cert_file=str(cert),
+        cert_hops=policy,
     )
     opts = control.ssh_options(with_fallback=True)
-    assert "IdentitiesOnly=yes" not in opts
+    for option in [f"IdentityFile={cert}", f"CertificateFile={cert}-cert.pub", "IdentitiesOnly=yes"]:
+        assert (option in opts) == (policy == "all")
     assert any(o.startswith("ProxyJump=") for o in opts)

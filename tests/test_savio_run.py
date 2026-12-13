@@ -313,6 +313,19 @@ def test_fetch_strict_requires_available_output_but_plain_fetch_still_reports_lo
     assert "FAILED" in r.stderr
 
 
+@pytest.mark.parametrize(("state", "status"), [("COMPLETED|0:0", 0), ("FAILED|1:0", 4)])
+def test_strict_fetch_keeps_job_diagnostics_out_of_stdout(cfg, remote, state, status):
+    home, env = remote
+    (home / ".savio-run/12345.out").write_text("1024\n")
+    (home / ".savio-run/12345.err").write_text("node diagnostic\n")
+    env["ACCOUNTING"] = f"12345|{state}\n"
+    fetch = ("-T", "testcluster", "--fetch", "12345")
+    strict = run(cfg, *fetch, "--strict", extra_env=env, expect_rc=status)
+    assert strict.stdout == "1024\n"
+    assert "node diagnostic\n" in strict.stderr
+    assert run(cfg, *fetch, extra_env=env).stdout == "1024\nnode diagnostic\n"
+
+
 def test_documented_request_returns_job_id_and_retrieves_output(cfg, remote):
     _, env = remote
     submission = run(cfg, "-T", "testcluster", "--batch", "--request-id", "readme-example", "--",

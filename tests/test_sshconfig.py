@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import os
+import subprocess
+
+import pytest
 
 from sucoder import sshconfig
 
@@ -67,6 +70,41 @@ def test_render_block_custom_keepalive() -> None:
     assert block.count("ServerAliveCountMax 30") == 3
     assert block.count("ControlPersist 3d") == 3
     assert "ServerAliveInterval 30" not in block
+
+
+@pytest.mark.parametrize("setting, certified", [
+    ("", {"gw", "ln", "dtn"}),
+    ("cert_hops: all", {"gw", "ln", "dtn"}),
+    ("cert_hops: gateway", {"gw"}),
+])
+def test_tunnel_up_aliases_use_target_certificate_policy(tmp_path, monkeypatch, setting, certified):
+    """Check the effective OpenSSH config written by the CLI without connecting."""
+    from typer.testing import CliRunner
+    from sucoder import cli
+    from sucoder.session import RemoteSession
+    from sucoder.tunnel import SshControl
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("SSH_AUTH_SOCK", raising=False)
+    monkeypatch.setattr(cli, "run_startup_checks", lambda *a, **kw: None)
+    monkeypatch.setattr(SshControl, "is_active", lambda self, **kw: True)
+    config = _write_tunnel_config(tmp_path, "operator")
+    with config.open("a", encoding="utf-8") as f:
+        f.write(f"    remote_user: alice\n    cert_file: ~/.ssh/brc_cert\n    {setting}\n")
+    RemoteSession("tunnel-savio-node", login_node="ln003.brc").save()
+    result = CliRunner().invoke(cli.app, ["--config", str(config), "-T", "savio-node", "tunnel", "up"])
+    assert result.exit_code == 0, (result.output, result.exception)
+    key = tmp_path / ".ssh/brc_cert"
+    for hop, alias in sshconfig.alias_names("savio-node").items():
+        result = subprocess.run(
+            ["ssh", "-G", "-F", str(tmp_path / ".ssh/config"), alias],
+            capture_output=True, text=True, check=True,
+        )
+        options = result.stdout.splitlines()
+        assert "user alice" in options
+        assert ("proxyjump savio-node-gw" in options) == (hop != "gw")
+        for option in (f"identityfile {key}", f"certificatefile {key}-cert.pub", "identitiesonly yes"):
+            assert (option in options) == (hop in certified)
 
 
 def test_render_block_unpinned_login_node() -> None:

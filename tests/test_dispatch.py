@@ -109,7 +109,8 @@ def test_batch_refuses_a_missing_or_old_interpreter_before_the_worker(source, mo
 
 
 def test_receiving_python_accepts_system_bin_and_refuses_node_local(monkeypatch, tmp_path):
-    monkeypatch.setattr(sys, "executable", "/usr/bin/python3")
+    # Savio's unversioned python3 resolves to /usr/libexec/platform-python3.6.
+    monkeypatch.setattr(sys, "executable", f"/usr/bin/python{sys.version_info.major}.{sys.version_info.minor}")
     assert str(dispatch._receiving_python().parent) in dispatch.SYSTEM_BIN
     monkeypatch.setattr(sys, "executable", str(tmp_path / "python3"))
     with pytest.raises(ValueError, match="node-local"):

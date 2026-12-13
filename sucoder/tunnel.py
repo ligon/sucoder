@@ -18,7 +18,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Union
 
 _LOG = logging.getLogger(__name__)
 
@@ -196,6 +196,23 @@ def _control_socket_path(gateway: str) -> Path:
     return _control_socket_dir() / f"{gateway}.sock"
 
 
+def certificate_options(
+    cert_file: Optional[Union[str, Path]], cert_hops: str, *, jumped: bool,
+) -> Dict[str, str]:
+    """OpenSSH directives for one destination, shared by SSH and its aliases.
+
+    A jump routes the connection, but the destination still authenticates
+    independently. Some sites trust the certificate only at the gateway.
+    """
+    if not cert_file or (jumped and cert_hops != "all"):
+        return {}
+    return {
+        "IdentityFile": str(cert_file),
+        "CertificateFile": f"{cert_file}-cert.pub",
+        "IdentitiesOnly": "yes",
+    }
+
+
 # ------------------------------------------------------------------
 # ControlMaster management
 # ------------------------------------------------------------------
@@ -227,13 +244,10 @@ class SshControl:
     extra_options: List[str] = field(default_factory=list)
     debug: bool = False
     user: Optional[str] = None
-    # Local SSH certificate (private-key path) to present when authenticating
-    # *directly* to the gateway.  Its ``<cert_file>-cert.pub`` sibling is
-    # offered as the CertificateFile.  Applied ONLY on the direct/gateway hop
-    # (``jump_host is None``); login/DTN/compute authenticate by publickey
-    # through the gateway mux and must not be forced onto the gateway cert.
+    # Local private key for the gateway and, by default, login/DTN/compute.
     cert_file: Optional[str] = None
     socket_name: Optional[str] = None  # Optional connection identity for direct targets
+    cert_hops: str = "all"
     # Set True by establish() when *this* process authenticated the master.
     # A master we just brought up cannot be a post-suspend zombie, so
     # is_active() can trust the cheap structural check and skip the remote
@@ -496,8 +510,7 @@ class SshControl:
             else:
                 cmd.extend(["-J", self._format_host(self.jump_host)])
 
-        # Present a gateway SSH certificate (direct hop only --- see
-        # _identity_options).
+        # Authenticate this destination independently of its proxy.
         cmd += self._identity_options()
         if _NONINTERACTIVE:
             # No human to answer a PIN/OTP prompt (the session relay):
@@ -560,22 +573,11 @@ class SshControl:
         self._note_verified()
 
     def _identity_options(self) -> List[str]:
-        """The ``-o`` flags that present our gateway certificate.
-
-        Applied on the *direct* hop only (``jump_host is None``): login,
-        DTN and compute hops ride the gateway mux and authenticate by
-        publickey, and forcing ``IdentitiesOnly`` plus the gateway cert on
-        them would break that.  A missing or expired cert degrades
-        cleanly --- ssh offers no identity and falls back to the
-        interactive prompt.
-        """
-        if self.jump_host is not None or not self.cert_file:
-            return []
-        return [
-            "-o", f"IdentityFile={self.cert_file}",
-            "-o", f"CertificateFile={self.cert_file}-cert.pub",
-            "-o", "IdentitiesOnly=yes",
-        ]
+        """Present the same identity for a new master and a fallback dial."""
+        options = certificate_options(
+            self.cert_file, self.cert_hops, jumped=self.jump_host is not None,
+        )
+        return [part for key, value in options.items() for part in ("-o", f"{key}={value}")]
 
     @property
     def _debug_marker(self) -> Path:
@@ -789,8 +791,7 @@ class SshControl:
                 ])
             elif self.jump_host:
                 opts.extend(["-o", f"ProxyJump={self._format_host(self.jump_host)}"])
-            else:
-                opts.extend(self._identity_options())
+            opts.extend(self._identity_options())
         return opts
 
 

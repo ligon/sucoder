@@ -227,6 +227,9 @@ Laptop agents now log in as =coder= with their own =sucoder_control_plane= key.
 That key is listed in the root-owned =/etc/ssh/authorized_keys.d/coder= with =restrict,pty=, which a =Match User coder= block in =/etc/ssh/sshd_config.d/50-coder-keys.conf= names as =AuthorizedKeysFile=, so an agent on vantage cannot add a key for itself; deleting the file revokes the access.
 =sshd= ignores =~coder/.ssh/authorized_keys= while that block is in place.
 Ubuntu 24.04 refuses =pip install .= outside a virtual environment, so =sucoder= (2026.7.1.dev360+gc09d361) lives in a root-owned venv at =/opt/sucoder= linked from =/usr/local/bin/sucoder=, the laptop's shape (issue 52), and =coder='s =~/bin/sucoder= is the same thin wrapper as on the laptop.
+The wrapper supplies global options that [[file:dispatch.org][compute-side dispatch]] rejects.
+On the Slurm host use the installed executable directly, e.g. =/usr/local/bin/sucoder dispatch --help= for this layout.
+From Vantage use =scripts/savio-run= for deterministic Savio commands.
 GitNexus 1.6.12 is installed systemwide under =/usr/local=; both =ligon= and =coder= passed version, repository-indexing and symbol-context checks using disposable repositories, and the human's upstream-impact check found the expected caller.
 =/home/ligon= is =2750 ligon:coder= as on the laptop, so the agent can traverse to the group-readable =~/.sucoder=.
 Local launch acceptance, 2026-10-30: =sucoder collaborate --agent codex= initially failed because =/home/coder/mirrors= was =coder:coder 0775=; the launcher adjusts the root as the human, so it now has the required =ligon:coder 2770= ownership and mode.
@@ -248,7 +251,9 @@ Done 2026-10-30 for the non-secret part: both users' =config.yaml=, =prompts/= a
 Done 2026-10-30 by the human: =~/.ssh=, =~/.gnupg= and =~/.password-store= copied by =rsync=; the store is encrypted to a key whose secret decrypts unattended on vantage, so =pass show openrouter.ai/apikey= works without a prompt; the first certificate minted at 15:09 UTC.
 One gap the laptop never showed: SuCoder's generated =savio-node-ln= and =-dtn= blocks name no identity, and on the laptop those hops succeed only because its ssh-agent holds the passphrase-protected =id_rsa=; vantage runs no agent, so both hops were refused with the gateway ACTIVE.
 The BRC login nodes and the DTN accept the CA certificate when it is offered, verified against =ln002= and =dtn00=, so =~ligon/.ssh/config= on vantage carries a =Match host ln*.brc,dtn.brc.berkeley.edu= stanza offering it; =Match host= applies after =HostName= substitution, which is how it reaches the generated aliases without editing the managed block.
-The durable fix is for SuCoder to offer =cert_file= on every hop behind the gateway, not only the gateway; that is a code change with a test, not done here.
+With the issue 88 change, =cert_file= applies to all hops by default.
+Run =sucoder -T savio-node tunnel up= to refresh the managed aliases and check =sucoder -T savio-node tunnel status --deep= before retiring a local workaround.
+Use =cert_hops: gateway= where the inner hosts require separate credentials.
 
 ** DONE Clone the canonicals from their remotes
 Clone from GitHub, rsync.net and Bitbucket as the human user, not from the laptop.
