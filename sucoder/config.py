@@ -271,6 +271,7 @@ class AgentLauncher:
     workdir: Optional[Path] = None
     default_flags: List[str] = field(default_factory=list)
     flags: "AgentFlagTemplates" = field(default_factory=lambda: AgentFlagTemplates())
+    codex_full_access: Optional[bool] = None
 
 
 @dataclass
@@ -1375,6 +1376,10 @@ def _parse_agent_launcher(raw: Any) -> AgentLauncher:
             '`agent_launcher.codex_remote_control` must be "off", "terminal", or "server".'
         )
 
+    codex_full_access = raw.get("codex_full_access")
+    if codex_full_access is not None and not isinstance(codex_full_access, bool):
+        raise ConfigError("`agent_launcher.codex_full_access` must be a boolean when provided.")
+
     codex_auth = raw.get("codex_auth")
     if codex_auth is not None and codex_auth not in ("chatgpt", "apikey"):
         raise ConfigError(
@@ -1448,6 +1453,7 @@ def _parse_agent_launcher(raw: Any) -> AgentLauncher:
         command=command,
         model=model.strip() if model is not None else None,
         codex_remote_control=codex_remote_control,
+        codex_full_access=codex_full_access,
         codex_auth=codex_auth,
         codex_auth_credential=codex_auth_credential.strip() if codex_auth_credential is not None else None,
         auth=auth,

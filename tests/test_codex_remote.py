@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 from typer.testing import CliRunner
 
-from sucoder import cli
+from sucoder import cli, mirror
 from sucoder.codex_remote import build_remote_command
 from sucoder.config import AgentLauncher, ConfigError, _parse_agent_launcher
 from sucoder.executor import CommandResult
@@ -29,6 +29,67 @@ def test_remote_config_modes(mode):
 def test_remote_config_invalid(mode):
     with pytest.raises(ConfigError, match="codex_remote_control"):
         _parse_agent_launcher({"codex_remote_control": mode})
+
+
+@pytest.mark.parametrize("settings", ["true", 1, {}, []])
+def test_reject_invalid_codex_full_access(settings):
+    with pytest.raises(ConfigError, match="codex_full_access"):
+        _parse_agent_launcher({"codex_full_access": settings})
+
+
+@pytest.mark.parametrize(("per_mirror", "extra_args", "expected"), [
+    ({}, [], ['sandbox_mode="danger-full-access"', 'approval_policy="never"']),
+    ({"codex_full_access": True, "needs_yolo": False}, [],
+     ['sandbox_mode="danger-full-access"', 'approval_policy="never"']),
+    ({"codex_full_access": False}, [], []),
+    ({"needs_yolo": False}, [], []),
+    ({}, ["-c", 'sandbox_mode="read-only"'], ['sandbox_mode="read-only"']),
+    ({}, ["--ask-for-approval", "on-request"], ['approval_policy="on-request"']),
+    ({}, ["-c", 'approval_policy="on-request"'], ['approval_policy="on-request"']),
+    ({}, ["-c", "sandbox_workspace_write.network_access=false"], []),
+    ({"default_flags": ["--sandbox read-only"]}, [], ['sandbox_mode="read-only"']),
+])
+def test_codex_permissions_on_confined_launch(tmp_path, monkeypatch, per_mirror, extra_args, expected):
+    manager, ctx = _confined_manager(tmp_path, monkeypatch)
+    manager.config.agent_launcher = _parse_agent_launcher({
+        "codex_remote_control": "terminal", "needs_yolo": False,
+        "codex_full_access": True,
+    })
+    ctx.settings.agent_launcher = _parse_agent_launcher(per_mirror)
+    manager.executor.local_disk_root = "/local"
+    manager.executor.slurm_job_id = None
+    calls = []
+    manager.executor.run_agent = _confined_responder(calls, sbatch_out="9")
+    commands = []
+
+    def record(*args, **kwargs):
+        result = build_remote_command(*args, **kwargs)
+        commands.append(result)
+        return result
+
+    monkeypatch.setattr(mirror, "build_remote_command", record)
+    manager.launch_agent(ctx, sync=False, detached=True, command_override=["codex", *extra_args])
+    (argv,) = commands
+    start = argv.index("sucoder-codex-remote") + 3
+    server = argv[start:start + int(argv[start - 1])]
+    assert [arg for arg in server if arg.startswith(("sandbox_mode=", "approval_policy="))] == expected
+    pane = next(c["input"] for c in calls if "sucoder-pane-script" in c["args"])
+    assert ("danger-full-access" in pane) == ('sandbox_mode="danger-full-access"' in expected)
+
+
+@pytest.mark.parametrize(("command", "expected"), [
+    (["codex"], True), (["codex", "resume"], True),
+    (["codex", "--model", "example", "remote-control"], True),
+    (["codex", "--profile", "restricted"], False),
+    (["codex", "-P:read-only"], False), (["codex", "-aon-request"], False),
+    (["codex", "-c", 'default_permissions=":read-only"'], False),
+    (["codex", "exec", "task"], False), (["codex", "review"], False),
+])
+def test_codex_full_access_inferred_mirror(command, expected):
+    launcher = AgentLauncher(needs_yolo=False, codex_full_access=True)
+    selected = mirror._codex_launch_permissions(command, launcher, launcher)
+    assert selected.needs_yolo is expected
+    assert launcher.needs_yolo is False
 
 
 @pytest.mark.parametrize("subcommand", ["collaborate", "agents-run"])
@@ -94,14 +155,17 @@ def test_mirror_off_overrides_global_and_other_harnesses_are_unchanged(tmp_path,
     manager = build_manager(tmp_path)
     ctx = manager.context_for("sample")
     manager.ensure_clone(ctx)
-    manager.config.agent_launcher = AgentLauncher(codex_remote_control="terminal")
+    manager.config.agent_launcher = AgentLauncher(codex_remote_control="terminal", codex_full_access=True)
     calls = []
     monkeypatch.setattr(manager.executor, "run_agent", lambda args, **kw:
                         calls.append(list(args)) or CommandResult(list(args), list(args), "", "", 0))
     for harness in ("codex", "claude"):
-        ctx.settings.agent_launcher = AgentLauncher(command=[harness], codex_remote_control="off")
+        ctx.settings.agent_launcher = AgentLauncher(command=[harness], codex_remote_control="off",
+                                                    needs_yolo=False, codex_full_access=True)
         manager.launch_agent(ctx, sync=False)
         assert calls[-1][0] == harness
+        assert ("danger-full-access" in calls[-1]) == (harness == "codex")
+        assert "--dangerously-skip-permissions" not in calls[-1]
     with pytest.raises(MirrorError, match="requires"):
         manager.launch_agent(ctx, sync=False, codex_remote_control="terminal")
 

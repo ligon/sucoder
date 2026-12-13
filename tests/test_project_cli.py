@@ -99,20 +99,13 @@ def test_project_refuses_invalid_launch_options_before_initialization(project_en
     assert not (projects / "Example_agent").exists()
 
 
-@pytest.mark.parametrize("remote_control", ["off", "terminal", "server"])
-@pytest.mark.parametrize(("requested", "expected"), [
-    ([], "workspace-write"),
-    (["-s", "danger-full-access"], "danger-full-access"),
-    (["--sandbox", "read-only"], "read-only"),
-])
-def test_project_codex_sandbox_in_final_argv(project_env, tmp_path, monkeypatch, remote_control, requested, expected):
+def _project_codex_argv(project_env, tmp_path, monkeypatch, remote_control, requested, **policy):
     _, _, _, cfg = project_env
     raw = yaml.safe_load(cfg.read_text())
     raw["agent_launcher"] = {
         "command": ["codex"], "codex_remote_control": remote_control,
         "launch_mode": "exec", "accepts_inline_prompt": False,
-        # An explicit CLI choice also overrides the legacy launcher opt-in.
-        **({"needs_yolo": True} if requested else {}),
+        **policy,
     }
     cfg.write_text(yaml.safe_dump(raw))
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
@@ -125,12 +118,60 @@ def test_project_codex_sandbox_in_final_argv(project_env, tmp_path, monkeypatch,
     result = CliRunner().invoke(cli.app, ["--config", str(cfg), "project", "Example", *requested])
     assert result.exit_code == 0, (result.output, result.exception)
     (argv,) = launches
+    return argv
+
+
+@pytest.mark.parametrize("remote_control", ["off", "terminal", "server"])
+@pytest.mark.parametrize(("requested", "expected"), [
+    ([], "workspace-write"),
+    (["-s", "danger-full-access"], "danger-full-access"),
+    (["--sandbox", "read-only"], "read-only"),
+])
+def test_project_codex_sandbox_in_final_argv(project_env, tmp_path, monkeypatch, remote_control, requested, expected):
+    # An explicit CLI choice also overrides the legacy launcher opt-in.
+    argv = _project_codex_argv(project_env, tmp_path, monkeypatch, remote_control, requested,
+                               needs_yolo=True if requested else None)
     if remote_control != "off":
         size = argv.index("sucoder-codex-remote") + 2
         argv = argv[size + 1:size + 1 + int(argv[size])]
     assert [item for item in argv if item.startswith("sandbox_mode=")] == [f'sandbox_mode="{expected}"']
     assert not any(item.startswith("approval_policy=") for item in argv)
     assert "--dangerously-bypass-approvals-and-sandbox" not in argv
+
+
+@pytest.mark.parametrize(("mode", "args"), [
+    ("terminal", ["--agent", "codex"]), ("server", ["-H", "codex"]), ("off", []),
+    ("terminal", ["--sandbox", "read-only"]), ("off", ["--sandbox", "workspace-write"]),
+])
+def test_configured_project_codex_permissions(project_env, tmp_path, monkeypatch, mode, args):
+    argv = _project_codex_argv(project_env, tmp_path, monkeypatch, mode, args,
+                               needs_yolo=False, codex_full_access=True)
+    client = argv
+    if mode != "off":
+        size = argv.index("sucoder-codex-remote") + 2
+        end = size + 1 + int(argv[size])
+        client, argv = argv[end:], argv[size + 1:end]
+    if "--sandbox" in args:
+        for command in (argv, client):
+            assert f'sandbox_mode="{args[-1]}"' in command
+            assert not any("danger-full-access" in arg or "never" in arg for arg in command)
+    else:
+        assert client[client.index("--sandbox") + 1] == "danger-full-access"
+        assert client[client.index("--ask-for-approval") + 1] == "never"
+        if mode != "off":
+            assert argv.count('sandbox_mode="danger-full-access"') == 1
+            assert argv.count('approval_policy="never"') == 1
+
+
+@pytest.mark.parametrize("native", ['approval_policy="on-request"', '[sandbox_workspace_write]\nnetwork_access=false'])
+def test_full_access_defers_to_saved_approval_and_network_choices(tmp_path, monkeypatch, native):
+    home = tmp_path / "account"
+    home.mkdir()
+    (home / "config.toml").write_text(native)
+    monkeypatch.setattr(project_cli, "_CODEX_SYSTEM_CONFIG", tmp_path / "system.toml")
+    launcher = AgentLauncher(codex_full_access=True, env={"CODEX_HOME": str(home)})
+    updated, args = project_cli._project_codex_policy(["codex"], launcher, tmp_path, None, None)
+    assert args == ["codex"] and updated.needs_yolo is False and not updated.codex_full_access
 
 
 @pytest.mark.parametrize(("where", "config"), [
@@ -164,6 +205,9 @@ def test_project_fallback_leaves_native_policies_alone(tmp_path, monkeypatch, wh
     updated, args = project_cli._project_codex_policy(["codex"], launcher, root, scope, None)
     assert args == ["codex"]
     assert updated.needs_yolo is False
+    launcher.codex_full_access = True
+    updated, args = project_cli._project_codex_policy(["codex"], launcher, root, scope, None)
+    assert args == ["codex"] and updated.needs_yolo is False and not updated.codex_full_access
     assert paths[where].read_text() == config
 
 
@@ -183,6 +227,9 @@ def test_project_does_not_lose_configured_codex_flags(tmp_path, options, default
     assert args == command
     assert updated.default_flags == default_flags
     assert updated.needs_yolo is False
+    launcher.codex_full_access = True
+    updated, args = project_cli._project_codex_policy(command, launcher, tmp_path, None, None)
+    assert args == command and updated.needs_yolo is False and not updated.codex_full_access
     if explicit_conflict:
         with pytest.raises(project_cli.MirrorError, match="cannot be combined"):
             project_cli._project_codex_policy(command, launcher, tmp_path, None, "workspace-write")
@@ -272,7 +319,7 @@ def test_project_server_gets_attention_hooks_from_operator_config(project_env, m
     raw = yaml.safe_load(cfg.read_text())
     raw.update(attention={"hooks": True}, agent_launcher={
         "command": ["codex"], "codex_remote_control": "server", "launch_mode": "exec",
-        "needs_yolo": False, "accepts_inline_prompt": False,
+        "needs_yolo": False, "codex_full_access": True, "accepts_inline_prompt": False,
     })
     cfg.write_text(yaml.safe_dump(raw))
     config = project_cli.load_config(cfg)
@@ -280,6 +327,8 @@ def test_project_server_gets_attention_hooks_from_operator_config(project_env, m
                "cwd": str(tmp_path), "digest": project_cli._config_digest(config),
                "name": "Example", "apply": False, "model": None, "command": None}
     monkeypatch.setenv("HOME", str(Path.home()))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+    monkeypatch.setattr(project_cli, "_CODEX_SYSTEM_CONFIG", tmp_path / "system.toml")
     monkeypatch.setattr(project_cli.sys, "argv", ["sucoder.project_cli", json.dumps(request)])
     monkeypatch.setattr(project_cli, "project_state_root", lambda _home: tmp_path / "project-state")
     monkeypatch.setattr(project_cli.MirrorManager, "_stage_codex_state_runner", lambda *_: "runner.py")
@@ -296,6 +345,7 @@ def test_project_server_gets_attention_hooks_from_operator_config(project_env, m
     size = argv.index("sucoder-codex-remote") + 2
     server = argv[size + 1:size + 1 + int(argv[size])]
     assert any(arg.startswith("hooks.Stop=") for arg in server)
+    assert 'sandbox_mode="danger-full-access"' in server and 'approval_policy="never"' in server
 
 
 def test_worker_preserves_operator_config_paths_and_restores_agent_home(project_env, monkeypatch, tmp_path):
@@ -351,9 +401,11 @@ def test_configless_apply_outside_git(tmp_path, monkeypatch):
     assert result.exit_code == 0, (result.output, result.exception)
 
 
-@pytest.mark.parametrize("run_pwd", [False, True], ids=["transcript", "sandboxed-pwd"])
-def test_private_project_remote_restart(project_env, run_pwd):
-    """Launch two real owned servers using the project sandbox default and an offline model."""
+@pytest.mark.parametrize(("run_pwd", "full_access"), [
+    (False, False), (True, False), (False, True),
+], ids=["transcript", "sandboxed-pwd", "full-access"])
+def test_private_project_remote_restart(project_env, run_pwd, full_access):
+    """Check a fresh project server and a successor with an offline model."""
     import shutil
     import pty
     import signal
@@ -399,6 +451,8 @@ os.execv({shutil.which('codex')!r}, ['codex', *args])
     binary.chmod(0o755)
     raw["agent_launcher"] = {"command": [str(binary)], "codex_remote_control": "server", "launch_mode": "exec",
                              "needs_yolo": False, "accepts_inline_prompt": False}
+    if full_access:
+        raw["agent_launcher"]["codex_full_access"] = True
     raw["log_dir"] = str(home / "logs")
     cfg.write_text(yaml.safe_dump(raw))
     account = home / ".codex"
@@ -424,7 +478,8 @@ cli.app()
     command = "/bin/pwd && printf %s writable > " + shlex.quote(str(probe))
     with FakeModel(reply_text="recorded", exec_on="PROJECT_PWD" if run_pwd else None, exec_cmd=command) as model:
         (account / "config.toml").write_text(
-            'approval_policy="never"\nmodel="test"\nmodel_provider="offline"\n'
+            ("" if full_access else 'approval_policy="never"\n') +
+            'model="test"\nmodel_provider="offline"\n'
             '[features]\nplugins=false\napps=false\nenable_request_compression=false\n'
             f'[model_providers.offline]\nname="offline"\nbase_url="http://127.0.0.1:{model.port}"\nwire_api="responses"\n')
         prior_identity = None
@@ -466,8 +521,12 @@ cli.app()
                             assert run == original_run
                             session = rpc.call("thread/resume", {"threadId": tid})
                             assert session["thread"]["id"] == tid and len(session["thread"]["turns"]) == 1
-                        assert session["sandbox"]["type"] == "workspaceWrite"
-                        assert str(mirrors / "tools") in session["sandbox"]["writableRoots"]
+                        if full_access:
+                            assert session["sandbox"]["type"] == "dangerFullAccess"
+                            assert session["approvalPolicy"] == "never"
+                        else:
+                            assert session["sandbox"]["type"] == "workspaceWrite"
+                            assert str(mirrors / "tools") in session["sandbox"]["writableRoots"]
                         before = model.count()
                         started = rpc.call("turn/start", {"threadId": tid, "input": [
                             {"type": "text", "text": "PROJECT_PWD " + attempt}]})

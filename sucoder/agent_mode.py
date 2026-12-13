@@ -26,6 +26,41 @@ _CODEX_VALUE_OPTIONS = {
     "--permission-profile", "-P",
 }
 _REMOTE_VALUE_OPTIONS = {"-c", "--config", "--enable", "--disable"}
+CODEX_POLICY_KEYS = {"sandbox_mode", "default_permissions", "permission_profile", "permissions"}
+
+
+def codex_policy_arg(args: Sequence[str], *, include_context: bool, include_approval: bool = False) -> bool:
+    """Recognize permission selectors without reinterpreting the launch command."""
+    options = {"--sandbox", "--permission-profile", "--full-auto", "--yolo",
+               "--dangerously-bypass-approvals-and-sandbox"}
+    short_options: tuple[str, ...] = ("-s", "-P")
+    keys = CODEX_POLICY_KEYS
+    if include_approval:
+        options.add("--ask-for-approval")
+        short_options += ("-a",)
+        keys = keys | {"approval_policy", "sandbox_workspace_write"}
+    if include_context:
+        options |= {"--profile", "--cd"}
+        short_options += ("-p", "-C")
+        keys = keys | {"profile"}
+    tokens = iter(args)
+    for token in tokens:
+        if token == "--":
+            break
+        name, equals, value = token.partition("=")
+        if name in options or token.startswith(short_options):
+            return True
+        if name == "--config" or name == "-c":
+            if not equals:
+                value = next(tokens, "")
+        elif token.startswith("-c"):
+            value = token[2:]
+        else:
+            continue
+        key = value.split("=", 1)[0].split(".", 1)[0].strip().strip("'\"")
+        if key in keys:
+            return True
+    return False
 
 
 def _first_positional(command: Sequence[str], start: int, options: set) -> Optional[int]:
@@ -41,6 +76,12 @@ def _first_positional(command: Sequence[str], start: int, options: set) -> Optio
         else:
             return index
     return None
+
+
+def codex_interactive(command: Sequence[str]) -> bool:
+    """Apply interactive preferences to bare terminals, resumes and owned services."""
+    index = _first_positional(command, 1, _CODEX_VALUE_OPTIONS)
+    return index is None or command[index] in ("resume", "fork", "remote-control")
 
 
 def codex_remote_command(command: Sequence[str]) -> Optional[List[str]]:
