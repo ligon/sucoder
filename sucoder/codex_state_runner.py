@@ -161,7 +161,8 @@ EXIT_MISPLACED = 71
 # The classified store set.  Required stores are required once seen; the
 # optional ones are recorded as absent until Codex creates them.
 REQUIRED_STORES = ("state_5.sqlite", "thread_history_1.sqlite")
-OPTIONAL_STORES = ("goals_1.sqlite", "queue_1.sqlite", "memories_1.sqlite", "logs_2.sqlite")
+OPTIONAL_STORES = ("goals_1.sqlite", "queue_1.sqlite", "memories_1.sqlite", "logs_2.sqlite",
+                   "turn_metadata_1.sqlite")
 ROLLOUT_NAME = re.compile(r"^rollout-.*-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$")
 CHUNK = 1 << 20
 

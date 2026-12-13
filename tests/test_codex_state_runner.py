@@ -37,6 +37,7 @@ import sys
 import threading
 import time
 import tty
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -395,7 +396,7 @@ def test_replication_and_a_requested_generation(home, python):
         assert _sha256(gen_dir / "manifest.json") == last["manifest_sha256"]
         manifest = json.loads((gen_dir / "manifest.json").read_text())
         assert sorted(os.listdir(gen_dir / "db")) == ["goals_1.sqlite", "queue_1.sqlite", "state_5.sqlite", "thread_history_1.sqlite"]
-        assert manifest["absent"] == ["logs_2.sqlite", "memories_1.sqlite"]
+        assert manifest["absent"] == ["logs_2.sqlite", "memories_1.sqlite", "turn_metadata_1.sqlite"]
         assert manifest["backup_method"] == "connection"
         assert (manifest["format"], manifest["class"], manifest["generation"], manifest["parent"]) == (1, "warm", last["name"], None)
         assert manifest["scope"] == home["scope"] and manifest["run"] == m.run_dir.name
@@ -736,9 +737,15 @@ def test_a_real_codex_turn_is_replicated_and_its_projection_offset_captured(home
         assert thread["relative_path"] == relative and (run_dir / "home" / "sessions" / thread["relative_path"]) == local
         assert thread["next_rollout_byte_offset"] <= thread["replica_bytes"] <= replica.stat().st_size
         assert thread["rollout_sha256_prefix"] == _sha256(replica, thread["replica_bytes"])
-        assert manifest["codex_version"] and manifest["class"] == "warm" and manifest["absent"] == []
-        assert sorted(manifest["databases"]) == ["goals_1.sqlite", "logs_2.sqlite", "memories_1.sqlite", "queue_1.sqlite",
-                                                 "state_5.sqlite", "thread_history_1.sqlite"]
+        assert manifest["codex_version"] and manifest["class"] == "warm"
+        expected = {"goals_1.sqlite", "logs_2.sqlite", "memories_1.sqlite", "queue_1.sqlite",
+                    "state_5.sqlite", "thread_history_1.sqlite"}
+        if (run_dir / "db" / "turn_metadata_1.sqlite").exists():
+            expected.add("turn_metadata_1.sqlite")
+            assert manifest["absent"] == []
+        else:
+            assert manifest["absent"] == ["turn_metadata_1.sqlite"]
+        assert set(manifest["databases"]) == expected
         assert not list(home["codex_home"].glob("*.sqlite")) and not list((home["codex_home"] / "sessions").rglob("*"))
 
         proc.stdin.close()
@@ -806,6 +813,11 @@ def test_restore_places_a_sealed_generation_in_another_allocation(home, tmp_path
         for n in (500, 1200, 300):
             a.cmd(f"turn {n}")
         a.wait_synced()
+        # Codex 0.177.1 can create this store after the initial checkpoint.
+        with closing(sqlite3.connect(a.run_dir / "db" / "turn_metadata_1.sqlite")) as metadata:
+            metadata.execute("create table turns (thread_id text)")
+            metadata.execute("insert into turns values (?)", (a.tid,))
+            metadata.commit()
         assert a.quit() == 0
     finally:
         a.close()
@@ -813,6 +825,8 @@ def test_restore_places_a_sealed_generation_in_another_allocation(home, tmp_path
     gen = status_a["last_generation"]
     assert gen["class"] == "sealed"
     manifest_a = _manifest(status_a)
+    assert "turn_metadata_1.sqlite" in manifest_a["databases"]
+    assert "turn_metadata_1.sqlite" not in manifest_a["absent"]
     source = a.replica.read_bytes()
     assert source == a.local_rollout.read_bytes() and len(source) == manifest_a["threads"][a.tid]["next_rollout_byte_offset"]
     selector = f"{a.run_dir.name}/{gen['name']}"
@@ -825,6 +839,9 @@ def test_restore_places_a_sealed_generation_in_another_allocation(home, tmp_path
         recorded = str(home["codex_home"] / "sessions" / a.relative)
         assert b.sees["threads"] == [{"id": a.tid, "rollout_path": recorded, "rollout_bytes": len(source)}]
         assert b.sees["projection"] == {a.tid: [len(source), 3]}
+        restored_metadata = b.run_dir / "db" / "turn_metadata_1.sqlite"
+        with closing(sqlite3.connect(restored_metadata.as_uri() + "?mode=ro", uri=True)) as metadata:
+            assert metadata.execute("select thread_id from turns").fetchall() == [(a.tid,)]
         assert b.sees["goals"] == [] and b.sees["queue"] == {}
         assert b.local_rollout.read_bytes() == source and oct(b.local_rollout.stat().st_mode & 0o777) == "0o600"
         assert oct(b.local_rollout.parent.stat().st_mode & 0o777) == "0o700"
@@ -861,7 +878,7 @@ def test_restore_places_a_sealed_generation_in_another_allocation(home, tmp_path
         assert (thread["next_rollout_byte_offset"], thread["next_rollout_ordinal"], thread["relative_path"]) == (after, 4, a.relative)
         assert thread["replica_bytes"] == after and thread["rollout_sha256_prefix"] == _sha256(b.replica, after)
         log = (b.run_dir / "runner.log").read_text()
-        assert f"restoring generation {selector} (sealed" in log and "placed 4 database(s)" in log
+        assert f"restoring generation {selector} (sealed" in log and "placed 5 database(s)" in log
         assert f"restores generation {selector} (sealed" in log and "pending work: none" in log
         assert "starts empty" not in log
         assert b.quit() == 0

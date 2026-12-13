@@ -319,8 +319,9 @@ def test_stdin_eof_stops_cleanly_and_quick_check_passes(root, workspace, model):
     assert set(DATABASES) <= names
     # WAL/SHM sidecars may remain after a clean stop; the backup API reads through them.
     verdicts = quick_check_all(stores)
-    assert set(verdicts) == set(DATABASES) and set(verdicts.values()) == {"ok"}, verdicts
-    assert set(backup_databases(stores, root / "backup").values()) == {"ok"}
+    expected = set(DATABASES) | (names & {"turn_metadata_1.sqlite"})
+    assert set(verdicts) == expected and set(verdicts.values()) == {"ok"}, verdicts
+    assert backup_databases(stores, root / "backup") == verdicts
     assert not any(p.name.endswith(("-wal", "-shm")) for p in (root / "backup").iterdir())
     assert not list(home.codex_home.glob("*.sqlite")), "no store in CODEX_HOME when sqlite_home is set"
 
