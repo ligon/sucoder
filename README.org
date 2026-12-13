@@ -327,6 +327,30 @@ Use =sucoder project NAME --sandbox danger-full-access= to explicitly opt out of
 Remove any competing sandbox flags from the configured launcher before passing =--sandbox=.
 If the project server is already running, omit =--sandbox= to attach or end the existing launch normally before requesting a different setting.
 
+To start interactive SuCoder Codex sessions with Full Access, add this setting under the existing =agent_launcher= in the launching account's =~/.sucoder/config.yaml=.
+
+#+begin_src yaml
+agent_launcher:
+  codex_full_access: true
+#+end_src
+
+This grants filesystem and network access as the agent account without Codex approval prompts.
+Use it only where that account and the launch environment provide the isolation you need.
+It selects =danger-full-access= and =never= for Codex only, including =--agent codex= and =--harness codex=.
+It leaves standalone Codex, other harnesses and batch dispatch unchanged.
+An explicit project =--sandbox= or a launcher permission or profile argument supersedes both settings.
+Projects also defer to saved permission settings in the system, account, project and private home, and to an untrusted project designation.
+Codex still enforces managed requirements.
+
+For =collaborate= and =agents-run=, set the preference on each host from which you launch.
+For example, a command issued on a laptop with =-T savio= carries the laptop's setting to the server and terminal on Savio.
+These mirror launches pass command-line options that take precedence over user config on the target.
+A mirror's own =codex_full_access= or =needs_yolo= overrides the global preference.
+At the same level =codex_full_access= takes priority for Codex.
+Set it to =false= to suppress automatic Full Access or omit it to keep the original launcher behavior.
+Reattaching keeps the existing server.
+If you change =/permissions= during a running turn, [[https://github.com/openai/codex/issues/45332#issuecomment-5666495070][the new permissions apply at the next turn]].
+
 For example, initialize an agent project without starting a model:
 
 #+begin_src sh

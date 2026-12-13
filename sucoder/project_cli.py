@@ -17,7 +17,8 @@ from pathlib import Path
 from typing import Any, Iterator, List, Optional, Sequence
 
 from . import child_python, claude_sessions
-from .agent_mode import codex_remote_command, config_override
+from .agent_mode import (CODEX_POLICY_KEYS, codex_interactive, codex_policy_arg,
+                         codex_remote_command, config_override)
 from . import codex_remote_client
 from .codex_state import RUN_ID, project_state_root, scope_id
 from .config import (AgentLauncher, AgentType, BranchPrefixes, Config, ConfigError,
@@ -36,7 +37,6 @@ else:
 
 
 CODEX_SANDBOX_MODES = ("read-only", "workspace-write", "danger-full-access")
-_CODEX_POLICY_KEYS = {"sandbox_mode", "default_permissions", "permission_profile", "permissions"}
 _CODEX_SYSTEM_CONFIG = Path("/etc/codex/config.toml")
 
 
@@ -117,36 +117,6 @@ def _attach_project(manager, launcher, binary, scope, cwd, env, *, sandbox=None)
     return subprocess.call(client, cwd=cwd, env=client_env)
 
 
-def _codex_policy_arg(args: Sequence[str], *, include_context: bool) -> bool:
-    """Recognize permission selectors without reinterpreting the launch command."""
-    options = {"--sandbox", "--permission-profile", "--full-auto", "--yolo",
-               "--dangerously-bypass-approvals-and-sandbox"}
-    short_options: tuple[str, ...] = ("-s", "-P")
-    keys = _CODEX_POLICY_KEYS
-    if include_context:
-        options |= {"--profile", "--cd"}
-        short_options += ("-p", "-C")
-        keys = keys | {"profile"}
-    tokens = iter(args)
-    for token in tokens:
-        if token == "--":
-            break
-        name, equals, value = token.partition("=")
-        if name in options or token.startswith(short_options):
-            return True
-        if name == "--config" or name == "-c":
-            if not equals:
-                value = next(tokens, "")
-        elif token.startswith("-c"):
-            value = token[2:]
-        else:
-            continue
-        key = value.split("=", 1)[0].split(".", 1)[0].strip().strip("'\"")
-        if key in keys:
-            return True
-    return False
-
-
 def _codex_native_policy(root: Path, scope: Optional[Path], launcher: AgentLauncher) -> bool:
     """Leave a configured or unreadable Codex permission layer to Codex."""
     home = (launcher.env or {}).get("CODEX_HOME", os.environ.get("CODEX_HOME"))
@@ -174,7 +144,9 @@ def _codex_native_policy(root: Path, scope: Optional[Path], launcher: AgentLaunc
             continue
         except (OSError, UnicodeError, tomllib.TOMLDecodeError):
             return True
-        if settings.keys() & (_CODEX_POLICY_KEYS | {"profile"}):
+        if settings.keys() & (CODEX_POLICY_KEYS | {"profile"}):
+            return True
+        if launcher.codex_full_access and settings.keys() & {"approval_policy", "sandbox_workspace_write"}:
             return True
         projects = settings.get("projects")
         if isinstance(projects, dict):
@@ -188,20 +160,26 @@ def _codex_native_policy(root: Path, scope: Optional[Path], launcher: AgentLaunc
 def _project_codex_policy(selected: Sequence[str], launcher: AgentLauncher, root: Path,
                           scope: Optional[Path], sandbox: Optional[str]) -> tuple[AgentLauncher, List[str]]:
     launch_args = [*selected[1:], *(part for flag in launcher.default_flags for part in shlex.split(flag))]
-    if _codex_policy_arg(launch_args, include_context=False):
+    if launcher.codex_full_access is not None and not codex_interactive([selected[0], *launch_args]):
+        launcher = replace(launcher, codex_full_access=None)
+    if codex_policy_arg(launch_args, include_context=False):
         if sandbox is not None:
             raise MirrorError("--sandbox cannot be combined with a sandbox or permission flag in agent_launcher.")
         # Do not emit a second selector from the legacy needs_yolo setting.
-        return replace(launcher, needs_yolo=False), list(selected)
+        return replace(launcher, needs_yolo=False, codex_full_access=None), list(selected)
     if sandbox is None:
-        # An unset needs_yolo must not pick the general launcher's unrestricted
-        # default. Preserve an explicit opt-in or a native permission choice.
-        launcher = replace(launcher, needs_yolo=bool(launcher.needs_yolo))
-        if (launcher.needs_yolo or _codex_policy_arg(launch_args, include_context=True)
+        # Do not inherit the ordinary mirror's implicit unrestricted mode.
+        # Preserve the legacy explicit opt-in only when no Codex choice is set.
+        full_access = launcher.codex_full_access
+        legacy = bool(launcher.needs_yolo) if full_access is None else False
+        launcher = replace(launcher, needs_yolo=legacy)
+        if (legacy or codex_policy_arg(launch_args, include_context=True, include_approval=bool(full_access))
                 or _codex_native_policy(root, scope, launcher)):
-            return launcher, list(selected)
+            return replace(launcher, codex_full_access=None), list(selected)
+        if full_access:
+            return replace(launcher, needs_yolo=True, codex_full_access=None), list(selected)
         sandbox = "workspace-write"
-    return replace(launcher, needs_yolo=False), [
+    return replace(launcher, needs_yolo=False, codex_full_access=None), [
         selected[0], "-c", config_override("sandbox_mode", sandbox), *selected[1:],
     ]
 

@@ -21,7 +21,7 @@ import yaml
 
 from .remote_bootstrap import INITIALIZE_MIRROR_SH, VERIFY_LAUNCH_MIRROR_SH
 from .agent_mode import (
-    SERVICE_LAUNCH_PROBE_SH, codex_remote_command, config_override,
+    SERVICE_LAUNCH_PROBE_SH, codex_interactive, codex_policy_arg, codex_remote_command, config_override,
     service_launch, service_marker,
 )
 from . import auth as auth_mod
@@ -174,6 +174,25 @@ def _parse_worktree_porcelain(output: str) -> List[Dict[str, str]]:
     if current:
         worktrees.append(current)
     return worktrees
+
+
+def _codex_launch_permissions(
+    command: Sequence[str], launcher: AgentLauncher, defaults: Optional[AgentLauncher],
+) -> AgentLauncher:
+    """Resolve the Codex-only choice before terminal and service handling split."""
+    full_access = launcher.codex_full_access
+    # A per-mirror needs_yolo (even false) takes priority over a global
+    # preference. Projects also resolve native settings before entering here.
+    if full_access is None and launcher.needs_yolo is None and defaults is not None:
+        full_access = defaults.codex_full_access
+    if full_access is None:
+        return launcher
+    args = [*command, *(part for flag in launcher.default_flags for part in shlex.split(flag))]
+    if not codex_interactive(args):
+        return launcher
+    if codex_policy_arg(args[1:], include_context=True, include_approval=True):
+        full_access = False
+    return replace(launcher, needs_yolo=full_access)
 
 
 @dataclass
@@ -3922,6 +3941,8 @@ class MirrorManager:
         # Store detected agent type so helpers (e.g., _file_read_hint) can
         # produce agent-appropriate output without threading args everywhere.
         self._detected_agent_type = _detect_agent_type(base_command)
+        if self._detected_agent_type == AgentType.CODEX:
+            launcher = _codex_launch_permissions(command, launcher, self.config.agent_launcher)
         remote_mode = codex_remote_control
         if remote_mode is None and self._detected_agent_type == AgentType.CODEX:
             remote_mode = launcher.codex_remote_control

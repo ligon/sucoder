@@ -85,6 +85,11 @@ system_prompt: /home/<your-username>/.sucoder/system_prompt.org
 # Per-mirror agent_launcher.codex_remote_control overrides this default.
 # agent_launcher:
 #   codex_remote_control: terminal  # terminal | server | "off" (quote "off" in YAML)
+#   codex_full_access: true  # Optional, only for interactive SuCoder Codex launches.
+# true grants filesystem and network access with no Codex approval prompts.
+# false suppresses automatic Full Access. Omit to keep existing defaults.
+# Set on the launching host. Mirror settings and explicit permission flags win.
+# A project also respects --sandbox and existing native permission settings.
 # terminal: normal TUI and remote clients share a launch-owned server.
 # server: run only the server; use a remote client to open a chat.
 # Requires a Codex build with `app-server --remote-control` and ChatGPT login
