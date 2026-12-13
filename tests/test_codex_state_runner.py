@@ -1830,6 +1830,36 @@ def test_holders_of_reads_the_links_and_stats_nothing(runner, tmp_path, monkeypa
     assert runner.holders_of(str(db_dir)) == []
 
 
+def test_final_keeps_replication_alive_for_a_warm_capture(runner, tmp_path, monkeypatch):
+    """Codex can exit after a warm capture sees new bytes but before the
+    replicator's next pass. Both that capture and the sealed one must publish."""
+    h = InProcess(runner, tmp_path, timeout=3.0)
+    waiting = threading.Event()
+    snapshot = h.replicator.snapshot
+
+    def observe():
+        replicas = snapshot()
+        if not replicas:
+            waiting.set()
+            # Release the first pass when the warm worker polls during
+            # shutdown. A prematurely stopped loop exits without copying.
+            if h.cp.stop_event.is_set() and h.replicator.thread.ident is None:
+                h.replicator.start()
+        return replicas
+
+    monkeypatch.setattr(h.replicator, "snapshot", observe)
+    worker = h.cp.begin("initial", "warm")
+    assert worker is not None and waiting.wait(2.0)
+    assert h.cp.final("sealed") is None
+    worker.join(2.0)
+    h.replicator.thread.join(2.0)
+    assert not worker.is_alive() and not h.replicator.thread.is_alive()
+    assert h.replicator.stop_event.is_set()
+    assert h.replica.read_bytes() == h.local_rollout.read_bytes()
+    assert len(list(h.generations.iterdir())) == 2
+    assert h.cp.last_generation["class"] == "sealed"
+
+
 def test_final_shares_one_shutdown_deadline_with_a_capture_in_flight(runner, tmp_path):
     """Finding 9: one budget of --checkpoint-timeout for the exit.  A capture in
     flight that overruns it skips the final capture within that budget; one

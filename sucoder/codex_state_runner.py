@@ -3202,7 +3202,9 @@ class Checkpointer(object):
         self.stop_event.set()
         if self.thread.is_alive():
             self.thread.join(2.0)
-        self.replicator.stop()
+        # A warm capture may still need the next replication pass to reach
+        # its watermark. Keep the loop alive until that capture drains or
+        # the shutdown budget expires, then leave the last pass to final.
         deadline = time.monotonic() + self.timeout
         while True:
             with self.inflight_lock:
@@ -3210,6 +3212,7 @@ class Checkpointer(object):
             if flight is None or overdue(deadline):
                 break
             time.sleep(0.1)
+        self.replicator.stop()
         if flight is not None:
             log("final %s capture skipped: capture %s is still in flight; last durable generation: %s%s" % (
                 cls, flight["generation"], self.describe_last(), self.describe_unsynced()))
