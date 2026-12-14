@@ -41,6 +41,11 @@ class ObservationGroup(TyperGroup):
         # ``attention --tmux`` runs from a tmux status line every few seconds
         # and reads only its cache file: no configuration, no startup checks.
         ctx.meta["attention_tmux"] = route[:1] == ["attention"] and "--tmux" in options
+        # Cached listings still need the configured session relay on both
+        # sides, but neither side launches an agent or collects records.
+        ctx.meta["attention_cached"] = "--cached" in options and (
+            route[:1] == ["attention"] or route[:2] == ["relay", "attention"]
+        )
         return remaining
 
 

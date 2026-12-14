@@ -1892,9 +1892,9 @@ def main(
         except ConfigError as exc:
             typer.echo(f"Configuration error: {exc}", err=True)
             raise typer.Exit(code=2) from exc
-    elif ctx.invoked_subcommand == "project":
-        # A project can start before its first source checkout or harness
-        # exists. Defer harness selection until an actual launch.
+    elif ctx.invoked_subcommand == "project" or ctx.meta.get("attention_cached"):
+        # Projects and cache readers can start without a checkout or harness.
+        # Defer harness selection until an actual launch.
         loaded_config = Config(human_user=pwd.getpwuid(os.getuid()).pw_name,
                                mirror_root=Path("/var/tmp/coder-mirrors"))
         is_default_config = True
@@ -1906,6 +1906,12 @@ def main(
             typer.echo(f"Configuration error: {exc}", err=True)
             raise typer.Exit(code=2) from exc
         is_default_config = True
+
+    if ctx.meta.get("attention_cached"):
+        # Keep the relay decision and relay_main's own-config check. A cache
+        # reader needs neither mirror permissions nor launcher startup.
+        ctx.obj = {"config": loaded_config, "config_path": config_path}
+        return
 
     # Already the agent (a relay call, the coordinator): check access
     # directly.  `sudo -u <self>` needs a sudoers rule the agent account
@@ -5188,7 +5194,8 @@ def attention(
              "for sessions that start waiting. Uses warm connections only; never prompts.",
     ),
     cache: Optional[Path] = typer.Option(
-        None, "--cache", help="Cache file (default ~/.sucoder/attention.json).",
+        None, "--cache", help="Cache file (default ~/.sucoder/attention.json). Local --cached and "
+                              "--tmux reads also accept SUCODER_ATTENTION_CACHE.",
     ),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Increase console logging."),
 ) -> None:
@@ -5209,7 +5216,15 @@ def attention(
 
     if sum(bool(x) for x in (tmux_line, cached, watch)) > 1:
         raise typer.BadParameter("choose one of --tmux, --cached and --watch")
+    if ctx.meta.get("attention_cached") and not cached:
+        # An option value that looks like a flag must never skip startup for
+        # a collection. Use --cache=--cached for a file literally so named.
+        raise typer.BadParameter("use --cache=--cached for a file named --cached")
+    # A reader's override must never redirect a collection or a relay read.
     cache_path = cache or Path.home() / ".sucoder" / "attention.json"
+    override = os.environ.get("SUCODER_ATTENTION_CACHE")
+    if cache is None and override and (tmux_line or cached) and "relay_caller" not in (ctx.obj or {}):
+        cache_path = Path(override)
     if tmux_line:
         typer.echo(_attention_tmux_line(cache_path, render_tmux, statuses_from_cache))
         return
@@ -5261,6 +5276,9 @@ def _attention_print_cached(path: Path, *, json_output: bool) -> None:
 
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
+    except PermissionError as exc:
+        typer.echo(f"Cannot read attention cache at {path}: {exc.strerror}", err=True)
+        raise typer.Exit(code=EXIT_UNAVAILABLE) from exc
     except (OSError, ValueError):
         typer.echo(f"No attention cache at {path}; is `sucoder attention --watch` running?", err=True)
         raise typer.Exit(code=EXIT_UNAVAILABLE)
@@ -5475,13 +5493,26 @@ def _attention_local_live(config, logger) -> list:
 
 def _write_attention_cache(path: Path, payload) -> None:
     """Atomic replace, so the tmux status line never reads a torn file."""
+    import tempfile
+
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f".{path.name}.{os.getpid()}")
-        tmp.write_text(json.dumps(payload), encoding="utf-8")
-        os.replace(tmp, path)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        directory = path.parent.stat()
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                json.dump(payload, out)
+                out.flush()
+                # As for hook records, honor group sharing even under umask
+                # 077. Require group read/search, no access for others and
+                # the same group on the directory and file.
+                shared = directory.st_mode & 0o057 == 0o050 and os.fstat(fd).st_gid == directory.st_gid
+                os.fchmod(fd, 0o640 if shared else 0o600)
+            os.replace(tmp, path)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
     except OSError:
-        pass  # The cache is a convenience; the listing itself already printed.
+        pass  # A cache write failure must not prevent the listing.
 
 
 def _attention_tmux_line(path: Path, render_tmux, statuses_from_cache, *, stale_after: float = 300.0) -> str:
