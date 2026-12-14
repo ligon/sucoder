@@ -148,6 +148,11 @@ def _send(caller_uid, projects, request):
         sessions = []
     if len(candidates) + len(sessions) != 1:
         if candidates or sessions:
+            # Count at refusal. A later direct dry run sees only Codex, and
+            # a restart may already have changed the loaded conversations.
+            runs = len({candidate["run"] for candidate in candidates})
+            _log_outcome("send", "ambiguous",
+                         f"codex={len(candidates)} claude={len(sessions)} codex_runs={runs}", project=name)
             return {"state": "ambiguous"}
         return _absent(agent, project, name, bool(ignored))
     if request["dry_run"]:

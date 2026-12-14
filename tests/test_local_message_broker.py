@@ -115,6 +115,23 @@ def test_refuses_missing_or_ambiguous_session_and_never_retries_unknown(monkeypa
     assert len(attempts) == 1
 
 
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("runs, count", [
+    (["private-one", "private-one"], 1), (["private-one", "private-two"], 2),
+])
+def test_ambiguous_codex_send_only_logs_counts(monkeypatch, private_receipts, capsys, dry_run, runs, count):
+    candidates = [dict(CANDIDATE, run=run, thread="private-thread-%d" % i) for i, run in enumerate(runs)]
+    monkeypatch.setattr(local_messages, "_candidates", lambda *a: candidates)
+    monkeypatch.setattr(broker.claude_sessions, "live_sessions", lambda *a, **k: [])
+    monkeypatch.setattr(local_messages, "_deliver", lambda *a: pytest.fail("delivered"))
+    request = dict(REQUEST, dry_run=dry_run)
+    assert _round_trip(os.getuid(), request) == {"state": "ambiguous"}
+    assert not list(private_receipts.iterdir())
+    assert capsys.readouterr().err == (
+        f"sucoder-local-message: send ambiguous (codex=2 claude=0 codex_runs={count}) for local:{PROJECT}\n"
+    )
+
+
 def test_missing_or_unprotected_receipt_store_refuses_before_delivery(monkeypatch, private_receipts, tmp_path):
     monkeypatch.setattr(local_messages, "_candidates", lambda *a: [CANDIDATE])
     monkeypatch.setattr(local_messages, "_deliver", lambda *a: pytest.fail("unsafe receipt store"))

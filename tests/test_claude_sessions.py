@@ -305,10 +305,12 @@ def test_target_is_exactly_one_live_recorded_session(agent, sessions, capsys):
     assert exchange(dict(REQUEST, dry_run=True)) == {"state": "would_send"}
     record_for(agent, two)
     assert exchange(dict(REQUEST, dry_run=True)) == {"state": "ambiguous"}
+    assert f"send ambiguous (codex=0 claude=2 codex_runs=0) for local:{PROJECT}" in capsys.readouterr().err
     # A dead PID: the second session crashed without SessionEnd, its record and socket file stay.
     two.proc.kill()
     two.proc.wait()
     assert exchange(dict(REQUEST, dry_run=True)) == {"state": "would_send"}
+    assert "ambiguous" not in capsys.readouterr().err
     assert not any(line for line in sessions.lines(one) + sessions.lines(two)), "resolution wrote to an inbox"
 
 
@@ -806,12 +808,15 @@ def test_a_session_gone_before_the_write_is_absent_and_nothing_is_written(agent,
     assert exchange(REQUEST) == {"state": "absent"}
 
 
-def test_a_codex_conversation_beside_a_claude_session_is_ambiguous(agent, sessions, monkeypatch):
+def test_a_codex_conversation_beside_a_claude_session_is_ambiguous(agent, sessions, monkeypatch, capsys):
     session = sessions.start()
     record_for(agent, session)
     monkeypatch.setattr(local_messages, "_candidates", lambda *a: [{"run": "r", "thread": "t"}])
     monkeypatch.setattr(local_messages, "_deliver", lambda *a: pytest.fail("delivered to one of two"))
     assert exchange(REQUEST) == {"state": "ambiguous"}
+    assert capsys.readouterr().err == (
+        f"sucoder-local-message: send ambiguous (codex=1 claude=1 codex_runs=1) for local:{PROJECT}\n"
+    )
     assert not any(sessions.lines(session))
 
 
