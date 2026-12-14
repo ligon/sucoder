@@ -1892,9 +1892,9 @@ def main(
         except ConfigError as exc:
             typer.echo(f"Configuration error: {exc}", err=True)
             raise typer.Exit(code=2) from exc
-    elif ctx.invoked_subcommand == "project":
-        # A project can start before its first source checkout or harness
-        # exists. Defer harness selection until an actual launch.
+    elif ctx.invoked_subcommand == "project" or ctx.meta.get("attention_cached"):
+        # Projects and cache readers can start without a checkout or harness.
+        # Defer harness selection until an actual launch.
         loaded_config = Config(human_user=pwd.getpwuid(os.getuid()).pw_name,
                                mirror_root=Path("/var/tmp/coder-mirrors"))
         is_default_config = True
@@ -1906,6 +1906,12 @@ def main(
             typer.echo(f"Configuration error: {exc}", err=True)
             raise typer.Exit(code=2) from exc
         is_default_config = True
+
+    if ctx.meta.get("attention_cached"):
+        # Keep the relay decision and relay_main's own-config check. A cache
+        # reader needs neither mirror permissions nor launcher startup.
+        ctx.obj = {"config": loaded_config, "config_path": config_path}
+        return
 
     # Already the agent (a relay call, the coordinator): check access
     # directly.  `sudo -u <self>` needs a sudoers rule the agent account
@@ -5179,6 +5185,9 @@ def attention(
         False, "--cached",
         help="List from the cache that --watch keeps instead of collecting; never connects.",
     ),
+    show_all: bool = typer.Option(
+        False, "--all", help="Also show older ended sessions in the table (default cutoff: 48 hours).",
+    ),
     local_only: bool = typer.Option(
         False, "--local-only", help="Read only this host's records; skip the clusters.",
     ),
@@ -5188,7 +5197,8 @@ def attention(
              "for sessions that start waiting. Uses warm connections only; never prompts.",
     ),
     cache: Optional[Path] = typer.Option(
-        None, "--cache", help="Cache file (default ~/.sucoder/attention.json).",
+        None, "--cache", help="Cache file (default ~/.sucoder/attention.json). Local --cached and "
+                              "--tmux reads also accept SUCODER_ATTENTION_CACHE.",
     ),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Increase console logging."),
 ) -> None:
@@ -5205,11 +5215,19 @@ def attention(
     """
     import time as _time
 
-    from .attention import cache_payload, render_table, render_tmux, statuses_from_cache
+    from .attention import cache_payload, render_json, render_table, render_tmux, statuses_from_cache
 
     if sum(bool(x) for x in (tmux_line, cached, watch)) > 1:
         raise typer.BadParameter("choose one of --tmux, --cached and --watch")
+    if ctx.meta.get("attention_cached") and not cached:
+        # An option value that looks like a flag must never skip startup for
+        # a collection. Use --cache=--cached for a file literally so named.
+        raise typer.BadParameter("use --cache=--cached for a file named --cached")
+    # A reader's override must never redirect a collection or a relay read.
     cache_path = cache or Path.home() / ".sucoder" / "attention.json"
+    override = os.environ.get("SUCODER_ATTENTION_CACHE")
+    if cache is None and override and (tmux_line or cached) and "relay_caller" not in (ctx.obj or {}):
+        cache_path = Path(override)
     if tmux_line:
         typer.echo(_attention_tmux_line(cache_path, render_tmux, statuses_from_cache))
         return
@@ -5224,10 +5242,14 @@ def attention(
             raise typer.Exit(code=2)
         _delegate_to_session_relay(config, "attention", [
             *(["--json"] if json_output else []), *(["--cached"] if cached else []),
+            *(["--all"] if show_all else []),
             *(["--verbose"] if verbose else []),
         ])
+    # --all changes the table only. JSON always includes every session and
+    # marks stale ended rows according to the configured display cutoff.
+    hours = 0 if show_all and not json_output else config.attention.ended_ttl_hours
     if cached:
-        _attention_print_cached(cache_path, json_output=json_output)
+        _attention_print_cached(cache_path, json_output=json_output, ended_ttl_hours=hours)
         return
     logger = setup_logger("sucoder.attention", config.log_dir, verbose)
     debug_ssh = _get_debug_ssh(ctx)
@@ -5241,26 +5263,29 @@ def attention(
         payload = cache_payload(statuses, errors=errors, now=now, inventory=inventory or None)
         _write_attention_cache(cache_path, payload)
         if json_output:
-            typer.echo(json.dumps(payload, indent=2))
+            typer.echo(render_json(payload, now, ended_ttl_hours=hours, indent=2))
         else:
-            typer.echo(render_table(statuses, now))
+            typer.echo(render_table(statuses, now, ended_ttl_hours=hours))
         for line in errors:
             typer.echo(f"! {line}", err=True)
         if errors:
             raise typer.Exit(code=EXIT_UNAVAILABLE)
         return
     _attention_watch(config, watch, cache_path, local_only=local_only, logger=logger,
-                     debug_ssh=debug_ssh, json_output=json_output)
+                     debug_ssh=debug_ssh, json_output=json_output, ended_ttl_hours=hours)
 
 
-def _attention_print_cached(path: Path, *, json_output: bool) -> None:
+def _attention_print_cached(path: Path, *, json_output: bool, ended_ttl_hours: int) -> None:
     """The watcher's last collection, as collected; says how old it is."""
     import time as _time
 
-    from .attention import format_age, render_table, statuses_from_cache
+    from .attention import format_age, render_json, render_table, statuses_from_cache
 
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
+    except PermissionError as exc:
+        typer.echo(f"Cannot read attention cache at {path}: {exc.strerror}", err=True)
+        raise typer.Exit(code=EXIT_UNAVAILABLE) from exc
     except (OSError, ValueError):
         typer.echo(f"No attention cache at {path}; is `sucoder attention --watch` running?", err=True)
         raise typer.Exit(code=EXIT_UNAVAILABLE)
@@ -5268,10 +5293,10 @@ def _attention_print_cached(path: Path, *, json_output: bool) -> None:
     collected = payload.get("collected_at")
     age = now - collected if isinstance(collected, (int, float)) else None
     if json_output:
-        typer.echo(json.dumps(payload, indent=2))
+        typer.echo(render_json(payload, now, ended_ttl_hours=ended_ttl_hours, indent=2))
     else:
         typer.echo(f"(cached {format_age(age)} ago)")
-        typer.echo(render_table(statuses_from_cache(payload), now))
+        typer.echo(render_table(statuses_from_cache(payload), now, ended_ttl_hours=ended_ttl_hours))
         for line in payload.get("errors") or []:
             typer.echo(f"! {line}", err=True)
 
@@ -5475,13 +5500,26 @@ def _attention_local_live(config, logger) -> list:
 
 def _write_attention_cache(path: Path, payload) -> None:
     """Atomic replace, so the tmux status line never reads a torn file."""
+    import tempfile
+
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f".{path.name}.{os.getpid()}")
-        tmp.write_text(json.dumps(payload), encoding="utf-8")
-        os.replace(tmp, path)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        directory = path.parent.stat()
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                json.dump(payload, out)
+                out.flush()
+                # As for hook records, honor group sharing even under umask
+                # 077. Require group read/search, no access for others and
+                # the same group on the directory and file.
+                shared = directory.st_mode & 0o057 == 0o050 and os.fstat(fd).st_gid == directory.st_gid
+                os.fchmod(fd, 0o640 if shared else 0o600)
+            os.replace(tmp, path)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
     except OSError:
-        pass  # The cache is a convenience; the listing itself already printed.
+        pass  # A cache write failure must not prevent the listing.
 
 
 def _attention_tmux_line(path: Path, render_tmux, statuses_from_cache, *, stale_after: float = 300.0) -> str:
@@ -5523,7 +5561,7 @@ def _attention_notify(command: List[str], status, now: float, logger) -> None:
 
 
 def _attention_watch(config, interval: int, cache_path: Path, *, local_only: bool, logger,
-                     debug_ssh: bool, json_output: bool) -> None:
+                     debug_ssh: bool, json_output: bool, ended_ttl_hours: int) -> None:
     """Collect, cache, notify, redraw; until interrupted.
 
     The first pass sets the baseline: requests already waiting when the
@@ -5532,7 +5570,7 @@ def _attention_watch(config, interval: int, cache_path: Path, *, local_only: boo
     """
     import time as _time
 
-    from .attention import cache_payload, due_notifications, render_table, waiting_requests
+    from .attention import cache_payload, due_notifications, render_json, render_table, waiting_requests
 
     settings = config.attention
     notified = None
@@ -5553,11 +5591,11 @@ def _attention_watch(config, interval: int, cache_path: Path, *, local_only: boo
                                                 after_seconds=settings.notify_after_minutes * 60):
                     _attention_notify(settings.notify_command, status, now, logger)
             if json_output:
-                typer.echo(json.dumps(payload))
+                typer.echo(render_json(payload, now, ended_ttl_hours=ended_ttl_hours))
             else:
                 stamp = _time.strftime("%H:%M:%S", _time.localtime(now))
                 typer.echo("\033[H\033[2J" + f"sucoder attention  {stamp}  (every {interval}s)\n")
-                typer.echo(render_table(statuses, now))
+                typer.echo(render_table(statuses, now, ended_ttl_hours=ended_ttl_hours))
                 for line in errors:
                     typer.echo(f"! {line}")
             _time.sleep(interval)
@@ -6318,11 +6356,12 @@ def relay_attention(
     ctx: typer.Context,
     json_output: bool = typer.Option(False, "--json"),
     cached: bool = typer.Option(False, "--cached"),
+    show_all: bool = typer.Option(False, "--all"),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
     """``sucoder attention`` for the relay's caller: a one-shot collection or
     the cache, never --watch and never a caller-chosen file."""
-    attention(ctx, json_output=json_output, tmux_line=False, cached=cached, local_only=False,
+    attention(ctx, json_output=json_output, tmux_line=False, cached=cached, show_all=show_all, local_only=False,
               watch=0, cache=None, verbose=verbose)
 
 

@@ -50,6 +50,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
+from .config import AttentionConfig
+
 RECORD_DIR = ".sucoder/attention"  # relative to the agent's $HOME
 RECORD_SUFFIX = ".rec"
 RECORD_HEADER = "sucoder-attention-v1"
@@ -441,10 +443,32 @@ def _one_line(text: Optional[str], width: int) -> str:
     return flat if len(flat) <= width else flat[: width - 3] + "..."
 
 
-def render_table(statuses: Sequence[Status], now: float) -> str:
-    statuses = [s for s in statuses if s.shown]
-    if not statuses:
+def _stale_end(at: object, now: float, hours: int) -> bool:
+    """Age from the last known event. An undated record stays visible."""
+    return (hours > 0 and isinstance(at, (int, float)) and not isinstance(at, bool)
+            and now - at > hours * 3600)
+
+
+def render_json(payload: dict, now: float, *, ended_ttl_hours: int, indent: Optional[int] = None) -> str:
+    """Annotate ended rows at read time, retaining the original capture and any unknown fields."""
+    sessions = []
+    for row in payload.get("sessions") or []:
+        if isinstance(row, dict) and row.get("state") == "ended":
+            row = dict(row, stale=_stale_end(row.get("at"), now, ended_ttl_hours))
+        sessions.append(row)
+    return json.dumps(dict(payload, sessions=sessions), indent=indent)
+
+
+def render_table(statuses: Sequence[Status], now: float, *,
+                 ended_ttl_hours: int = AttentionConfig.ended_ttl_hours) -> str:
+    shown = [s for s in statuses if s.shown]
+    if not shown:
         return "No attention records. Sessions report once launched with attention.hooks enabled."
+    statuses = [s for s in shown if s.state != "ended" or not _stale_end(s.at, now, ended_ttl_hours)]
+    hidden = len(shown) - len(statuses)
+    notice = f"{hidden} ended session{'s' if hidden != 1 else ''} hidden (use --all to show)"
+    if not statuses:
+        return notice
     rows = [("STATE", "AGE", "MIRROR", "TARGET", "HOST", "DETAIL")]
     for s in sort_statuses(statuses, now):
         detail = _one_line(s.message, 60) if s.state in ("waiting", "untracked") else ""
@@ -456,6 +480,8 @@ def render_table(statuses: Sequence[Status], now: float) -> str:
     lines = []
     for r in rows:
         lines.append("  ".join(c.ljust(w) for c, w in zip(r[:-1], widths)) + "  " + r[-1])
+    if hidden:
+        lines.append(notice)
     return "\n".join(line.rstrip() for line in lines)
 
 

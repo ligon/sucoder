@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -166,6 +168,24 @@ def test_the_newest_record_wins_for_a_key_seen_twice():
     assert [(s.key, s.state) for s in merged] == [("A--t", "waiting")]
 
 
+def test_ended_cutoff_uses_event_time_and_only_hides_shown_ended_rows():
+    now = 1_000_000
+    cutoff = now - 48 * 3600
+    rows = [_status("Old--t", "ended", cutoff - 1), _status("Exact--t", "ended", cutoff),
+            _status("Recent--t", "ended", cutoff + 1), _status("Undated--t", "ended", None),
+            _status("Live--t", "working", 1), _status("Hidden--t", "ended", 1)]
+    rows[-1].shown = False
+    line = att.render_tmux(rows, now)
+    table = att.render_table(rows, now)
+    assert "Old" not in table and "Hidden" not in table and "1 ended session hidden" in table
+    assert all(name in table for name in ("Exact", "Recent", "Undated", "Live", "--all"))
+    full = att.render_table(rows, now, ended_ttl_hours=0)
+    assert "Old" in full and "Hidden" not in full and "--all" not in full
+    assert att.render_tmux(rows, now) == line == "run 1"
+    assert not att.waiting_requests(rows)
+    assert att.render_table(rows[:1], now) == "1 ended session hidden (use --all to show)"
+
+
 def _waiting(key, at, kind="permission"):
     status = _status(key, "waiting", at)
     status.kind = kind
@@ -233,6 +253,15 @@ def test_attention_config_parses_the_push_filter():
     parsed = _parse_attention({"notify_kinds": ["permission", "question"], "notify_after_minutes": 2.5})
     assert parsed.notify_kinds == ["permission", "question"] and parsed.notify_after_minutes == 2.5
     assert _parse_attention({"notify_kinds": "permission"}).notify_kinds == ["permission"]
+
+
+def test_ended_cutoff_config_uses_whole_hours_and_zero_disables_it():
+    assert _parse_attention(None).ended_ttl_hours == _parse_attention({}).ended_ttl_hours == 48
+    for hours in (0, 12, 72):
+        assert _parse_attention({"ended_ttl_hours": hours}).ended_ttl_hours == hours
+    for bad in (-1, True, 0.5, "12", None):
+        with pytest.raises(ConfigError, match="ended_ttl_hours"):
+            _parse_attention({"ended_ttl_hours": bad})
 
 
 def test_attention_config_parses_and_splits_a_command_string():
@@ -353,9 +382,165 @@ def test_cached_lists_without_collecting(tmp_path, monkeypatch):
     assert result.exit_code == 0 and "(cached" in result.output and "[permission]" in result.output
 
 
+@pytest.mark.parametrize("agents", [[], ["codex"], ["codex", "claude"]])
+def test_cached_needs_no_agent_config_or_repository(tmp_path, agents):
+    home, commands = tmp_path / "reader", tmp_path / "bin"
+    home.mkdir()
+    commands.mkdir()
+    for agent in agents:
+        stub = commands / agent
+        stub.write_text("#!/bin/sh\nexit 99\n")
+        stub.chmod(0o700)
+    cache = tmp_path / "shared.json"
+    payload = att.cache_payload([_waiting("Proj--savio", 10)], errors=[], now=100)
+    cache.write_text(json.dumps(payload))
+    before = cache.stat()
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", "from sucoder.cli import app; app()", "attention",
+         "--cached", "--cache", str(cache), "--json"],
+        cwd=home, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
+        env={"HOME": str(home), "USER": "reader", "PATH": str(commands),
+             "PYTHONPATH": str(Path(cli.__file__).resolve().parents[1])},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(result.stdout) == payload
+    assert not (home / ".sucoder").exists()
+    assert cache.stat().st_ino == before.st_ino and cache.stat().st_mtime_ns == before.st_mtime_ns
+
+
+def test_local_cache_choices_do_not_start_up_or_choose_a_write_target(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    default = tmp_path / ".sucoder" / "attention.json"
+    default.parent.mkdir()
+    shared = tmp_path / "shared.json"
+    for path, name in [(default, "Mine"), (shared, "Other")]:
+        path.write_text(json.dumps(att.cache_payload([_waiting(name + "--local", 1)], errors=[], now=2)))
+    monkeypatch.setattr(cli, "run_startup_checks", lambda *a, **k: pytest.fail("startup"))
+    monkeypatch.setattr(cli, "_collect_attention", lambda *a, **k: pytest.fail("collected"))
+    args = ["-c", str(_cli_config(tmp_path)), "attention"]
+    runner = CliRunner()
+    monkeypatch.delenv("SUCODER_ATTENTION_CACHE", raising=False)
+    assert "Mine" in runner.invoke(cli.app, [*args, "--cached"]).output
+    monkeypatch.setenv("SUCODER_ATTENTION_CACHE", str(shared))
+    for mode in ("--cached", "--tmux"):
+        result = runner.invoke(cli.app, [*args, mode])
+        assert result.exit_code == 0 and "Other" in result.output
+        chosen = runner.invoke(cli.app, [*args, mode, "--cache", str(default)])
+        assert chosen.exit_code == 0 and "Mine" in chosen.output
+    missing = runner.invoke(cli.app, ["-c", str(tmp_path / "missing"), "attention", "--cached"])
+    assert missing.exit_code == 2 and "Configuration" in missing.output
+    monkeypatch.setattr(cli, "run_startup_checks", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "_collect_attention", lambda *a, **k: ([], []))
+    assert runner.invoke(cli.app, [*args, "--local-only"]).exit_code == 0
+    assert json.loads(default.read_text())["sessions"] == []
+    assert json.loads(shared.read_text())["sessions"][0]["mirror"] == "Other"
+
+
+@pytest.mark.parametrize("mode, expected", [
+    (0o700, 0o600), (0o710, 0o600), (0o755, 0o600),
+    (0o750, 0o640), (0o770, 0o640), (0o2750, 0o640),
+])
+def test_cache_replacements_follow_directory_sharing(tmp_path, mode, expected):
+    directory = tmp_path / "cache"
+    directory.mkdir()
+    directory.chmod(mode)
+    cache = directory / "attention.json"
+    for mask in (0o077, 0o007, 0o022):
+        previous = os.umask(mask)
+        try:
+            cli._write_attention_cache(cache, {"pass": mask})
+        finally:
+            os.umask(previous)
+        assert json.loads(cache.read_text()) == {"pass": mask}
+        assert cache.stat().st_mode & 0o777 == expected
+        assert cache.stat().st_gid == directory.stat().st_gid
+        assert directory.stat().st_mode & 0o7777 == mode
+        assert list(directory.iterdir()) == [cache]
+
+
+def test_cache_keeps_the_previous_pass_if_replacement_fails(tmp_path, monkeypatch):
+    cache = tmp_path / "attention.json"
+    cache.write_text("previous")
+
+    def fail(source, destination):
+        assert cache.read_text() == "previous"
+        assert json.loads(Path(source).read_text()) == {"pass": 2}
+        raise OSError("cannot publish")
+
+    monkeypatch.setattr(os, "replace", fail)
+    cli._write_attention_cache(cache, {"pass": 2})
+    assert cache.read_text() == "previous" and list(tmp_path.iterdir()) == [cache]
+
+
+def test_unreadable_shared_cache_reports_the_permission_problem(tmp_path, monkeypatch):
+    cache = tmp_path / "private.json"
+    read = Path.read_text
+
+    def restricted(path, *args, **kwargs):
+        if path == cache:
+            raise PermissionError(13, "Permission denied")
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", restricted)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    result = CliRunner().invoke(cli.app, ["attention", "--cached", "--cache", str(cache)])
+    assert result.exit_code == cli.EXIT_UNAVAILABLE
+    assert "Permission denied" in result.output and str(cache) in result.output
+
+
+def test_a_flag_as_a_filename_cannot_bypass_collection_startup(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "_collect_attention", lambda *a, **k: pytest.fail("collected"))
+    args = ["-c", str(_cli_config(tmp_path)), "attention", "--cache", "--cached"]
+    assert CliRunner().invoke(cli.app, args).exit_code == 2
+
+
 def test_choosing_two_modes_is_refused(tmp_path):
     result = CliRunner().invoke(cli.app, ["attention", "--tmux", "--cached"])
     assert result.exit_code == 2
+
+
+@pytest.mark.parametrize("mode", [[], ["--cached"], ["--watch", "30"]], ids=["fresh", "cache", "watch"])
+def test_ended_history_is_a_display_choice(tmp_path, monkeypatch, mode):
+    now = 1_000_000
+    rows = [_status("Old--t", "ended", now - 3601), _status("Exact--t", "ended", now - 3600),
+            _status("Recent--t", "ended", now - 3599), _status("Current--t", "idle", 1)]
+    cache = tmp_path / "attention.json"
+    captured = att.cache_payload(rows, errors=[], now=now - 60, inventory={"capture_id": "keep"})
+    captured["sessions"][0]["future_field"] = "kept"
+    original = json.dumps(captured)
+    cache.write_text(original)
+    config = _cli_config(tmp_path)
+    with config.open("a") as out:
+        out.write("  ended_ttl_hours: 1\n")
+    monkeypatch.setattr(cli, "run_startup_checks", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "_collect_attention", lambda *a, **k: (rows, []))
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    def stop(interval):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(time, "sleep", stop)
+    args = ["-c", str(config), "attention", "--local-only", "--cache", str(cache), *mode]
+
+    def listing(*flags):
+        result = CliRunner().invoke(cli.app, [*args, *flags])
+        assert result.exit_code == 0, (result.output, result.exception)
+        return result.output
+
+    visible = listing()
+    assert "Old" not in visible and "1 ended session hidden" in visible
+    assert all(name in visible for name in ("Exact", "Recent", "Current"))
+    assert "Old" in listing("--all")
+    payload = json.loads(listing("--json"))
+    assert json.loads(listing("--json", "--all")) == payload
+    assert [row["mirror"] for row in payload["sessions"]] == ["Old", "Exact", "Recent", "Current"]
+    assert [row.get("stale", False) for row in payload["sessions"]] == [True, False, False, False]
+    if "--cached" in mode:
+        assert cache.read_text() == original
+        assert payload["sessions"][0]["future_field"] == "kept"
+        assert payload["inventory"] == captured["inventory"] and payload["collected_at"] == now - 60
+    else:
+        assert json.loads(cache.read_text()) == att.cache_payload(rows, errors=[], now=now)
 
 
 # -- through the session relay ---------------------------------------------
@@ -391,6 +576,34 @@ def test_the_agent_account_reads_through_the_relay(tmp_path, monkeypatch, flags,
     assert calls == [["sudo", "-n", "-u", "somebody-else", "-l", *argv], ["sudo", "-n", "-u", "somebody-else", *argv]]
 
 
+def test_cached_respects_the_relay_and_its_own_cache(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "run_startup_checks", lambda *a, **k: pytest.fail("startup"))
+    shared = tmp_path / "shared.json"
+    shared.write_text(json.dumps(att.cache_payload([_waiting("Reader--local", 1)], errors=[])))
+    monkeypatch.setenv("SUCODER_ATTENTION_CACHE", str(shared))
+    args = ["--config", str(_relay_config(tmp_path)), "attention", "--cached"]
+    runner = CliRunner()
+    calls = _sudo(monkeypatch)
+    assert runner.invoke(cli.app, [*args, "--cache", str(shared)]).exit_code == 2
+    assert "Reader" in runner.invoke(cli.app, [*args, "--local-only"]).output
+    assert not calls
+    assert runner.invoke(cli.app, args).exit_code == 0
+    assert calls[-1][-3:] == ["relay", "attention", "--cached"] and str(shared) not in calls[-1]
+
+    # Even a preserved environment variable cannot choose the relay's file.
+    from sucoder import tunnel
+    monkeypatch.setattr(tunnel, "_NONINTERACTIVE", False)
+    monkeypatch.setenv("HOME", cli.pwd.getpwuid(os.geteuid()).pw_dir)
+    monkeypatch.setattr(cli, "_default_config_path", lambda: tmp_path / "config.yaml")
+    _cli_config(tmp_path)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    own = tmp_path / ".sucoder" / "attention.json"
+    own.parent.mkdir()
+    own.write_text(json.dumps(att.cache_payload([_waiting("Owner--local", 1)], errors=[])))
+    result = runner.invoke(cli.app, ["relay", "attention", "--cached"])
+    assert result.exit_code == 0 and "Owner" in result.output and "Reader" not in result.output
+
+
 @pytest.mark.parametrize("flags", [["--watch", "30"], ["--cache", "/tmp/x.json"]])
 def test_watch_and_a_chosen_cache_are_not_relayed(tmp_path, monkeypatch, flags):
     monkeypatch.setattr(cli, "run_startup_checks", lambda *a, **k: None)
@@ -406,6 +619,26 @@ def test_local_only_reads_this_accounts_records_without_the_relay(tmp_path, monk
     result = CliRunner().invoke(cli.app, ["--config", str(_relay_config(tmp_path)), "attention",
                                           "--local-only", "--cache", str(tmp_path / "c.json")])
     assert result.exit_code == 0 and calls == [] and "No attention records" in result.output
+
+
+def test_all_ended_rows_through_the_relay(tmp_path, monkeypatch):
+    from sucoder import tunnel
+    monkeypatch.setattr(tunnel, "_NONINTERACTIVE", False)
+    calls = _sudo(monkeypatch)
+    args = ["--config", str(_relay_config(tmp_path)), "attention", "--cached", "--all"]
+    assert CliRunner().invoke(cli.app, args).exit_code == 0
+    assert calls[-1][-4:] == ["relay", "attention", "--cached", "--all"]
+
+    monkeypatch.setenv("HOME", cli.pwd.getpwuid(os.geteuid()).pw_dir)
+    config = _cli_config(tmp_path)
+    monkeypatch.setattr(cli, "_default_config_path", lambda: config)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    cache = tmp_path / ".sucoder" / "attention.json"
+    cache.parent.mkdir()
+    cache.write_text(json.dumps(att.cache_payload([_status("Old--t", "ended", 1)], errors=[])))
+    relayed = ["relay", "attention", "--cached"]
+    assert "Old" not in CliRunner().invoke(cli.app, relayed).output
+    assert "Old" in CliRunner().invoke(cli.app, [*relayed, "--all"]).output
 
 
 def test_the_relay_side_runs_one_collection_and_never_watches(tmp_path, monkeypatch):

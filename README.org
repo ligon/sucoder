@@ -1245,10 +1245,17 @@ harnesses are not covered.
 #+begin_src sh
 sucoder attention               # list: waiting first, longest-waiting first
 sucoder attention --cached      # the watcher's last pass; never connects
+sucoder attention --cached --all # include older ended sessions
 sucoder attention --local-only  # this host's agent account only
 sucoder attention --watch 30    # dashboard; refreshes the cache, notifies
 sucoder attention --tmux        # one line from the cache, for status-right
 #+end_src
+
+By default the table hides ended sessions whose last event was more than 48 hours ago.
+Use =--all= to include them, or set =attention.ended_ttl_hours= to a whole number of hours (=0= keeps every age visible).
+This applies to one-shot, cached and watch tables.
+=--json= keeps the full history and marks older ended rows with =stale: true= at reading time.
+No records are deleted.
 
 A session with no record (launched before =attention.hooks= was on, or
 by a harness without hooks) is still listed, as =untracked=: running,
@@ -1270,6 +1277,13 @@ configuration:
 set -g status-interval 10
 set -g status-right '#(sucoder attention --tmux)'
 #+end_src
+
+You can read an existing cache from outside a repository without choosing an agent or creating a configuration file.
+Local =--cached= and =--tmux= reads use =--cache= first, then the path in =SUCODER_ATTENTION_CACHE=, then =~/.sucoder/attention.json=.
+The environment variable affects only local reads.
+Use =--cache= to choose where a watcher writes.
+For a second account, see [[file:docs/attention.org::#sharing-a-cache][Sharing a cache]] for the group permissions and a self-contained check.
+On upgrade, new cache files are owner-only unless the directory is shared with its group as described there.
 
 =attention.notify_command= (a command string or argv list) runs once
 for each request a session starts waiting on, with the session described

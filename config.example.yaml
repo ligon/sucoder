@@ -74,8 +74,12 @@ system_prompt: /home/<your-username>/.sucoder/system_prompt.org
 # SUCODER_ATTENTION_* environment variables.  notify_kinds (default all of
 # permission, question, idle, other) and notify_after_minutes (default 0) limit
 # which requests notify.  README: Which sessions need you.
+# A second account can read an existing cache without a config file.
+# Set SUCODER_ATTENTION_CACHE in the reader's environment for local --cached
+# and --tmux reads. A relay reads its own cache. See docs/attention.org.
 # attention:
 #   hooks: true
+#   ended_ttl_hours: 48  # Table only. Zero shows all ages. JSON keeps all rows.
 #   notify_kinds: [permission, question]
 #   notify_after_minutes: 2
 #   notify_command: ["sh", "-c", 'curl -fsS -d "$SUCODER_ATTENTION_MIRROR: $SUCODER_ATTENTION_MESSAGE" https://ntfy.sh/<private-topic>']

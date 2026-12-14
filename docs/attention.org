@@ -249,8 +249,75 @@ set -g status-right '#(sucoder attention --tmux)'
 with a window running =sucoder attention --watch 30=.
 
 On the agent account, with =session_relay= configured, =attention= and =attention --cached= run as the relay's user through =sucoder relay attention=, as =sessions= does (issue 52): that account holds the cluster connections and the cache.
-The relay accepts only =--json=, =--cached= and =--verbose=; =--watch= and =--cache= are refused, since the caller would otherwise start a loop or choose a file under the human's home.
+The relay accepts =--json=, =--cached=, =--all= and =--verbose=.
+It refuses =--watch= and =--cache= because the caller could otherwise start a loop or choose a file under the human's home.
 =--local-only= and =--tmux= never relay.
+
+*** Older ended sessions
+
+The one-shot listing, cached listing and watcher hide an =ended= row when its last recorded event is more than 48 hours old.
+For an inferred end, the event may precede the observation that the session ended.
+A row exactly at the cutoff or with no timestamp stays visible.
+The table counts hidden rows and suggests =--all=, which removes just the age filter.
+Rows already excluded by =shown= remain excluded.
+
+Set =attention.ended_ttl_hours= to a nonnegative whole number of hours on the account rendering the table.
+Zero disables age filtering.
+The relay uses its own setting.
+For example, with the default setting and a three-day-old ended record, =sucoder attention --cached= hides that record and =sucoder attention --cached --all= shows it.
+
+=--json= and =--cached --json= retain every row and add a boolean =stale= to ended rows using the same cutoff, even with =--all=.
+They evaluate age when printing so a saved row can pass the cutoff without another collection.
+The cache retains the original capture, including inventory and timestamps.
+The filter never removes hook files or changes live replacements, notification decisions, allocation counts or the tmux line.
+The =STALE= warning in tmux refers to the age of the entire cache.
+
+*** Sharing a cache
+:PROPERTIES:
+:CUSTOM_ID: sharing-a-cache
+:END:
+
+A second account can read the watcher's JSON file without a checkout or an installed agent.
+=--cached= still reads an existing SuCoder configuration to decide whether to use the session relay.
+It skips launcher checks and never prompts for a harness or writes an agent preference.
+=--tmux= skips configuration as well.
+Local readers use an explicit =--cache FILE= first, then =SUCODER_ATTENTION_CACHE=, then =~/.sucoder/attention.json=.
+The environment variable never selects the file for a collection, a watcher or the relay.
+When a relay is configured, use =--cached --local-only= to read a local file directly.
+This reads the entire saved snapshot, including any cluster rows.
+
+To share only the cache, put it in a dedicated directory owned by the watcher and grouped with the intended readers.
+Use directory mode =2750= so new files inherit the group and only the owner can replace them.
+The readers also need search permission on the parent directories.
+Run the watcher with =--watch 30 --cache /path/to/shared/attention.json= and set =SUCODER_ATTENTION_CACHE=/path/to/shared/attention.json= in the reader's shell.
+Share this file only with trusted readers since it can contain session IDs, paths and notification text.
+
+Both a one-shot listing and a watcher replace the file atomically.
+Each replacement has mode =0640= if the directory grants group read and search, grants no access to others and the file inherits the directory's group.
+Otherwise it has mode =0600=.
+Existing directory permissions stay unchanged.
+Keep the directory itself free of group write access to prevent readers replacing the file.
+
+To check the reader from any directory with =sucoder= on the path, use a disposable home and a small saved snapshot.
+
+#+begin_src sh :eval never
+(
+  set -eu
+  HOME=$(mktemp -d)
+  export HOME
+  export SUCODER_ATTENTION_CACHE="$HOME/shared.json"
+  printf '%s\n' '{"version":1,"collected_at":1,"sessions":[{"key":"Demo--local","mirror":"Demo","target":"local","state":"working"}],"errors":[]}' > "$SUCODER_ATTENTION_CACHE"
+  cd "$HOME"
+  sucoder attention --cached </dev/null
+  sucoder attention --tmux
+  test ! -e "$HOME/.sucoder/agent"
+)
+#+end_src
+
+The table contains =working= and =Demo=.
+The status line says =attn STALE | run 1= because the example snapshot is old.
+Both reads exit successfully.
+For a missing or unreadable file, =--cached= reports the path and exits 3 while =--tmux= prints =attn: no data=.
 
 ** Phone notifications
 
