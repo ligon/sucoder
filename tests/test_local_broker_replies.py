@@ -287,6 +287,42 @@ def test_refuses_unsafe_or_unbounded_rollout_reads(receipt, tmp_path, monkeypatc
     assert exchange() == UNAVAILABLE
 
 
+def test_local_project_dry_run_can_omit_text(cli_runner, monkeypatch):
+    # The fixture's agent is distinct from the caller returned by getpwuid.
+    monkeypatch.setenv("USER", "fixture-agent")
+    requests = []
+
+    @contextmanager
+    def channel():
+        yield object()
+
+    monkeypatch.setattr(broker, "_broker_channel", channel)
+    monkeypatch.setattr(broker, "_write_frame", lambda conn, request: requests.append(request))
+    monkeypatch.setattr(broker, "_read_frame", lambda *a: {"state": "would_send"})
+    result = cli_runner("--no-agent-sudo", "message", "local:" + PROJECT, "--dry-run")
+    assert result.exit_code == 0 and "would send to local:" + PROJECT in result.output
+    request, = requests
+    assert request["project"] == PROJECT and request["dry_run"] is True and broker._valid_text(request["text"])
+
+
+@pytest.mark.parametrize("args", [
+    ["message", "local:" + PROJECT],
+    ["message", "local:" + PROJECT, "--dry-run", ""],
+    ["message", "local:../Foo_agent", "--dry-run"],
+    ["message", "local:mirror", "--dry-run"],
+    ["message", "sample", "--dry-run"],
+    ["-T", "fake-slurm", "message", "local:" + PROJECT, "--dry-run"],
+])
+def test_absent_message_text_is_still_an_error_on_other_routes(cli_runner, monkeypatch, args):
+    send = Mock(side_effect=AssertionError("unexpected local delivery"))
+    relay = Mock(side_effect=AssertionError("unexpected relay"))
+    monkeypatch.setattr(local_messages, "send_local", send)
+    monkeypatch.setattr(cli, "_delegate_to_session_relay", relay)
+    assert cli_runner(*args).exit_code == 2
+    send.assert_not_called()
+    relay.assert_not_called()
+
+
 def test_explicit_reply_cli_does_not_fall_through_to_other_routes(cli_runner, monkeypatch):
     lookup = Mock(return_value=None)
     delegate = Mock(side_effect=AssertionError("explicit local reply fell through to a relay"))

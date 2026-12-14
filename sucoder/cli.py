@@ -5610,7 +5610,7 @@ def message(
         ..., metavar="MIRROR|TEXT",
         help="The mirror whose session gets the message; with --all, the text itself.",
     ),
-    text: Optional[str] = typer.Argument(None, help="The message."),
+    text: Optional[str] = typer.Argument(None, help="The message. Optional for local:NAME_agent --dry-run."),
     everyone: bool = typer.Option(
         False, "--all", help="Send to every live SuCoder session on every cluster.",
     ),
@@ -5681,6 +5681,12 @@ def message(
             raise typer.Exit(code=2)
         mirror, text = None, recipient
     else:
+        if text is None and dry_run is True and recipient.startswith("local:"):
+            from .local_message_broker import _project_name
+            if _project_name(recipient[6:]):
+                # Older brokers also validate the text before checking dry_run.
+                # A dry run stops at discovery, before delivery or a receipt.
+                text = "project dry run"
         if text is None:
             typer.echo("Usage: sucoder message MIRROR TEXT, or sucoder message --all TEXT.", err=True)
             raise typer.Exit(code=2)

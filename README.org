@@ -1623,10 +1623,12 @@ From a Coordinator login on the same host, with =agent_user: coder= and the samp
 
 #+begin_src sh
 cd "$HOME"
-sucoder --no-agent-sudo message local:SuCoder_agent 'Review the pinned handoff' --dry-run
+sucoder --no-agent-sudo message local:SuCoder_agent --dry-run
 #+end_src
 
 The expected output is =would send to local:SuCoder_agent=, with no message delivered.
+Only a dry run addressed to =local:NAME_agent= can omit the message text.
+Older clients can supply text before =--dry-run=.
 An actual send prints =sent ID to local:SuCoder_agent= only after Codex acknowledges the request.
 This does not mean the recipient read or answered it.
 The broker uses the verified account name in the message header instead of =--from=.
