@@ -79,6 +79,7 @@ system_prompt: /home/<your-username>/.sucoder/system_prompt.org
 # and --tmux reads. A relay reads its own cache. See docs/attention.org.
 # attention:
 #   hooks: true
+#   ended_ttl_hours: 48  # Table only. Zero shows all ages. JSON keeps all rows.
 #   notify_kinds: [permission, question]
 #   notify_after_minutes: 2
 #   notify_command: ["sh", "-c", 'curl -fsS -d "$SUCODER_ATTENTION_MIRROR: $SUCODER_ATTENTION_MESSAGE" https://ntfy.sh/<private-topic>']

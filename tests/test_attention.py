@@ -168,6 +168,24 @@ def test_the_newest_record_wins_for_a_key_seen_twice():
     assert [(s.key, s.state) for s in merged] == [("A--t", "waiting")]
 
 
+def test_ended_cutoff_uses_event_time_and_only_hides_shown_ended_rows():
+    now = 1_000_000
+    cutoff = now - 48 * 3600
+    rows = [_status("Old--t", "ended", cutoff - 1), _status("Exact--t", "ended", cutoff),
+            _status("Recent--t", "ended", cutoff + 1), _status("Undated--t", "ended", None),
+            _status("Live--t", "working", 1), _status("Hidden--t", "ended", 1)]
+    rows[-1].shown = False
+    line = att.render_tmux(rows, now)
+    table = att.render_table(rows, now)
+    assert "Old" not in table and "Hidden" not in table and "1 ended session hidden" in table
+    assert all(name in table for name in ("Exact", "Recent", "Undated", "Live", "--all"))
+    full = att.render_table(rows, now, ended_ttl_hours=0)
+    assert "Old" in full and "Hidden" not in full and "--all" not in full
+    assert att.render_tmux(rows, now) == line == "run 1"
+    assert not att.waiting_requests(rows)
+    assert att.render_table(rows[:1], now) == "1 ended session hidden (use --all to show)"
+
+
 def _waiting(key, at, kind="permission"):
     status = _status(key, "waiting", at)
     status.kind = kind
@@ -235,6 +253,15 @@ def test_attention_config_parses_the_push_filter():
     parsed = _parse_attention({"notify_kinds": ["permission", "question"], "notify_after_minutes": 2.5})
     assert parsed.notify_kinds == ["permission", "question"] and parsed.notify_after_minutes == 2.5
     assert _parse_attention({"notify_kinds": "permission"}).notify_kinds == ["permission"]
+
+
+def test_ended_cutoff_config_uses_whole_hours_and_zero_disables_it():
+    assert _parse_attention(None).ended_ttl_hours == _parse_attention({}).ended_ttl_hours == 48
+    for hours in (0, 12, 72):
+        assert _parse_attention({"ended_ttl_hours": hours}).ended_ttl_hours == hours
+    for bad in (-1, True, 0.5, "12", None):
+        with pytest.raises(ConfigError, match="ended_ttl_hours"):
+            _parse_attention({"ended_ttl_hours": bad})
 
 
 def test_attention_config_parses_and_splits_a_command_string():
@@ -472,6 +499,50 @@ def test_choosing_two_modes_is_refused(tmp_path):
     assert result.exit_code == 2
 
 
+@pytest.mark.parametrize("mode", [[], ["--cached"], ["--watch", "30"]], ids=["fresh", "cache", "watch"])
+def test_ended_history_is_a_display_choice(tmp_path, monkeypatch, mode):
+    now = 1_000_000
+    rows = [_status("Old--t", "ended", now - 3601), _status("Exact--t", "ended", now - 3600),
+            _status("Recent--t", "ended", now - 3599), _status("Current--t", "idle", 1)]
+    cache = tmp_path / "attention.json"
+    captured = att.cache_payload(rows, errors=[], now=now - 60, inventory={"capture_id": "keep"})
+    captured["sessions"][0]["future_field"] = "kept"
+    original = json.dumps(captured)
+    cache.write_text(original)
+    config = _cli_config(tmp_path)
+    with config.open("a") as out:
+        out.write("  ended_ttl_hours: 1\n")
+    monkeypatch.setattr(cli, "run_startup_checks", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "_collect_attention", lambda *a, **k: (rows, []))
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    def stop(interval):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(time, "sleep", stop)
+    args = ["-c", str(config), "attention", "--local-only", "--cache", str(cache), *mode]
+
+    def listing(*flags):
+        result = CliRunner().invoke(cli.app, [*args, *flags])
+        assert result.exit_code == 0, (result.output, result.exception)
+        return result.output
+
+    visible = listing()
+    assert "Old" not in visible and "1 ended session hidden" in visible
+    assert all(name in visible for name in ("Exact", "Recent", "Current"))
+    assert "Old" in listing("--all")
+    payload = json.loads(listing("--json"))
+    assert json.loads(listing("--json", "--all")) == payload
+    assert [row["mirror"] for row in payload["sessions"]] == ["Old", "Exact", "Recent", "Current"]
+    assert [row.get("stale", False) for row in payload["sessions"]] == [True, False, False, False]
+    if "--cached" in mode:
+        assert cache.read_text() == original
+        assert payload["sessions"][0]["future_field"] == "kept"
+        assert payload["inventory"] == captured["inventory"] and payload["collected_at"] == now - 60
+    else:
+        assert json.loads(cache.read_text()) == att.cache_payload(rows, errors=[], now=now)
+
+
 # -- through the session relay ---------------------------------------------
 
 _RELAY = "session_relay:\n  user: somebody-else\n  command: /opt/sucoder/bin/sucoder\n"
@@ -548,6 +619,26 @@ def test_local_only_reads_this_accounts_records_without_the_relay(tmp_path, monk
     result = CliRunner().invoke(cli.app, ["--config", str(_relay_config(tmp_path)), "attention",
                                           "--local-only", "--cache", str(tmp_path / "c.json")])
     assert result.exit_code == 0 and calls == [] and "No attention records" in result.output
+
+
+def test_all_ended_rows_through_the_relay(tmp_path, monkeypatch):
+    from sucoder import tunnel
+    monkeypatch.setattr(tunnel, "_NONINTERACTIVE", False)
+    calls = _sudo(monkeypatch)
+    args = ["--config", str(_relay_config(tmp_path)), "attention", "--cached", "--all"]
+    assert CliRunner().invoke(cli.app, args).exit_code == 0
+    assert calls[-1][-4:] == ["relay", "attention", "--cached", "--all"]
+
+    monkeypatch.setenv("HOME", cli.pwd.getpwuid(os.geteuid()).pw_dir)
+    config = _cli_config(tmp_path)
+    monkeypatch.setattr(cli, "_default_config_path", lambda: config)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    cache = tmp_path / ".sucoder" / "attention.json"
+    cache.parent.mkdir()
+    cache.write_text(json.dumps(att.cache_payload([_status("Old--t", "ended", 1)], errors=[])))
+    relayed = ["relay", "attention", "--cached"]
+    assert "Old" not in CliRunner().invoke(cli.app, relayed).output
+    assert "Old" in CliRunner().invoke(cli.app, [*relayed, "--all"]).output
 
 
 def test_the_relay_side_runs_one_collection_and_never_watches(tmp_path, monkeypatch):

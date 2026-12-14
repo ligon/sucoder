@@ -596,6 +596,7 @@ class AttentionConfig:
     notify_command: List[str] = field(default_factory=list)
     notify_kinds: List[str] = field(default_factory=lambda: ["permission", "question", "idle", "other"])
     notify_after_minutes: float = 0.0
+    ended_ttl_hours: int = 48  # hide older ended rows in the table, 0 shows all ages
 
 
 @dataclass
@@ -982,7 +983,7 @@ def _parse_attention(raw: Any) -> AttentionConfig:
         return AttentionConfig()
     if not isinstance(raw, dict):
         raise ConfigError("`attention` must be a mapping (keys: hooks, notify_command).")
-    valid = ("hooks", "notify_after_minutes", "notify_command", "notify_kinds")
+    valid = ("ended_ttl_hours", "hooks", "notify_after_minutes", "notify_command", "notify_kinds")
     unknown = sorted(set(raw) - set(valid))
     if unknown:
         raise ConfigError(
@@ -1009,8 +1010,11 @@ def _parse_attention(raw: Any) -> AttentionConfig:
     after = raw.get("notify_after_minutes", 0)
     if isinstance(after, bool) or not isinstance(after, (int, float)) or after < 0:
         raise ConfigError("`attention.notify_after_minutes` must be a number of minutes, 0 or more.")
+    hours = raw.get("ended_ttl_hours", AttentionConfig.ended_ttl_hours)
+    if type(hours) is not int or hours < 0:
+        raise ConfigError("`attention.ended_ttl_hours` must be a whole number of hours, 0 or more.")
     return AttentionConfig(hooks=hooks, notify_command=list(command), notify_kinds=list(kinds),
-                           notify_after_minutes=float(after))
+                           notify_after_minutes=float(after), ended_ttl_hours=hours)
 
 
 def _parse_session_relay(raw: Any) -> Optional[SessionRelayConfig]:
