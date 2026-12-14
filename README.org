@@ -1586,6 +1586,13 @@ The broker uses the verified account name in the message header instead of =--fr
 To preserve the operator approval workflow, send only the text the operator approved.
 An absent or ambiguous session exits 1, while an unconfigured route, refusal, or unconfirmed delivery exits 3; a Claude session that holds the message exits 4 (below).
 Do not automatically resend after an unconfirmed delivery.
+When a delegated send or dry run finds several candidates, it sends nothing and exits 1.
+The operator can check the broker journal for the counts at that instant.
+For example, =send ambiguous (codex=2 claude=0 codex_runs=1) for local:SuCoder_agent= means two matching Codex conversations in one run.
+The =claude= count includes only live sessions that passed the broker's checks.
+The counts stay in the operator's journal, and this entry omits message text, paths and conversation IDs.
+A later dry run as the agent account checks Codex alone and can see a different set of conversations.
+The independently installed broker must include this change for the diagnostic to appear.
 The broker retains the message ID and verified caller UID under =/var/lib/sucoder-local-message= for a one-shot reply lookup.
 This service-owned directory is private and does not use the possibly shared =~/.sucoder= directory.
 After an acknowledged send, look up that ID from the same Coordinator runtime.
