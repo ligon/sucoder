@@ -5185,6 +5185,9 @@ def attention(
         False, "--cached",
         help="List from the cache that --watch keeps instead of collecting; never connects.",
     ),
+    show_all: bool = typer.Option(
+        False, "--all", help="Also show older ended sessions in the table (default cutoff: 48 hours).",
+    ),
     local_only: bool = typer.Option(
         False, "--local-only", help="Read only this host's records; skip the clusters.",
     ),
@@ -5212,7 +5215,7 @@ def attention(
     """
     import time as _time
 
-    from .attention import cache_payload, render_table, render_tmux, statuses_from_cache
+    from .attention import cache_payload, render_json, render_table, render_tmux, statuses_from_cache
 
     if sum(bool(x) for x in (tmux_line, cached, watch)) > 1:
         raise typer.BadParameter("choose one of --tmux, --cached and --watch")
@@ -5239,10 +5242,14 @@ def attention(
             raise typer.Exit(code=2)
         _delegate_to_session_relay(config, "attention", [
             *(["--json"] if json_output else []), *(["--cached"] if cached else []),
+            *(["--all"] if show_all else []),
             *(["--verbose"] if verbose else []),
         ])
+    # --all changes the table only. JSON always includes every session and
+    # marks stale ended rows according to the configured display cutoff.
+    hours = 0 if show_all and not json_output else config.attention.ended_ttl_hours
     if cached:
-        _attention_print_cached(cache_path, json_output=json_output)
+        _attention_print_cached(cache_path, json_output=json_output, ended_ttl_hours=hours)
         return
     logger = setup_logger("sucoder.attention", config.log_dir, verbose)
     debug_ssh = _get_debug_ssh(ctx)
@@ -5256,23 +5263,23 @@ def attention(
         payload = cache_payload(statuses, errors=errors, now=now, inventory=inventory or None)
         _write_attention_cache(cache_path, payload)
         if json_output:
-            typer.echo(json.dumps(payload, indent=2))
+            typer.echo(render_json(payload, now, ended_ttl_hours=hours, indent=2))
         else:
-            typer.echo(render_table(statuses, now))
+            typer.echo(render_table(statuses, now, ended_ttl_hours=hours))
         for line in errors:
             typer.echo(f"! {line}", err=True)
         if errors:
             raise typer.Exit(code=EXIT_UNAVAILABLE)
         return
     _attention_watch(config, watch, cache_path, local_only=local_only, logger=logger,
-                     debug_ssh=debug_ssh, json_output=json_output)
+                     debug_ssh=debug_ssh, json_output=json_output, ended_ttl_hours=hours)
 
 
-def _attention_print_cached(path: Path, *, json_output: bool) -> None:
+def _attention_print_cached(path: Path, *, json_output: bool, ended_ttl_hours: int) -> None:
     """The watcher's last collection, as collected; says how old it is."""
     import time as _time
 
-    from .attention import format_age, render_table, statuses_from_cache
+    from .attention import format_age, render_json, render_table, statuses_from_cache
 
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -5286,10 +5293,10 @@ def _attention_print_cached(path: Path, *, json_output: bool) -> None:
     collected = payload.get("collected_at")
     age = now - collected if isinstance(collected, (int, float)) else None
     if json_output:
-        typer.echo(json.dumps(payload, indent=2))
+        typer.echo(render_json(payload, now, ended_ttl_hours=ended_ttl_hours, indent=2))
     else:
         typer.echo(f"(cached {format_age(age)} ago)")
-        typer.echo(render_table(statuses_from_cache(payload), now))
+        typer.echo(render_table(statuses_from_cache(payload), now, ended_ttl_hours=ended_ttl_hours))
         for line in payload.get("errors") or []:
             typer.echo(f"! {line}", err=True)
 
@@ -5554,7 +5561,7 @@ def _attention_notify(command: List[str], status, now: float, logger) -> None:
 
 
 def _attention_watch(config, interval: int, cache_path: Path, *, local_only: bool, logger,
-                     debug_ssh: bool, json_output: bool) -> None:
+                     debug_ssh: bool, json_output: bool, ended_ttl_hours: int) -> None:
     """Collect, cache, notify, redraw; until interrupted.
 
     The first pass sets the baseline: requests already waiting when the
@@ -5563,7 +5570,7 @@ def _attention_watch(config, interval: int, cache_path: Path, *, local_only: boo
     """
     import time as _time
 
-    from .attention import cache_payload, due_notifications, render_table, waiting_requests
+    from .attention import cache_payload, due_notifications, render_json, render_table, waiting_requests
 
     settings = config.attention
     notified = None
@@ -5584,11 +5591,11 @@ def _attention_watch(config, interval: int, cache_path: Path, *, local_only: boo
                                                 after_seconds=settings.notify_after_minutes * 60):
                     _attention_notify(settings.notify_command, status, now, logger)
             if json_output:
-                typer.echo(json.dumps(payload))
+                typer.echo(render_json(payload, now, ended_ttl_hours=ended_ttl_hours))
             else:
                 stamp = _time.strftime("%H:%M:%S", _time.localtime(now))
                 typer.echo("\033[H\033[2J" + f"sucoder attention  {stamp}  (every {interval}s)\n")
-                typer.echo(render_table(statuses, now))
+                typer.echo(render_table(statuses, now, ended_ttl_hours=ended_ttl_hours))
                 for line in errors:
                     typer.echo(f"! {line}")
             _time.sleep(interval)
@@ -6349,11 +6356,12 @@ def relay_attention(
     ctx: typer.Context,
     json_output: bool = typer.Option(False, "--json"),
     cached: bool = typer.Option(False, "--cached"),
+    show_all: bool = typer.Option(False, "--all"),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
     """``sucoder attention`` for the relay's caller: a one-shot collection or
     the cache, never --watch and never a caller-chosen file."""
-    attention(ctx, json_output=json_output, tmux_line=False, cached=cached, local_only=False,
+    attention(ctx, json_output=json_output, tmux_line=False, cached=cached, show_all=show_all, local_only=False,
               watch=0, cache=None, verbose=verbose)
 
 

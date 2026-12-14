@@ -249,8 +249,28 @@ set -g status-right '#(sucoder attention --tmux)'
 with a window running =sucoder attention --watch 30=.
 
 On the agent account, with =session_relay= configured, =attention= and =attention --cached= run as the relay's user through =sucoder relay attention=, as =sessions= does (issue 52): that account holds the cluster connections and the cache.
-The relay accepts only =--json=, =--cached= and =--verbose=; =--watch= and =--cache= are refused, since the caller would otherwise start a loop or choose a file under the human's home.
+The relay accepts =--json=, =--cached=, =--all= and =--verbose=.
+It refuses =--watch= and =--cache= because the caller could otherwise start a loop or choose a file under the human's home.
 =--local-only= and =--tmux= never relay.
+
+*** Older ended sessions
+
+The one-shot listing, cached listing and watcher hide an =ended= row when its last recorded event is more than 48 hours old.
+For an inferred end, the event may precede the observation that the session ended.
+A row exactly at the cutoff or with no timestamp stays visible.
+The table counts hidden rows and suggests =--all=, which removes just the age filter.
+Rows already excluded by =shown= remain excluded.
+
+Set =attention.ended_ttl_hours= to a nonnegative whole number of hours on the account rendering the table.
+Zero disables age filtering.
+The relay uses its own setting.
+For example, with the default setting and a three-day-old ended record, =sucoder attention --cached= hides that record and =sucoder attention --cached --all= shows it.
+
+=--json= and =--cached --json= retain every row and add a boolean =stale= to ended rows using the same cutoff, even with =--all=.
+They evaluate age when printing so a saved row can pass the cutoff without another collection.
+The cache retains the original capture, including inventory and timestamps.
+The filter never removes hook files or changes live replacements, notification decisions, allocation counts or the tmux line.
+The =STALE= warning in tmux refers to the age of the entire cache.
 
 *** Sharing a cache
 :PROPERTIES:

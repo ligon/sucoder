@@ -1245,10 +1245,17 @@ harnesses are not covered.
 #+begin_src sh
 sucoder attention               # list: waiting first, longest-waiting first
 sucoder attention --cached      # the watcher's last pass; never connects
+sucoder attention --cached --all # include older ended sessions
 sucoder attention --local-only  # this host's agent account only
 sucoder attention --watch 30    # dashboard; refreshes the cache, notifies
 sucoder attention --tmux        # one line from the cache, for status-right
 #+end_src
+
+By default the table hides ended sessions whose last event was more than 48 hours ago.
+Use =--all= to include them, or set =attention.ended_ttl_hours= to a whole number of hours (=0= keeps every age visible).
+This applies to one-shot, cached and watch tables.
+=--json= keeps the full history and marks older ended rows with =stale: true= at reading time.
+No records are deleted.
 
 A session with no record (launched before =attention.hooks= was on, or
 by a harness without hooks) is still listed, as =untracked=: running,
