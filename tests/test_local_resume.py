@@ -40,11 +40,11 @@ SERVER_COMMAND = ["bash", "-c", "<4087 bytes elided>", "sucoder-codex-remote", "
                   "codex", "app-server", "--remote-control"]
 
 
-def exchange(request, *, projects=PROJECTS, admitted_uid=None):
+def exchange(request, *, projects=PROJECTS, admitted_uid=None, root=None):
     server, client = socket.socketpair()
     with server, client:
         uid = os.getuid() if admitted_uid is None else admitted_uid
-        worker = Thread(target=broker.serve_connection, args=(server, uid, projects))
+        worker = Thread(target=broker.serve_connection, args=(server, uid, projects, root))
         worker.start()
         try:
             greeting = broker._read_frame(client, 3)
@@ -72,14 +72,14 @@ def project_world(tmp_path, monkeypatch, *, receipt_id=ID, thread=THREAD):
     user = pwd.getpwuid(os.getuid()).pw_name
     home = tmp_path / "agent"
 
-    def project_scope(name):
-        path = str(home / "projects" / name)
+    def project_scope(name, projects_root=None):
+        path = str((projects_root or home / "projects") / name)
         return scope_id("local", user, path), path
 
     monkeypatch.setattr(broker, "_project_scope", project_scope)
     scope, project = project_scope(PROJECT)
     Path(project, ".git").mkdir(parents=True)
-    Path(project, "project.yaml").write_text("version: 1\n")
+    Path(project, "project.yaml").write_text("version: 1\nrepos: {}\n")
     state = tmp_path / "state"
     state.mkdir(mode=0o700)
     monkeypatch.setattr(local_messages, "project_state_root", lambda _home: state)
@@ -258,7 +258,34 @@ def test_reply_and_resume_share_the_receipt_ownership_check(world, monkeypatch):
     monkeypatch.setattr(local_messages, "broker_answer", lambda entry, **kwargs: {"state": "no_reply"})
     assert exchange({"operation": "reply", "id": ID})["state"] == "no_reply"
     assert exchange(query(dry_run=True))["state"] == "would_start"
-    assert seen == [(os.getuid(), PROJECTS, ID)] * 2
+    assert seen == [(os.getuid(), PROJECTS, ID, None)] * 2
+
+
+def test_dynamic_admission_rechecks_opt_out_before_reply_and_resume(world, monkeypatch):
+    policy = {"projects": frozenset(), "root": world.home / "projects"}
+    lookup = {"operation": "reply", "id": ID}
+    monkeypatch.setattr(local_messages, "broker_answer", lambda entry, **kwargs: {"state": "no_reply"})
+    assert exchange(lookup, **policy) == {"state": "no_reply"}
+    assert exchange(query(dry_run=True), **policy)["state"] == "would_start"
+    manifest = Path(world.project) / "project.yaml"
+    manifest.write_text("version: 1\nrepos: {}\nmessaging: false\n")
+    before = list(world.calls)
+    assert exchange(lookup, **policy) == {"state": "not_found"}
+    assert exchange(query(), **policy) == {"state": "not_found"}
+    assert world.calls == before and not resume_records(world)
+    manifest.write_text("version: 1\nrepos: {}\n")
+    assert exchange(query(dry_run=True), **policy)["state"] == "would_start"
+
+
+def test_foreign_receipt_and_wrong_peer_never_read_a_project_manifest(world, monkeypatch):
+    read = Mock(side_effect=AssertionError("read policy before caller check"))
+    monkeypatch.setattr(broker, "_messaging_enabled", read)
+    policy = {"projects": frozenset(), "root": world.home / "projects"}
+    assert exchange(query(), admitted_uid=os.getuid() + 1, **policy) == {"state": "denied"}
+    broker._save_receipt(ID, dict(world.record, local_broker_uid=os.getuid() + 1))
+    assert exchange(query(), **policy) == {"state": "not_found"}
+    assert exchange({"operation": "reply", "id": ID}, **policy) == {"state": "not_found"}
+    read.assert_not_called()
 
 
 # ----------------------------------------------------------------- live servers
@@ -690,7 +717,7 @@ def test_refusal_order_puts_cheap_checks_first_and_login_last(world):
              ("unavailable", lambda: world.unit.update(load="loaded")),
              ("uncertain", lambda: (world.run.parent / "latest-run").write_text(world.run.name)),
              ("missing", lambda: world.rollout.write_text("{}\n")),
-             ("missing", lambda: Path(world.project, "project.yaml").write_text("version: 1\n")),
+             ("missing", lambda: Path(world.project, "project.yaml").write_text("version: 1\nrepos: {}\n")),
              ("pending_work", lambda: os.unlink(world.run / "db" / "goals_1.sqlite")),
              ("busy", lambda: world.unit.update(others=[])),
              ("not_logged_in", lambda: world.login.update(value=True)),
@@ -791,11 +818,16 @@ def test_broker_run_as_a_module_hands_codex_to_the_resume_route(tmp_path, monkey
             os.close(self.fileno)
 
     copy["socket"] = SimpleNamespace(socket=Connection)
-    copy["serve_connection"] = lambda conn, uid, projects: served.append((uid, sorted(projects)))
+    copy["serve_connection"] = lambda conn, uid, projects, root: served.append((uid, sorted(projects), root))
     monkeypatch.setattr("sys.argv", ["broker", "--caller-uid", str(caller), "--project", PROJECT,
                                      "--codex", str(script)])
     copy["main"]()
-    assert served == [(caller, [PROJECT])]
+    assert served == [(caller, [PROJECT], None)]
+    for extra, expected in [([], []), (["--project", PROJECT], [PROJECT])]:
+        monkeypatch.setattr("sys.argv", ["broker", "--caller-uid", str(caller), "--projects-root", str(tmp_path),
+                                         "--codex", str(script), *extra])
+        copy["main"]()
+        assert served[-1] == (caller, expected, tmp_path)
     assert broker.CODEX == str(script)
     run = tmp_path / "run"
     (run / "home").mkdir(parents=True)
@@ -2432,7 +2464,7 @@ def test_root_resume_through_systemd_brings_back_the_exact_conversation(tmp_path
             "sucoder-local-message@.service", [
                 ("User=coder", "User=" + worker.pw_name), ("Group=coder", "Group=" + group[worker.pw_name]),
                 ("ExecStart=/opt/sucoder/venv/bin/python -I -m sucoder.local_message_broker --caller-uid 1003 "
-                 "--project SuCoder_agent --codex /usr/local/bin/codex",
+                 "--projects-root /home/coder/projects --codex /usr/local/bin/codex",
                  "ExecStart=%s -I -m sucoder.local_message_broker --caller-uid %d --project Example_agent --codex %s"
                  % (python, caller.pw_uid, wrapper))]),
         Path("/etc/systemd/user/sucoder-resume@.service"): _unit_text("sucoder-resume@.service", [(

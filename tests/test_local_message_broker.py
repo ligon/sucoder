@@ -15,6 +15,7 @@ import typer
 from sucoder import local_message_broker as broker, local_messages, replies
 from sucoder.codex_remote_client import RemoteError
 from sucoder.codex_state import scope_id
+from sucoder.project_workspace import open_project
 
 
 pytestmark = pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer UID required")
@@ -35,10 +36,10 @@ def test_unadmitted_socket_never_reads_request(monkeypatch):
         assert read(client, 3) == {"state": "denied"}
 
 
-def _round_trip(uid, request=None):
+def _round_trip(uid, request=None, *, projects=PROJECTS, root=None):
     server, client = socket.socketpair()
     with server, client:
-        worker = Thread(target=broker.serve_connection, args=(server, uid, PROJECTS))
+        worker = Thread(target=broker.serve_connection, args=(server, uid, projects, root))
         worker.start()
         try:
             greeting = broker._read_frame(client, 3)
@@ -58,6 +59,168 @@ def private_receipts(tmp_path, monkeypatch):
     location.mkdir(mode=0o700)
     monkeypatch.setattr(broker, "RECEIPTS", location)
     return location
+
+
+def test_next_connection_sees_project_creation_and_opt_out(tmp_path, monkeypatch, private_receipts):
+    root = tmp_path / "new-projects"
+    seen = []
+    user = pwd.getpwuid(os.getuid()).pw_name
+    project = str(root / PROJECT)
+    scope = scope_id("local", user, project)
+
+    def candidates(scopes, thread, run):
+        seen.append(scopes)
+        return [dict(CANDIDATE, cwd=project, run=str(tmp_path / scope / "run"))]
+
+    def exchange(request):
+        return _round_trip(os.getuid(), request, projects=set(), root=root)
+
+    monkeypatch.setattr(local_messages, "_candidates", candidates)
+    monkeypatch.setattr(broker.claude_sessions, "live_sessions", lambda *a, **k: [])
+    sent = []
+    monkeypatch.setattr(local_messages, "_deliver", lambda candidate, line: sent.append(line))
+    dry = dict(REQUEST, dry_run=True)
+    assert exchange(dry) == {"state": "refused"}
+    created = open_project(root, "Foo")
+    assert exchange(dry) == {"state": "would_send"}
+    assert seen == [{scope: project}] and not sent and not list(private_receipts.iterdir())
+    receipt = exchange(REQUEST)
+    assert receipt["state"] == "accepted" and len(sent) == 1
+    lookup = {"operation": "reply", "id": receipt["id"]}
+    answers = []
+
+    def answer(entry, **kwargs):
+        answers.append(entry["id"])
+        return {"state": "no_reply"}
+
+    monkeypatch.setattr(local_messages, "broker_answer", answer)
+    assert exchange(lookup) == {"state": "no_reply"}
+    manifest = created / "project.yaml"
+    original = manifest.read_text()
+    manifest.write_text(original + "\nmessaging: false\n")
+    assert exchange(dry) == exchange(REQUEST) == {"state": "refused"}
+    assert exchange(lookup) == {"state": "not_found"}
+    assert exchange(dict(lookup, operation="resume", dry_run=True)) == {"state": "not_found"}
+    assert len(seen) == 2 and len(sent) == 1 and answers == [receipt["id"]]
+    manifest.write_text(original + "\nmessaging: true\n")
+    assert exchange(dry) == {"state": "would_send"}
+    assert exchange(lookup) == {"state": "no_reply"}
+    # The existing resume unit can only launch projects under the account's home.
+    assert exchange(dict(lookup, operation="resume", dry_run=True)) == {"state": "not_found"}
+
+
+def test_admitted_project_counts_both_session_types_at_the_selected_path(tmp_path, monkeypatch):
+    project = open_project(tmp_path, "Foo")
+    codex = []
+    seen = []
+
+    def claude(home, user, path, **kwargs):
+        seen.append(path)
+        return [object()]
+
+    monkeypatch.setattr(broker.claude_sessions, "live_sessions", claude)
+    monkeypatch.setattr(local_messages, "_candidates", lambda *a: codex)
+    dry = dict(REQUEST, dry_run=True)
+    assert _round_trip(os.getuid(), dry, projects=set(), root=tmp_path) == {"state": "would_send"}
+    codex.append(CANDIDATE)
+    assert _round_trip(os.getuid(), dry, projects=set(), root=tmp_path) == {"state": "ambiguous"}
+    assert seen == [str(project), str(project)]
+
+
+@pytest.mark.parametrize("case", [
+    "missing", "sibling", "nested", "root-link", "parent-link", "project-link", "manifest-link",
+    "directory", "fifo", "too-big", "duplicate", "malformed", "wrong-type", "other-owner",
+])
+def test_root_admission_refuses_before_discovery(tmp_path, monkeypatch, case):
+    root = tmp_path / "parent" / "projects"
+    project = root / PROJECT
+    project.mkdir(parents=True)
+    manifest = project / "project.yaml"
+    data = "version: 1\nrepos: {}\n"
+    if case in ("root-link", "parent-link", "project-link", "sibling", "nested"):
+        manifest.write_text(data)
+        target = {"root-link": root, "parent-link": root.parent}.get(case, project)
+        outside = tmp_path / "elsewhere"
+        if case == "nested":
+            outside = root / "nested" / PROJECT
+            outside.parent.mkdir()
+        target.rename(outside)
+        if case.endswith("-link"):
+            target.symlink_to(outside, target_is_directory=True)
+    elif case == "manifest-link":
+        (tmp_path / "other").write_text(data)
+        manifest.symlink_to(tmp_path / "other")
+    elif case == "directory":
+        manifest.mkdir()
+    elif case == "fifo":
+        os.mkfifo(manifest)
+    elif case == "too-big":
+        manifest.write_text(data + "#" * (broker.MAX_PROJECT_YAML + 1))
+    elif case == "duplicate":
+        manifest.write_text(data + "messaging: false\nmessaging: true\n")
+    elif case == "malformed":
+        manifest.write_text(data + "messaging: [\n")
+    elif case == "wrong-type":
+        manifest.write_text(data + "messaging: 'false'\n")
+    elif case == "other-owner":
+        manifest.write_text(data)
+        info, original = project.stat(), os.fstat
+
+        def fstat(fd):
+            current = original(fd)
+            if os.path.samestat(current, info):
+                return SimpleNamespace(st_uid=os.getuid() + 1, st_mode=current.st_mode)
+            return current
+
+        monkeypatch.setattr(os, "fstat", fstat)
+    else:
+        assert case == "missing"
+    monkeypatch.setattr(local_messages, "_candidates", lambda *a: pytest.fail("unexpected discovery"))
+    monkeypatch.setattr(broker.claude_sessions, "live_sessions", lambda *a, **k: pytest.fail("unexpected discovery"))
+    assert _round_trip(os.getuid(), REQUEST, projects=set(), root=root) == {"state": "refused"}
+
+
+@pytest.mark.parametrize("name", ["Foo", "_agent", "../Foo_agent", "Foo/Bar_agent", "/tmp/Foo_agent"])
+def test_root_accepts_only_project_names(tmp_path, name):
+    assert _round_trip(os.getuid(), dict(REQUEST, project=name), projects=set(), root=tmp_path) == {"state": "invalid"}
+
+
+def test_broker_requires_an_operator_policy_and_an_absolute_root(tmp_path, monkeypatch, capsys):
+    # Exercise the command-line policy without opening the service socket.
+    monkeypatch.setattr(broker.os, "getuid", lambda: 1002)
+    monkeypatch.setattr(broker.os, "geteuid", lambda: 1002)
+    monkeypatch.setattr(broker.pwd, "getpwuid", lambda uid: SimpleNamespace(pw_uid=uid))
+    args = ["broker", "--caller-uid", "1003"]
+    for tail, message in [
+        ([], "specify --projects-root"),
+        (["--projects-root", "."], "absolute path"),
+        (["--projects-root", "/projects/../other"], "absolute path"),
+        (["--projects-root", str(tmp_path), "--project", "bad/path_agent"], "NAME_agent"),
+    ]:
+        monkeypatch.setattr(sys, "argv", args + tail)
+        with pytest.raises(SystemExit) as error:
+            broker.main()
+        assert error.value.code == 2 and message in capsys.readouterr().err
+
+
+def test_explicit_project_keeps_home_scope_outside_root_and_honors_opt_out(tmp_path, monkeypatch):
+    account = pwd.getpwuid(os.getuid())
+    home = tmp_path / "home"
+    project = open_project(home / "projects", "Foo")
+    root = tmp_path / "separate"
+    monkeypatch.setattr(broker.pwd, "getpwuid", lambda uid: SimpleNamespace(pw_name=account.pw_name, pw_dir=str(home)))
+    seen = []
+    monkeypatch.setattr(local_messages, "_candidates", lambda scopes, *a: seen.append(scopes) or [CANDIDATE])
+    monkeypatch.setattr(broker.claude_sessions, "live_sessions", lambda *a, **k: [])
+    request = dict(REQUEST, dry_run=True)
+    assert _round_trip(os.getuid(), request, projects=set(), root=root) == {"state": "refused"}
+    assert _round_trip(os.getuid(), request, root=root) == {"state": "would_send"}
+    assert seen == [{scope_id("local", account.pw_name, str(project)): str(project)}]
+    open_project(root, "Foo")  # A second copy must not bypass the explicit project's opt-out.
+    (project / "project.yaml").write_text("version: 1\nrepos: {}\nmessaging: false\n")
+    for where in (None, root, home / "projects"):
+        assert _round_trip(os.getuid(), request, root=where) == {"state": "refused"}
+    assert len(seen) == 1
 
 
 def test_only_allowlisted_named_project_is_looked_up(monkeypatch, private_receipts):
@@ -225,6 +388,7 @@ def test_root_listener_and_distinct_accounts_with_same_socket_group(monkeypatch)
     clients = [
         (other, REQUEST, {"state": "denied"}),
         (caller, dict(REQUEST, project="Other_agent"), {"state": "refused"}),
+        (caller, dict(REQUEST, project="New_agent", dry_run=True), {"state": "would_send"}),
         (caller, dict(REQUEST, project="Shell_agent"), {"state": "absent"}),
         (caller, REQUEST, {"state": "accepted", "id": "01234567"}),
     ]
@@ -244,6 +408,14 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
 """
     with TemporaryDirectory(prefix="sc-msg-") as directory:
         os.chmod(directory, 0o755)
+        # Both manifests are readable. Only one directory belongs to the worker.
+        for name in ("Other_agent", "New_agent"):
+            project = Path(directory) / name
+            project.mkdir()
+            project.chmod(0o755)
+            (project / "project.yaml").write_text("version: 1\nrepos: {}\n")
+            (project / "project.yaml").chmod(0o644)
+        os.chown(Path(directory) / "New_agent", worker.pw_uid, worker.pw_gid)
         path = str(Path(directory) / "socket")
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
             listener.bind(path)
@@ -254,7 +426,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
             monkeypatch.setattr(broker, "new_message_id", lambda: "01234567")
 
             def candidates(scopes, *_args):
-                if next(iter(scopes.values())).endswith("/" + PROJECT):
+                if next(iter(scopes.values())).endswith(("/" + PROJECT, "/New_agent", "/Other_agent")):
                     return [CANDIDATE]
                 return []
 
@@ -274,7 +446,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
                     for _ in clients:
                         conn, _ = listener.accept()
                         with conn:
-                            broker.serve_connection(conn, caller.pw_uid, PROJECTS | {"Shell_agent"})
+                            broker.serve_connection(conn, caller.pw_uid, PROJECTS | {"Shell_agent"}, Path(directory))
                 except BaseException:
                     os._exit(1)
                 os._exit(0)
