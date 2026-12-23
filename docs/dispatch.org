@@ -61,6 +61,15 @@ Submission prints JSON containing the dispatch ID, pinned commit, private artifa
 The dispatch ID is distinct from the numeric Slurm job ID.
 Use =--dry-run= to validate the request and inspect the planned submission without writing artifacts or contacting Slurm.
 
+For an ordinary batch job, dispatch records =SLURM_CLUSTER_NAME= when available.
+If the login shell lacks it, dispatch runs =scontrol show config= once before staging the job and accepts a single unambiguous =ClusterName=.
+The lookup has its own limit of five seconds or the shorter =--timeout=.
+Dry runs, pool steps and submissions routed with =SBATCH_CLUSTERS= or =SLURM_CLUSTERS= skip this lookup.
+If the lookup fails, a reply such as =123;brc= from =sbatch --parsable= still identifies the job and cluster.
+A bare job ID with no known cluster or a reply that contradicts the recorded cluster gives =submission_unknown= and exit 3.
+Keep the job ID and reconcile the dispatch comment before retrying.
+Readers never fill in a missing cluster from the current shell or a worker result.
+
 #+begin_src shell
 sucoder dispatch --root /shared/private/dispatch status <dispatch-id>
 sucoder dispatch --root /shared/private/dispatch wait <dispatch-id> --timeout 60
@@ -91,6 +100,17 @@ The request reserves a 120-second early TERM window and refuses time limits shor
 
 The scheduler allocation ends when the worker supervisor exits.
 The coordinator can use the recorded native job ID with Slurm's cancellation tools; dispatch does not keep a persistent allocation alive.
+
+** Check a login-node submission offline
+
+From the repository root in the development environment, run the following test with a simulated scheduler.
+
+#+begin_src shell
+python -m pytest -q tests/test_dispatch.py::test_login_node_cluster_binds_receipt_and_result
+#+end_src
+
+With ~ClusterName = brc~ and a bare job ID of =123=, the manifest, submission receipt and scheduler source all record =brc=.
+The test checks that =result= and =wait= accept the matching worker even when the reader's shell names another cluster.
 
 * State and results
 

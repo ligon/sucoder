@@ -41,6 +41,8 @@ def test_help_states_exit_codes_and_unknown_submission_reconciliation(monkeypatc
     _no_interactive(monkeypatch)
     submit = _help_words("submit")
     assert "3 submission_unknown" in submit
+    assert "scontrol show config" in submit
+    assert "job ID without a known cluster" in submit
     assert "never resubmit blindly" in submit
     assert "sucoder-dispatch:DISPATCH_ID" in submit
     wait = _help_words("wait")

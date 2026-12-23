@@ -428,13 +428,114 @@ def test_foreign_receipt_never_queries_scheduler(source, monkeypatch, key, value
     assert observed["submission_state"] == "unreadable" and not calls
 
 
-def test_missing_cluster_does_not_query_arbitrary_current_cluster(source, monkeypatch):
-    monkeypatch.delenv("SLURM_CLUSTER_NAME")
-    scheduler(monkeypatch, response="123")
+def cluster_probe(monkeypatch, reply=(0, "ClusterName             = brc\n", "")):
+    """Start on a login node and intercept only the configuration lookup."""
+    for key in ("SLURM_CLUSTER_NAME", "SLURM_CLUSTERS", "SBATCH_CLUSTERS"):
+        monkeypatch.delenv(key, raising=False)
+    real_run = dispatch._run
+    probes = []
+
+    def run(argv, **kwargs):
+        if argv[0] != "scontrol":
+            return real_run(argv, **kwargs)
+        probes.append((argv, kwargs["timeout"]))
+        if isinstance(reply, Exception):
+            raise reply
+        return subprocess.CompletedProcess(argv, *reply)
+
+    monkeypatch.setattr(dispatch, "_run", run)
+    return probes
+
+
+def test_login_node_cluster_binds_receipt_and_result(source, monkeypatch):
+    probes = cluster_probe(monkeypatch, (0, "Other = value\nClusterName             = brc\nDebugFlags = NONE\n", ""))
+    calls = scheduler(monkeypatch, response="123\n")
     report = dispatch.submit(**source)
+    assert report["cluster"] == "brc" and report["state"] == "submitted"
+    assert probes == [(["scontrol", "show", "config"], 5)] and len(calls) == 1
+    directory = Path(report["directory"])
+    for name in ("manifest.json", "scheduler-source.json", "submission.json"):
+        assert json.loads((directory / name).read_text())["cluster"] == "brc"
+    manifest = json.loads((directory / "manifest.json").read_text())
+    assert manifest["scope"] == dispatch.scope_id("brc", str(os.getuid()), str(source["repo"]), report["dispatch_id"])
+
+    record = worker_record(report, cluster="brc", state="succeeded", exit_code=0, supervisor_exit_code=0)
+    for name in ("status.json", "result.json"):
+        (directory / name).write_text(json.dumps(record))
+    monkeypatch.setenv("SLURM_CLUSTER_NAME", "other")
+    queries = []
+
+    def queue(argv, **kwargs):
+        queries.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "123|%s|COMPLETED|n35\n" % os.getuid(), "")
+
+    monkeypatch.setattr(dispatch, "_run", queue)
+    assert dispatch.read_result(directory)["result"] == record
+    observed = dispatch.wait(directory, timeout=0)
+    assert observed["worker"] == observed["result"] == record
+    assert observed["state"] == "succeeded" and not observed["wait_timed_out"]
+    assert len(queries) == 1 and queries[0][0] == "squeue" and "--clusters=brc" in queries[0]
+
+
+@pytest.mark.parametrize("reply", [
+    FileNotFoundError(), subprocess.TimeoutExpired("scontrol", 2), UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad"),
+    (1, "ClusterName = brc\n", ""), (0, "ClusterName = brc\n", "partial output"),
+    (0, "SlurmctldHost = brc\n", ""), (0, "ClusterName = \n", ""),
+    (0, "ClusterName = brc,other\n", ""), (0, "ClusterName = ALL\n", ""),
+    (0, "ClusterName = brc\nClusterName = other\n", ""),
+])
+def test_cluster_probe_failure(source, monkeypatch, reply):
+    probes = cluster_probe(monkeypatch, reply)
+    calls = scheduler(monkeypatch, response="123;remote")
+    report = dispatch.submit(**source, timeout=2)
+    assert probes == [(["scontrol", "show", "config"], 2)] and len(calls) == 1
+    assert report["state"] == "submitted" and report["cluster"] == "remote"
+    assert json.loads((Path(report["directory"]) / "manifest.json").read_text())["cluster"] is None
+
+
+@pytest.mark.parametrize("setting", ["dry_run", "SLURM_CLUSTER_NAME", "SLURM_CLUSTERS", "SBATCH_CLUSTERS"])
+def test_cluster_probe_skipped(source, monkeypatch, setting):
+    probes = cluster_probe(monkeypatch)
+    dry = setting == "dry_run"
+    if not dry:
+        monkeypatch.setenv(setting, "remote")
+    calls = scheduler(monkeypatch, response="123" if setting == "SLURM_CLUSTER_NAME" else "123;remote")
+    report = dispatch.submit(**source, dry_run=dry)
+    assert not probes
+    if dry:
+        assert not calls and report["state"] == "dry_run" and not Path(report["directory"]).exists()
+    else:
+        assert len(calls) == 1 and report["state"] == "submitted" and report["cluster"] == "remote"
+
+
+def test_controller_conflicts_with_receipt(source, monkeypatch):
+    cluster_probe(monkeypatch)
+    calls = scheduler(monkeypatch, response="123;other")
+    report = dispatch.submit(**source)
+    assert report["state"] == "submission_unknown" and report["job_id"] == 123 and len(calls) == 1
+    assert "differs" in report["reason"]
+    monkeypatch.setattr(dispatch, "_run", lambda *args, **kw: pytest.fail("queried a conflicting receipt"))
+    assert dispatch.status(report["directory"])["submission_state"] == "unreadable"
+
+
+def test_missing_cluster_does_not_query_arbitrary_current_cluster(source, monkeypatch):
+    cluster_probe(monkeypatch, FileNotFoundError())
+    submissions = scheduler(monkeypatch, response="123")
+    report = dispatch.submit(**source)
+    assert report["state"] == "submission_unknown" and len(submissions) == 1
+    assert "cluster" in report["reason"]
+    directory = Path(report["directory"])
+    assert json.loads((directory / "submission.json").read_text()) == report
+    for receipt in (report, json.loads((directory / "scheduler-source.json").read_text())):
+        assert receipt["job_id"] == 123 and receipt["cluster"] is None
+    record = worker_record(report, cluster="brc", state="succeeded", exit_code=0)
+    (directory / "result.json").write_text(json.dumps(record))
+    monkeypatch.setenv("SLURM_CLUSTER_NAME", "unrelated")
     calls = []
     monkeypatch.setattr(dispatch, "_run", lambda *args, **kwargs: calls.append(args))
-    observed = dispatch.status(report["directory"])
+    assert dispatch.read_result(directory)["result_state"] == "unreadable"
+    observed = dispatch.wait(directory, timeout=0)
+    assert observed["wait_timed_out"] and observed["result"] is None
     assert observed["scheduler"]["state"] == "unknown_source" and not calls
 
 
