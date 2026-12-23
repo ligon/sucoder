@@ -72,6 +72,15 @@ sucoder dispatch --root /shared/private/dispatch result <dispatch-id>
 It propagates a failed result's exit code when available; a timeout or a failed result without one exits 3.
 A worker's own exit code can coincide with 2, 3 or 4, so the printed JSON is authoritative.
 An empty queue query never establishes successful completion.
+For an ordinary batch job, =status= checks the recorded cluster with =squeue= first.
+An empty successful reply or exit 1 with empty output and only =slurm_load_jobs error: Invalid job id specified= on stderr permits a =sacct= lookup within the same timeout.
+Other queue errors leave the scheduler observation unconfirmed.
+Slurm can reuse a job number, so =status= asks for duplicate records and checks the parent allocation against the cluster, job ID, uid, job name and exact =slurm.log= path.
+The submission second must fall between the recorded start of =sbatch= and the receipt of its reply, inclusive at whole-second precision.
+Missing evidence or more than one matching parent leaves the outcome unknown.
+Only a matching =COMPLETED= parent with exit code =0:0= confirms scheduler completion.
+The worker result remains a separate observation.
+
 =status=, =result= and =logs= exit 2 for an invalid dispatch ID or record; =result= exits 0 with =result_state= =missing= while the worker runs.
 A timed-out or malformed submission receipt is =submission_unknown=, because Slurm may already have accepted the job.
 =submit= exits 0 when submitted or for a valid dry run, 1 when =sbatch= could not be run (no job exists), 2 for a refused request and 3 for =submission_unknown=.
