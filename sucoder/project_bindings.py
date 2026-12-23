@@ -50,15 +50,18 @@ def _url_protocol(url: str) -> str:
     raise ValueError("Use an HTTPS, SSH, or absolute file:// project clone URL")
 
 
-def _read_manifest(data: bytes):
+def parse_manifest(data: bytes):
+    """Validate project policy and member declarations without resolving any repositories."""
     try:
         document = yaml.load(data, Loader=_ManifestLoader)
     except yaml.YAMLError as exc:
         raise ValueError("Invalid project.yaml: " + str(exc)) from exc
-    if (not isinstance(document, dict) or set(document) != {"version", "repos"}
+    if (not isinstance(document, dict) or set(document) - {"messaging"} != {"version", "repos"}
             or type(document["version"]) is not int or document["version"] != 1
             or not isinstance(document["repos"], dict)):
         raise ValueError("project.yaml requires version: 1 and a repos mapping")
+    if type(document.get("messaging", True)) is not bool:
+        raise ValueError("messaging in project.yaml must be a boolean")
     members = document["repos"]
     for name, spec in members.items():
         if not isinstance(name, str) or not _NAME.fullmatch(name) or name in _RESERVED:
@@ -72,7 +75,11 @@ def _read_manifest(data: bytes):
             _url_protocol(spec["url"])
         if "commit" in spec and not _COMMIT.fullmatch(spec["commit"]):
             raise ValueError(f"{name} requires a full Git commit ID")
-    return members
+    return document
+
+
+def _read_manifest(data: bytes):
+    return parse_manifest(data)["repos"]
 
 
 def _git(repo, *args, protocol=""):

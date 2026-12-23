@@ -23,11 +23,13 @@ from .codex_remote_client import RemoteError, process_start
 from .codex_state import scope_id
 from .dispatch_protocol import atomic_json
 from .messaging import frame, frame_header, new_message_id, sanitize_reply
+from .project_bindings import parse_manifest
 
 ENDPOINT = "/run/sucoder-local-message.sock"
 RECEIPTS = Path("/var/lib/sucoder-local-message")
 MAX_TEXT = 8192
 MAX_FRAME = 65536
+MAX_PROJECT_YAML = 256 * 1024
 ADMISSION_TIMEOUT = 3
 REPLY_TIMEOUT = 30
 CODEX = None  # --codex: the operator's Codex binary for resume's login check
@@ -113,20 +115,64 @@ def _save_receipt(msg_id, entry):
     _save_private(RECEIPTS, msg_id + ".json", entry)
 
 
-def _send(caller_uid, projects, request):
+def _messaging_enabled(project):
+    """Check one direct child, pinning each directory without following links."""
+    if project.anchor != "/" or ".." in project.parts:
+        return False
+    flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open("/", flags)
+    try:
+        for part in project.parts[1:]:
+            child = os.open(part, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        if os.fstat(directory).st_uid != os.getuid():
+            return False
+        fd = os.open("project.yaml", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    finally:
+        os.close(directory)
+    with os.fdopen(fd, "rb") as manifest:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_PROJECT_YAML:
+            return False
+        data = manifest.read(MAX_PROJECT_YAML + 1)
+    return len(data) <= MAX_PROJECT_YAML and parse_manifest(data).get("messaging", True)
+
+
+def _admitted_scope(name, projects, projects_root):
+    """Select the operator's path once for discovery or receipt lookup."""
+    if not _project_name(name):
+        return None
+    explicit = name in projects
+    if not explicit and projects_root is None:
+        return None
+    # Explicit names keep the launcher's home directory, even with a different
+    # projects root. Never fall back to a second directory of the same name.
+    scope = _project_scope(name) if explicit else _project_scope(name, projects_root)
+    try:
+        return scope if _messaging_enabled(Path(scope[1])) else None
+    except FileNotFoundError:
+        # Legacy --project entries did not require a manifest.
+        return scope if explicit else None
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+        return None
+
+
+def _send(caller_uid, projects, request, projects_root=None):
     if set(request) != {"project", "text", "dry_run"} or type(request["dry_run"]) is not bool:
         return {"state": "invalid"}
     name = request["project"]
     if not _project_name(name) or not _valid_text(request["text"]):
         return {"state": "invalid"}
-    if name not in projects:
+    admitted = _admitted_scope(name, projects, projects_root)
+    if admitted is None:
         return {"state": "refused"}
 
     # Only look in the approved managed project, never the mirror of the same
     # name, arbitrary loaded thread UUIDs, or a cluster/tmux fallback.
     agent = pwd.getpwuid(os.getuid())
-    project = str(Path(agent.pw_dir) / "projects" / name)
-    scopes = {scope_id("local", agent.pw_name, project): project}
+    scope, project = admitted
+    scopes = {scope: project}
     try:
         candidates = local_messages._candidates(scopes, None, None)
     except (OSError, ValueError, KeyError, RemoteError):
@@ -307,10 +353,11 @@ def _load_reply_receipt(msg_id):
     return _load_private(RECEIPTS, msg_id + ".json")
 
 
-def _project_scope(name):
+def _project_scope(name, projects_root=None):
     """The managed Codex scope and path of an allowlisted NAME_agent project."""
     agent = pwd.getpwuid(os.getuid())
-    project = str(Path(agent.pw_dir) / "projects" / name)
+    root = Path(agent.pw_dir) / "projects" if projects_root is None else projects_root
+    project = str(root / name)
     return scope_id("local", agent.pw_name, project), project
 
 
@@ -341,11 +388,11 @@ def _log_outcome(route, outcome, reason, error=None, project=None):
         pass
 
 
-def _owned_receipt(caller_uid, projects, msg_id):
-    """``(entry, project)`` for the caller's own receipt of an allowlisted project.
+def _owned_receipt(caller_uid, projects, msg_id, projects_root=None):
+    """Return the caller's own receipt and its currently admitted name, scope and path.
 
     Otherwise ``(None, response)``. A foreign, unknown, unsafe or revoked ID
-    gets the same hidden response, and nothing outside the receipt is read.
+    gets the same hidden response. Check ownership before reading project policy.
     """
     try:
         entry = _load_reply_receipt(msg_id)
@@ -358,18 +405,22 @@ def _owned_receipt(caller_uid, projects, msg_id):
         return None, hidden
     recipient = entry.get("recipient")
     name = recipient.get("mirror") if isinstance(recipient, dict) else None
-    if not isinstance(name, str) or not name.startswith("local:") or name[6:] not in projects:
+    if not isinstance(name, str) or not name.startswith("local:"):
         return None, hidden
-    return entry, name[6:]
+    admitted = _admitted_scope(name[6:], projects, projects_root)
+    if admitted is None:
+        return None, hidden
+    return entry, (name[6:], *admitted)
 
 
-def _reply(caller_uid, projects, request):
+def _reply(caller_uid, projects, request, projects_root=None):
     msg_id = request.get("id")
     if set(request) != {"operation", "id"} or not isinstance(msg_id, str) or not replies.valid_message_id(msg_id):
         return {"state": "invalid"}
-    entry, name = _owned_receipt(caller_uid, projects, msg_id)
+    entry, target = _owned_receipt(caller_uid, projects, msg_id, projects_root)
     if entry is None:
-        return name
+        return target
+    name, scope, project = target
     header, line, stamp = entry.get("header"), entry.get("frame"), entry.get("sent_epoch")
     if (not isinstance(header, str) or not header.startswith("[message " + msg_id + " ")
             or not isinstance(line, str) or not line.startswith(header + " ")
@@ -384,8 +435,8 @@ def _reply(caller_uid, projects, request):
 
     try:
         if "local_claude" in entry:
-            return claude_sessions.broker_answer(entry, _project_scope(name)[1], why=why)
-        if Path(entry["local_codex"]["run"]).parent.name != _project_scope(name)[0]:
+            return claude_sessions.broker_answer(entry, project, why=why)
+        if Path(entry["local_codex"]["run"]).parent.name != scope:
             _unavailable("reply", "scope", project=name)
             return {"state": "unavailable"}
         return local_messages.broker_answer(entry, why=why)
@@ -394,16 +445,20 @@ def _reply(caller_uid, projects, request):
         return {"state": "unavailable"}
 
 
-def _resume(caller_uid, projects, request):
+def _resume(caller_uid, projects, request, projects_root=None):
     """Bring back the receipt's own conversation; the caller names nothing else."""
     msg_id = request.get("id")
     if (set(request) - {"retry"} != {"operation", "id", "dry_run"} or type(request["dry_run"]) is not bool
             or type(request.get("retry", False)) is not bool
             or not isinstance(msg_id, str) or not replies.valid_message_id(msg_id)):
         return {"state": "invalid"}
-    entry, name = _owned_receipt(caller_uid, projects, msg_id)
+    entry, target = _owned_receipt(caller_uid, projects, msg_id, projects_root)
     if entry is None:
-        return name
+        return target
+    name, scope, project = target
+    # The resume user unit only knows the launcher's home projects directory.
+    if (scope, project) != _project_scope(name):
+        return {"state": "not_found"}
     if "local_claude" in entry:
         # Resume brings back Codex conversations only; a Claude session is never started.
         _unavailable("resume", "claude_session", project=name)
@@ -415,7 +470,7 @@ def _resume(caller_uid, projects, request):
 _OPERATIONS = {"reply": _reply, "resume": _resume}
 
 
-def serve_connection(conn, caller_uid, projects):
+def serve_connection(conn, caller_uid, projects, projects_root=None):
     """Serve one accepted connection. Admission happens before reading text."""
     try:
         uid = _peer_uid(conn)
@@ -427,7 +482,7 @@ def serve_connection(conn, caller_uid, projects):
             request = _read_frame(conn, ADMISSION_TIMEOUT)
             name = request.get("operation")
             operation = _OPERATIONS.get(name, _send) if isinstance(name, str) else _send
-            response = operation(uid, projects, request)
+            response = operation(uid, projects, request, projects_root)
         except (ValueError, RecursionError):
             response = {"state": "invalid"}
         _write_frame(conn, response)
@@ -717,12 +772,17 @@ def main():
     global CODEX
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--caller-uid", type=int, required=True)
-    parser.add_argument("--project", action="append", required=True)
+    parser.add_argument("--project", action="append", default=[], help="explicit NAME_agent under ~/projects (repeatable)")
+    parser.add_argument("--projects-root", type=Path, help="admit agent-owned NAME_agent projects directly under this directory")
     parser.add_argument("--codex", help="absolute Codex binary for resume's login check (default: codex on PATH)")
     args = parser.parse_args()
     uid = os.getuid()
     if uid == 0 or uid != os.geteuid() or args.caller_uid <= 0 or args.caller_uid == uid:
         parser.error("run as the non-root agent, with a distinct non-root caller UID")
+    if not args.project and args.projects_root is None:
+        parser.error("specify --projects-root or at least one --project")
+    if args.projects_root is not None and (args.projects_root.anchor != "/" or ".." in args.projects_root.parts):
+        parser.error("--projects-root must be an absolute path without '..'")
     if not all(_project_name(project) for project in args.project):
         parser.error("allowlist entries must be NAME_agent project names")
     try:
@@ -737,7 +797,7 @@ def main():
     # or the login check would silently use whatever codex is on PATH.
     importlib.import_module("sucoder.local_message_broker").CODEX = args.codex
     with socket.socket(fileno=os.dup(0)) as conn:
-        serve_connection(conn, args.caller_uid, frozenset(args.project))
+        serve_connection(conn, args.caller_uid, frozenset(args.project), args.projects_root)
 
 
 if __name__ == "__main__":

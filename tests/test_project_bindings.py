@@ -149,7 +149,23 @@ def test_preserve_occupied_names(layout, kind):
             assert path.is_symlink()
 
 
+@pytest.mark.parametrize("enabled", ["true", "false"])
+def test_messaging_policy_does_not_change_project_members(layout, enabled):
+    root, mirrors, source = layout
+    manifest(root, Tool={"mirror": "Source"})
+    path = root / "project.yaml"
+    path.write_text(path.read_text() + f"messaging: {enabled}\n")
+    bindings.apply_project(root, mirrors, {})
+    assert (root / "Tool").resolve() == source
+    assert not (root / "messaging").exists()
+
+
 @pytest.mark.parametrize("contents", [
+    "version: 1\nrepos: {}\nmessaging: 'false'",
+    "version: 1\nrepos: {}\nmessaging: 1",
+    "version: 1\nrepos: {}\nmessaging: null",
+    "version: 1\nrepos: {}\nmessaging: false\nmessaging: true",
+    "version: 1\nrepos: {}\nmessages: false",
     "version: true\nrepos: {}",
     "version: 1\nrepos: []",
     "version: 1\nrepos: {A: {mirror: X}, A: {mirror: Y}}",

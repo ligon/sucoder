@@ -319,7 +319,7 @@ def test_root_claude_messaging_through_the_shipped_broker_units(claude_binary):
             "sucoder-local-message@.service", [
                 ("User=coder", "User=" + worker.pw_name), ("Group=coder", "Group=" + group[worker.pw_name]),
                 ("ExecStart=/opt/sucoder/venv/bin/python -I -m sucoder.local_message_broker --caller-uid 1003 "
-                 "--project SuCoder_agent --codex /usr/local/bin/codex",
+                 "--projects-root /home/coder/projects --codex /usr/local/bin/codex",
                  "ExecStart=%s -I -m sucoder.local_message_broker --caller-uid %d %s" % (python, caller.pw_uid, allow))]),
     }
     root = Path(tempfile.mkdtemp(prefix="sc167-", dir="/tmp"))

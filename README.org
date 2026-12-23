@@ -368,6 +368,10 @@ repos:
     mirror: DataTools
 #+end_src
 
+On hosts with [[*Local project messaging from a distinct account][local project messaging]], add =messaging: false= alongside =version= to opt this project out.
+The broker reads the working file on each connection.
+Use a launcher with support for this key before adding it to the manifest.
+
 From inside the agent project run =sucoder project --apply=, or run =sucoder project Analysis --apply= by name.
 Use the named form when your shell is inside a linked member: its physical working directory belongs to that repository.
 Apply reads the working copy of the manifest, including uncommitted edits.
@@ -1593,7 +1597,36 @@ An attention-cache entry does not authorize sending.
 For an already-loaded local Codex project, or a Claude Code session the project launcher started (see [[*Claude Code sessions][Claude Code sessions]] below), the operator can opt into the separate Linux local message broker in [[file:examples/local-message-broker/][the sample systemd units]].
 The listener runs under the system manager and the per-connection service runs as the configured local agent, not as root.
 The socket mode controls reachability, but only the configured peer UID can submit a request.
-The service owns a fixed allowlist of =NAME_agent= projects and does not accept caller-supplied paths, thread IDs, or arbitrary Codex operations.
+The operator chooses the projects root in the service unit.
+The caller can name a project but cannot choose a path, thread ID or arbitrary Codex operation.
+
+The sample unit sets =--projects-root /home/coder/projects=.
+It admits each direct =NAME_agent= directory owned by the service account with a valid version-one =project.yaml=.
+The broker checks only the requested name, refuses symlinks along the path and requires a regular manifest of at most 256 KiB.
+It never applies repository bindings.
+A newly launched =sucoder project Analysis= becomes eligible as =local:Analysis_agent= without a unit edit or restart.
+Delivery still requires one reachable conversation.
+
+To opt out, set the top-level boolean =messaging: false= in that project's working =project.yaml=.
+For example, a project without members can use the following manifest.
+
+#+begin_src yaml
+version: 1
+messaging: false
+repos: {}
+#+end_src
+
+The next connection refuses a send or dry run and hides saved receipts from delegated reply and resume requests.
+Remove the key or use =messaging: true= to return to the operator's policy.
+This key cannot admit a project outside that policy.
+Anyone who can edit the project can change its preference, so use explicit names if the operator needs a fixed list.
+
+The repeatable =--project NAME_agent= still selects that name under the agent's =~/projects=, even when the configured root is elsewhere.
+An explicit name takes precedence over a same-named project in another root.
+It can be used without a manifest for compatibility.
+An existing manifest must be valid and its opt-out still applies.
+Use only =--project= entries to retain a fixed list, or combine them with =--projects-root=.
+The resume user unit only supports the launcher's home projects directory.
 
 Before enabling, review both units, adapt the account, UID, group, allowlist and absolute Python path, and use an operator-owned SuCoder installation and unit files outside agent-writable directories.
 Keep the listener on =/run/sucoder-local-message.sock= and leave =PrivateTmp= off so the service sees the existing local Codex sockets.
@@ -1602,14 +1635,16 @@ It does not rely on Coordinator being unable to read or write the agent's projec
 After installing the reviewed units, the operator can load them with =systemctl daemon-reload= and start =sucoder-local-message.socket=.
 Do not enable the route before verifying it from the intended Coordinator runtime.
 
-From a Coordinator login on the same host, with =agent_user: coder= and the sample allowlist, test a dry run against one loaded top-level Codex conversation:
+From a Coordinator login on the same host, with =agent_user: coder= and the sample root, test a dry run against one loaded top-level Codex conversation.
 
 #+begin_src sh
 cd "$HOME"
-sucoder --no-agent-sudo message local:SuCoder_agent 'Review the pinned handoff' --dry-run
+sucoder --no-agent-sudo message local:SuCoder_agent --dry-run
 #+end_src
 
 The expected output is =would send to local:SuCoder_agent=, with no message delivered.
+Only a dry run addressed to =local:NAME_agent= can omit the message text.
+Older clients can supply text before =--dry-run=.
 An actual send prints =sent ID to local:SuCoder_agent= only after Codex acknowledges the request.
 This does not mean the recipient read or answered it.
 The broker uses the verified account name in the message header instead of =--from=.
@@ -1741,7 +1776,8 @@ Resume brings back Codex conversations only: =resume local:ID= with a Claude rec
 When the Codex conversation of an allowlisted project has ended, the same caller can bring it back through the same broker, with no operator relay.
 The caller names only a receipt ID it already owns; the broker resumes the conversation recorded in that receipt, as the agent account, as a headless owned Codex server that the operator can attach to and the broker can message.
 Resume never starts a fresh conversation, sends a message or starts a turn, and it never reveals the conversation's UUID, transcript or paths.
-Admission is unchanged: the broker's single caller UID and its =--project= allowlist, with the same hidden answer as =peek --reply local:= for a foreign or unknown ID.
+The broker rechecks the caller UID and current [[*Local project messaging from a distinct account][project policy]].
+A revoked project gets the same hidden answer as a foreign or unknown ID.
 
 #+begin_src sh
 cd "$HOME"

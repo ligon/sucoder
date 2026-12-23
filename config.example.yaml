@@ -1,6 +1,10 @@
 human_user: <your-username>
 agent_user: coder
 agent_group: coder
+# The operator sets --projects-root /home/coder/projects or explicit --project
+# names in the local message service. To opt a project out, put the top-level
+# boolean "messaging: false" in that project's project.yaml. It takes effect
+# on the next delegated connection.
 mirror_root: /var/tmp/coder-mirrors
 # Dream jobs require advisory locks here; on NFS without flock support, choose
 # storage with lock support (for example, the cluster's scratch filesystem).
