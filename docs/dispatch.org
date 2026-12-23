@@ -96,6 +96,9 @@ The coordinator can use the recorded native job ID with Slurm's cancellation too
 
 The worker discards inherited coordinator runtime/control bindings, uses the receiving allocation's own root and verifies its actual filesystem.
 Its writable home, agent state, temporary files and caches live on local storage.
+The worker sets =DVC_SITE_CACHE_DIR= to =$XDG_CACHE_HOME/dvc= under its private home so DVC's site database and sidecars stay inside the job root.
+An open directory whose name ends in =.db= or =.sqlite= supplies no database evidence.
+For example, a directory handle for =KEGG.db= is harmless, while an open =KEGG.db/cache.db= outside the worker root still fails the placement check.
 Observed agent database, WAL and SHM descriptors must be local; misplaced or unreadable placement evidence refuses successful completion.
 No observed SQLite is reported explicitly and is not presented as proof that an agent never opens SQLite.
 
