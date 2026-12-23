@@ -202,6 +202,26 @@ def _resources(values, shutdown_seconds=120):
     return values
 
 
+def _configured_cluster(timeout: float) -> Optional[str]:
+    """Identify the local submission cluster when a login shell lacks it."""
+    # A routed sbatch can select a different cluster from the local controller.
+    if os.environ.get("SBATCH_CLUSTERS") or os.environ.get("SLURM_CLUSTERS"):
+        return None
+    # Use inventory's bounded lookup without its remote queue query
+    # (dispatch-submission-cluster ledger, sections 2 and 5).
+    try:
+        config = _run(["scontrol", "show", "config"], timeout=min(timeout, 5))
+    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
+        return None  # A qualified sbatch reply can still supply the cluster.
+    if config.returncode or config.stderr:
+        return None
+    entries = [line for line in config.stdout.splitlines() if re.match(r"\s*ClusterName\b", line)]
+    if len(entries) != 1:
+        return None
+    match = re.fullmatch(r"\s*ClusterName\s*=\s*([A-Za-z0-9_.-]+)\s*", entries[0])
+    return match.group(1) if match and match.group(1).lower() != "all" else None
+
+
 def submit(repo, ref, task_file, agent, executable, resources, *, model=None,
            directory_root=None, local_disk_root="/local", source_agent_home=None,
            source_claude_user_config=None, required_evidence=None, snapshot_minutes=10,
@@ -272,6 +292,8 @@ def submit(repo, ref, task_file, agent, executable, resources, *, model=None,
     dispatch_id = _execution["dispatch_id"] if _execution is not None else uuid.uuid4().hex
     directory = root / dispatch_id
     cluster = os.environ.get("SLURM_CLUSTER_NAME") or None
+    if cluster is None and _execution is None and not dry_run:
+        cluster = _configured_cluster(timeout)
     manifest = dict(schema_version=SCHEMA_VERSION, dispatcher_version=__version__, adapter_version=1,
                     requested_model=model, required_evidence=required_evidence, created_at=time.time(), dispatch_id=dispatch_id, uid=os.getuid(),
                     directory=str(directory), cluster=cluster, repo=str(repo), commit=commit,
@@ -369,7 +391,7 @@ def submit(repo, ref, task_file, agent, executable, resources, *, model=None,
     # the managed runner a nonempty sys.executable for its own subprocess.
     _private_write(directory / "batch.sh", _batch_script(python, directory / "worker.py", directory / "manifest.json"), True)
     _write_json(directory / "digests.json", {name: hashlib.sha256((directory / name).read_bytes()).hexdigest() for name in ["task.txt", "prepare.sh", "snapshot.sh", "runner.py", "worker.py", "dispatch_protocol.py", "dispatch_artifacts.py", "environment.json", "manifest.json"] + project_files})
-    # Persist the token before contacting Slurm. A crash here is conservatively unknown.
+    # Persist the token before launching the job. A crash here is conservatively unknown.
     report["state"] = "submission_unknown"
     report["submission_started_at"] = time.time()
     _write_json(directory / "submission.json", report)
@@ -396,6 +418,9 @@ def submit(repo, ref, task_file, agent, executable, resources, *, model=None,
                 report.update(state="submission_unknown", reason="sbatch receipt cluster differs from submitting cluster; reconcile before retrying")
             elif response.returncode:
                 report.update(state="submission_unknown", reason="sbatch returned a receipt with nonzero exit; reconcile before retrying", returncode=response.returncode)
+            elif receipt_cluster is None:
+                report.update(state="submission_unknown",
+                              reason="sbatch returned a job ID without a known cluster. Reconcile before retrying.")
             else:
                 report["state"] = "submitted"
         else:

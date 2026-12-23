@@ -410,6 +410,10 @@ maximum 300) for each Git/WIP publication. Larger values extend the early
 shutdown window to at least that budget plus 60 seconds; managed-state
 checkpoint and process-cleanup timeouts remain separate.
 
+On a login node without =SLURM_CLUSTER_NAME=, =dispatch submit= checks the local cluster with =scontrol show config= before submitting an ordinary batch job.
+If the cluster is still unknown after =sbatch= returns a job ID, =submit= keeps the ID and exits 3 with =submission_unknown=.
+Check the dispatch comment in Slurm before retrying.
+
 See [[file:docs/dispatch.org][headless dispatch]] for the complete submission,
 status, wait and result commands and the supported state guarantees.
 

@@ -59,6 +59,9 @@ LOCAL_DISK_ROOT_HELP = "Receiving node's local-disk parent; the receiving job us
     "Exit status: 0 submitted, or a valid --dry-run.  1 sbatch could not be run, so no job exists.  "
     "2 request refused before submission (JSON state error) or a usage error.  "
     "3 submission_unknown: Slurm may already have accepted the job.\n\n"
+    "For local submissions without SLURM_CLUSTER_NAME, dispatch tries scontrol show config "
+    "before sbatch (up to 5 seconds or the shorter --timeout).  A job ID without a known cluster "
+    "also gives exit 3.\n\n"
     "After exit 3 never resubmit blindly.  Look for the job comment sucoder-dispatch:DISPATCH_ID "
     "(squeue --me -o '%i %k' lists it while the job is queued or running) and reconcile first.\n\n" + DOCS))
 def submit(
