@@ -421,6 +421,22 @@ test command for the existing burst-job workflow, including private worker
 commits. See [[file:docs/dispatch-projects.org][project profiles and LSMS verification]]
 for the JSON schema, environment protections and acceptance sequence.
 
+** Local worker reservations
+
+The [[file:sucoder/dispatch_local_enrolled.py][EnrolledStore]] library counts every receipt without a result against its namespace's worker limit.
+An exact replay returns the stored receipt.
+For a new reservation, a trusted host can override =_occupies_enrolled_slot= to verify a protected close-out for the named direct replacement.
+Only a literal =False= excludes that one receipt from the count.
+The host must recheck its approval before claiming the worker in the same transaction.
+The original receipt and missing result stay intact, and RPC callers cannot request an exception.
+
+From the checkout, run this offline test in the project environment with an unprivileged account.
+At a limit of one, the ordinary store refuses a second worker, the reviewing host admits the approved replacement once, and replay starts no further worker.
+
+#+begin_src sh
+python -m pytest -q tests/test_dispatch_local_enrolled.py::test_only_the_approved_replacement_can_use_the_slot
+#+end_src
+
 * Configuration
 Skip this section if zero-config mode works for you.
 

@@ -483,6 +483,53 @@ def read_result(directory):
             "result_state": state, "result": result}
 
 
+_RETIRED_JOB = "slurm_load_jobs error: Invalid job id specified"
+_ACCOUNTING_FIELDS = "JobIDRaw,UID,State,ExitCode,Cluster,Submit,JobName,StdOut"
+
+
+def _accounting_status(receipt, output):
+    """Identify the original sbatch allocation even after Slurm reuses its ID."""
+    unverified = {"available": False, "state": "unknown_source",
+                  "reason": "accounting does not identify one original submission"}
+    started = receipt.get("submission_started_at")
+    observed = receipt.get("receipt_observed_at")
+    dispatch_id = receipt.get("dispatch_id")
+    directory = receipt.get("directory")
+    if (type(started) not in (int, float) or type(observed) not in (int, float)
+            or not 0 < started <= observed < math.inf
+            or not isinstance(dispatch_id, str) or not re.fullmatch(r"[0-9a-f]{32}", dispatch_id)
+            or not isinstance(directory, str) or not Path(directory).is_absolute()):
+        return unverified
+
+    job = str(receipt["job_id"])
+    expected_name = "sucoder-" + dispatch_id[:12]
+    expected_output = str(Path(directory) / "slurm.log")
+    parent = None
+    for line in output.splitlines():
+        fields = line.split("|", 7)  # StdOut is last and can itself contain a pipe.
+        if fields[0].startswith(job + "."):
+            continue  # Ignore steps even if --allocations did not suppress them.
+        if len(fields) != 8 or fields[0] != job:
+            return unverified
+        _, uid, state, code, cluster, submit, name, stdout = fields
+        if not re.fullmatch(r"[0-9]{1,19}", submit):
+            return unverified
+        # Slurm records whole seconds. Only discard an older or later allocation
+        # when its dispatch identity also differs from the one we submitted.
+        in_window = int(started) <= int(submit) <= observed
+        if not in_window and name != expected_name and stdout != expected_output:
+            continue
+        if (parent is not None or not in_window or uid != str(receipt["uid"])
+                or cluster != receipt["cluster"] or name != expected_name or stdout != expected_output
+                or not state.strip() or not re.fullmatch(r"[0-9]+:[0-9]+", code)
+                or (state == "COMPLETED" and code != "0:0")):
+            return unverified
+        parent = {"available": True, "state": state, "exit_code": code, "source": "sacct"}
+    if parent is None:
+        return {"available": True, "state": "unknown", "reason": "no matching allocation in accounting"}
+    return parent
+
+
 def _scheduler(receipt, timeout):
     timeout = _finite_seconds(timeout, "scheduler timeout")
     if receipt is None or not isinstance(receipt.get("job_id"), int):
@@ -493,27 +540,36 @@ def _scheduler(receipt, timeout):
     job = str(receipt["job_id"])
     if not receipt.get("cluster"):
         return {"available": False, "state": "unknown_source", "reason": "receipt names no cluster; no current-cluster job lookup attempted"}
-    cluster_args = ["--clusters=" + receipt["cluster"]]
+    target = ["--clusters=" + receipt["cluster"], "--jobs=" + job, "--noheader"]
     deadline = time.monotonic() + timeout
+    exhausted = {"available": False, "state": "unavailable", "reason": "scheduler deadline exhausted"}
     try:
-        query = _run(["squeue", *cluster_args, "--jobs=" + job, "--noheader", "--format=%i|%U|%T|%N"], timeout=max(0.001, deadline - time.monotonic()))
-        if query.returncode:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return exhausted
+        query = _run(["squeue", *target, "--format=%i|%U|%T|%N"], timeout=remaining)
+        retired = (query.returncode == 1 and not query.stdout
+                   and query.stderr in (_RETIRED_JOB, _RETIRED_JOB + "\n"))
+        if not retired and (query.returncode or query.stderr):
             return {"available": False, "state": "unavailable"}
-        for line in query.stdout.splitlines():
-            fields = line.strip().split("|")
-            if len(fields) == 4 and fields[0] == job and fields[1] == str(receipt["uid"]):
+        rows = query.stdout.strip().splitlines()
+        if rows:
+            fields = rows[0].split("|")
+            if (len(rows) == 1 and len(fields) == 4 and fields[0] == job
+                    and fields[1] == str(receipt["uid"]) and fields[2].strip()):
                 return {"available": True, "state": fields[2], "node": fields[3], "source": "squeue"}
-        if time.monotonic() >= deadline:
-            return {"available": False, "state": "unavailable", "reason": "scheduler deadline exhausted"}
-        query = _run(["sacct", *cluster_args, "--jobs=" + job, "--noheader", "--parsable2", "--format=JobIDRaw,UID,State,ExitCode"], timeout=max(0.001, deadline - time.monotonic()))
-        if query.returncode:
+            return {"available": False, "state": "unknown_source", "reason": "unexpected queue response"}
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return exhausted
+        query = _run(["sacct", *target, "--duplicates", "--allocations", "--parsable2",
+                      "--format=" + _ACCOUNTING_FIELDS],
+                     timeout=remaining, env=dict(os.environ, SLURM_TIME_FORMAT="%s"))
+        if query.returncode or query.stderr:
             return {"available": False, "state": "unavailable"}
-        for line in query.stdout.splitlines():
-            fields = line.strip().split("|")
-            if len(fields) >= 4 and fields[0] == job and fields[1] == str(receipt["uid"]):
-                return {"available": True, "state": fields[2], "exit_code": fields[3], "source": "sacct"}
-        return {"available": True, "state": "unknown", "reason": "job absent from queue and accounting; no result inferred"}
-    except (OSError, subprocess.TimeoutExpired):
+        return _accounting_status(receipt, query.stdout)
+    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
         return {"available": False, "state": "unavailable"}
 
 

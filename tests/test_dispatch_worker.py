@@ -175,6 +175,17 @@ def test_environment_rebinds_node_and_narrowly_inherits_credentials(staged):
                     "OPENAI_API_KEY", "PRIVATE_PARENT_SECRET", "GIT_CONFIG_COUNT", "PYTHONPATH")) & set(environment)
 
 
+def test_dvc_site_cache_is_private_to_the_receiving_worker(staged):
+    root = staged.disk / "job234" / "workers" / staged.manifest["dispatch_id"]
+    env = worker.environment_for(staged.manifest, {"DVC_SITE_CACHE_DIR": "/var/tmp/dvc"}, str(root))
+    cache = Path(env["DVC_SITE_CACHE_DIR"])
+    assert cache == Path(env["XDG_CACHE_HOME"]) / "dvc"
+    assert root in cache.resolve().parents and cache.is_dir()
+    assert cache.stat().st_mode & 0o077 == 0
+    (cache / "cache.db").touch()
+    assert worker.preserve_claude(staged.manifest, env["HOME"])["unsupported_stores"] == []
+
+
 def test_thread_budgets_come_from_receiving_allocation(staged):
     staged.manifest["resources"] = {"cpus": 2}
     environment = worker.environment_for(staged.manifest, {"SLURM_CPUS_PER_TASK": "3", "OMP_NUM_THREADS": "56"},
@@ -244,6 +255,19 @@ def test_claude_headless_runs_in_private_clone_and_preserves_text(staged):
     assert git(staged.source, "status", "--porcelain") == before
     assert git(staged.source, "rev-parse", "HEAD") == staged.manifest["commit"]
     assert (staged.control / "result.json").stat().st_mode & 0o077 == 0
+
+
+def test_shared_package_directory_does_not_stop_a_healthy_worker(staged):
+    package = staged.control / "KEGG.db"
+    package.mkdir()
+    executable = Path(staged.manifest["executable"])
+    executable.write_text(executable.read_text().replace(
+        "task = sys.stdin.read()", "fd = os.open(%r, os.O_RDONLY)\ntask = sys.stdin.read()" % str(package)))
+    code = fake_run(staged, {"SLURM_JOB_ID": "234", "PATH": os.environ["PATH"]})
+    result = json.loads((staged.control / "result.json").read_text())
+    assert code == 0, result["placement"]
+    assert result["state"] == "succeeded"
+    assert result["placement"]["sqlite"] == "not_observed"
 
 
 def test_process_exit_is_propagated_without_fabricating_placement(staged):

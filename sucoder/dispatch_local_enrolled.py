@@ -37,6 +37,15 @@ def future_timestamp(raw):
 
 
 class EnrolledStore(RecoveryStore):
+    def _occupies_enrolled_slot(self, db, enrollment, previous_id, *, now) -> bool:
+        """Count an unresolved receipt in the requested namespace.
+
+        Only a trusted host verifying a protected close-out for this exact
+        successor may return False. It must recheck the approval before
+        claiming the worker in the same transaction. Keep the old receipt.
+        """
+        return True
+
     def reserve_enrolled(self, enrollment, worker, peer_uid, body, *, now):
         """Atomically admit one exact operator attempt within its namespace budget."""
         if set(body) != REQUEST_FIELDS:
@@ -75,8 +84,9 @@ class EnrolledStore(RecoveryStore):
                     or now >= future_timestamp(enrollment["valid_until"])):
                 raise PermissionError("Enrollment not enabled or expired")
             active = sum(
-                json.loads(row["receipt"]).get("namespace") == enrollment["namespace"]
-                for row in db.execute("SELECT receipt FROM dispatch WHERE result IS NULL")
+                self._occupies_enrolled_slot(db, enrollment, row["dispatch_id"], now=now) is not False
+                for row in db.execute("SELECT dispatch_id, receipt FROM dispatch WHERE result IS NULL")
+                if json.loads(row["receipt"]).get("namespace") == enrollment["namespace"]
             )
             if active >= enrollment["max_concurrent"]:
                 raise PermissionError("Operator concurrency allowance is occupied")

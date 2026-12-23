@@ -392,7 +392,8 @@ def environment_for(manifest, inherited, root):
     for key, suffix in (("TMPDIR", "tmp"), ("XDG_CACHE_HOME", "cache"),
                         ("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"),
                         ("XDG_STATE_HOME", "state"), ("UV_CACHE_DIR", "cache/uv"),
-                        ("PIP_CACHE_DIR", "cache/pip"), ("npm_config_cache", "cache/npm")):
+                        ("PIP_CACHE_DIR", "cache/pip"), ("npm_config_cache", "cache/npm"),
+                        ("DVC_SITE_CACHE_DIR", "cache/dvc")):
         path = os.path.join(home, suffix)
         os.makedirs(path, mode=0o700, exist_ok=True)
         environment[key] = path
@@ -735,6 +736,29 @@ def terminal_proof_after_error(pid, proc_root, expected, deadline=None, exit_dea
     return proof
 
 
+def _directory_descriptor(descriptor, proc_root):
+    """Exclude only proven directories, never stat a potentially stalled store."""
+    flags = descriptor.get("flags", 0)
+    if flags & os.O_ACCMODE != os.O_RDONLY:
+        return False  # O_TMPFILE also includes the O_DIRECTORY bit.
+    if flags & os.O_DIRECTORY:
+        return True
+    if proc_root != "/proc" or "fd" not in descriptor:
+        return False
+    # A plain read-only open can also name a directory. Probe the kernel's
+    # magic link with O_PATH, never the pathname on the target filesystem.
+    # A closed or reused fd cannot excuse an unrelated database observation.
+    link = "/proc/%s/fd/%s" % (descriptor["pid"], descriptor["fd"])
+    try:
+        fd = os.open(link, os.O_PATH | os.O_DIRECTORY)
+        try:
+            return os.readlink("/proc/self/fd/%s" % fd) == descriptor["path"]
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+
+
 def inspect_placement(child, runner, root, home, proc_root="/proc", expected_environment=None,
                       ownership=None, manifest=None):
     """Reuse the managed runner's process/FD machinery, checking readability."""
@@ -816,6 +840,8 @@ def inspect_placement(child, runner, root, home, proc_root="/proc", expected_env
         path = re.sub(r" \(deleted\)$", "", path)
         base = os.path.basename(path)
         database = bool(re.search(r"\.(?:sqlite(?:3)?|db)(?:-(?:wal|shm|journal))?$", base))
+        if database and _directory_descriptor(descriptor, proc_root):
+            continue
         # stdin lives below HOME/tmp but is supplied by this supervisor: its
         # descriptor is not evidence that the native agent adopted tiering.
         relevant = database or any(beneath_text(path, os.path.join(home, name)) for name in (".claude", ".codex"))

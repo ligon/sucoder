@@ -72,6 +72,15 @@ sucoder dispatch --root /shared/private/dispatch result <dispatch-id>
 It propagates a failed result's exit code when available; a timeout or a failed result without one exits 3.
 A worker's own exit code can coincide with 2, 3 or 4, so the printed JSON is authoritative.
 An empty queue query never establishes successful completion.
+For an ordinary batch job, =status= checks the recorded cluster with =squeue= first.
+An empty successful reply or exit 1 with empty output and only =slurm_load_jobs error: Invalid job id specified= on stderr permits a =sacct= lookup within the same timeout.
+Other queue errors leave the scheduler observation unconfirmed.
+Slurm can reuse a job number, so =status= asks for duplicate records and checks the parent allocation against the cluster, job ID, uid, job name and exact =slurm.log= path.
+The submission second must fall between the recorded start of =sbatch= and the receipt of its reply, inclusive at whole-second precision.
+Missing evidence or more than one matching parent leaves the outcome unknown.
+Only a matching =COMPLETED= parent with exit code =0:0= confirms scheduler completion.
+The worker result remains a separate observation.
+
 =status=, =result= and =logs= exit 2 for an invalid dispatch ID or record; =result= exits 0 with =result_state= =missing= while the worker runs.
 A timed-out or malformed submission receipt is =submission_unknown=, because Slurm may already have accepted the job.
 =submit= exits 0 when submitted or for a valid dry run, 1 when =sbatch= could not be run (no job exists), 2 for a refused request and 3 for =submission_unknown=.
@@ -87,6 +96,9 @@ The coordinator can use the recorded native job ID with Slurm's cancellation too
 
 The worker discards inherited coordinator runtime/control bindings, uses the receiving allocation's own root and verifies its actual filesystem.
 Its writable home, agent state, temporary files and caches live on local storage.
+The worker sets =DVC_SITE_CACHE_DIR= to =$XDG_CACHE_HOME/dvc= under its private home so DVC's site database and sidecars stay inside the job root.
+An open directory whose name ends in =.db= or =.sqlite= supplies no database evidence.
+For example, a directory handle for =KEGG.db= is harmless, while an open =KEGG.db/cache.db= outside the worker root still fails the placement check.
 Observed agent database, WAL and SHM descriptors must be local; misplaced or unreadable placement evidence refuses successful completion.
 No observed SQLite is reported explicitly and is not presented as proof that an agent never opens SQLite.
 
