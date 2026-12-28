@@ -587,6 +587,14 @@ talk to.  A local launch now does too.  Before anything expensive runs,
   key-table off= and =bind -T off F12 set -u key-table=), so the remote
   session gets every key while you work in it.
 
+*** Terminal scrollback
+
+For tmux copy mode across Codex, Claude Code and Antigravity CLI, keep
+conversation output in the terminal's normal screen.  Configure the
+account that actually runs the agent, including =coder= or a coordinator
+account where applicable; the launching user's settings are separate.
+See [[file:docs/terminal-scrollback.org][the terminal scrollback guide]] for settings and nested tmux keys.
+
 *** Codex remote control
 
 Use =--agent-command= for a command with subcommands; =--agent= and =--harness= select a single executable.

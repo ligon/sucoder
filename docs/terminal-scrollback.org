@@ -1,0 +1,134 @@
+#+TITLE: Terminal scrollback with tmux
+
+* Preferred behavior
+
+Keep the main conversation in the terminal's normal screen so tmux owns
+its scrollback, navigation and selection.  An agent that draws its whole
+conversation in the alternate screen keeps its own history instead;
+tmux copy mode can see its current screen but not that internal history.
+
+Check the terminal emulator, the tmux server whose history you want to
+read, and the account running the agent.  With SSH or a separate agent
+account, configure the renderer in the account that runs the agent.
+An explicit =CODEX_HOME= or =CLAUDE_CONFIG_DIR= can select another
+configuration directory.
+
+* Agent settings
+
+Merge these entries into the existing files.  Preserve other settings,
+especially authentication, permissions, hooks, models and workspaces.
+These are native harness settings, not SuCoder YAML options.
+
+** Codex
+
+In the effective =$CODEX_HOME/config.toml=, normally =~/.codex/config.toml=:
+
+#+begin_src toml
+[tui]
+alternate_screen = "never"
+fullscreen_transcript = false
+#+end_src
+
+Use the existing =[tui]= table if present.  =--no-alt-screen= is also a
+per-launch option.  CLI overrides or a private managed home may select
+different settings; check the actual process account and launch command.
+
+Reference: [[https://developers.openai.com/codex/config-reference][Codex configuration reference]].
+
+** Claude Code
+
+In =~/.claude/settings.json=, or the selected =CLAUDE_CONFIG_DIR=:
+
+#+begin_src json
+{
+  "tui": "default"
+}
+#+end_src
+
+=/tui default= switches a running conversation back to the classic
+renderer and saves that preference.  Switching may relaunch the CLI;
+do it when the agent is idle.  Some launches with restrictions cannot
+switch renderers in place.  A shell-level =CLAUDE_CODE_NO_FLICKER=1=
+overrides the saved preference; remove it or, to force classic rendering,
+use =CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1=.
+
+Sessions reached with =claude attach= or background-session agent view
+always render fullscreen, even with these settings.  Use a foreground
+CLI conversation inside tmux for native scrollback.
+
+Reference: [[https://code.claude.com/docs/en/fullscreen][Claude Code fullscreen rendering]].
+
+** Antigravity CLI (agy)
+
+In =~/.gemini/antigravity-cli/settings.json= (not the older Gemini CLI's
+=~/.gemini/settings.json= or =~/.gemini/config/config.json=):
+
+#+begin_src json
+{
+  "altScreenMode": "default",
+  "clearScrollbackOnResize": false
+}
+#+end_src
+
+=default= renders the conversation inline while allowing full-screen
+views, such as diffs, to use the alternate screen temporarily.  =always=
+puts the entire conversation in the alternate screen.  =never= disables
+the alternate screen for those temporary views too, if desired.
+Disabling =clearScrollbackOnResize= preserves tmux history across redraws;
+redrawing may append another rendering of some conversation text.
+
+Reference: [[https://antigravity.google/docs/cli/reference/][Antigravity CLI settings reference]].
+
+* Tmux settings and keys
+
+In the account that owns the tmux server's =~/.tmux.conf=:
+
+#+begin_src conf
+set -g history-limit 50000
+set -g mouse on
+setw -g mode-keys emacs
+#+end_src
+
+Keep tmux's normal alternate-screen support and mouse dispatch.  Inline
+agents leave wheel events to tmux; full-screen editors, viewers and an
+inner tmux can still receive their own mouse input.  A forced global
+wheel-to-copy binding would also intercept those applications.
+
+Use your tmux prefix, which is =C-b= by default or =C-o= in the
+following examples:
+
+| Keys                  | Action                              |
+|-----------------------+-------------------------------------|
+| =C-o [=               | Enter tmux copy mode                |
+| =M-v= / =C-v=          | Page up / down in copy mode          |
+| =C-p= / =C-n=          | Move up / down in copy mode          |
+| =C-r=                 | Search backward in copy mode         |
+| =C-Space=, then =M-w=  | Start selection, copy and leave      |
+| =q= or =Escape=        | Leave copy mode                      |
+
+Here =C-= means Ctrl and =M-= means Alt.  These page keys do not require
+a physical PageUp key.  Foot's Shift+PageUp and other =scrollback-*= keys
+operate on Foot's own history, not the tmux server's history.
+
+When nesting tmux, enter copy mode in the tmux nearest the agent.  With
+=C-o= on both layers and the outer prefix bound to =send-prefix=,
+=C-o C-o [= reaches the inner copy mode.  With an outer =C-o= and an
+inner =C-b=, press =C-b [= if the outer server passes =C-b= through.
+
+Reload with =tmux source-file ~/.tmux.conf= against the intended server.
+Address a particular server with =tmux -S SOCKET ...= when you have
+multiple servers, such as a separate server for a Slurm job.
+The history limit applies to newly created panes; existing panes keep
+their original limit.  Reloading does not recover discarded history.
+
+* Verify the active pane
+
+Restart and resume an idle agent to load changes to its renderer settings.
+Check the pane from the account that owns the tmux server:
+
+#+begin_src shell
+tmux list-panes -a -F '#{session_name}:#{window_index}.#{pane_index} #{pane_current_command} alt=#{alternate_on} mouse=#{mouse_any_flag} history=#{history_size}/#{history_limit}'
+#+end_src
+
+During an ordinary inline conversation, expect =alt=0= and usually
+=mouse=0=.  A temporary viewer or a nested tmux can make these =1=.

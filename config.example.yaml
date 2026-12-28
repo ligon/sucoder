@@ -323,6 +323,8 @@ mirrors:
       agent: coder
     agent_launcher:
       # Harness and model are independent. The default harness is claude.
+      # For tmux copy mode, set the renderer in the agent account's native
+      # configuration. See docs/terminal-scrollback.org.
       # command: [opencode]
       # Antigravity CLI (Google's successor to the Gemini CLI): [agy]
       # Goose's interactive entry point is: [goose, run, --interactive]
