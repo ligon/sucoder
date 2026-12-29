@@ -16,11 +16,12 @@ import shlex
 import stat
 import sys
 import time
+from typing import TYPE_CHECKING
 
-try:
-    from .dispatch_protocol import ENVIRONMENT_ALLOWLIST, atomic_json
-except ImportError:
-    from dispatch_protocol import ENVIRONMENT_ALLOWLIST, atomic_json
+if TYPE_CHECKING or __package__:
+    from .dispatch_protocol import AGENT_HOMES, ENVIRONMENT_ALLOWLIST, atomic_json
+else:
+    from dispatch_protocol import AGENT_HOMES, ENVIRONMENT_ALLOWLIST, atomic_json
 
 VERSION = 1
 MAX_JSON = 1024 * 1024
@@ -316,7 +317,7 @@ def prepare(directory, work, root, environment, run_helper, cpus, heartbeat=None
             or not inside(p, root) or not os.path.isdir(p) for p in paths)):
         raise ValueError("project PATH prefixes must be receiving-node directories")
     if any(os.path.lexists(os.path.join(path, name)) for path in paths
-           for name in ("node", "codex", "claude", "git", "bash", "sh")):
+           for name in ("node", *AGENT_HOMES, "git", "bash", "sh")):
         raise ValueError("project PATH cannot shadow the native agent or supervisor toolchain")
     result_environment["PATH"] = os.pathsep.join(paths + [environment["PATH"]])
     public_receipt = {"schema_version": VERSION, "state": "ready", "worktree": str(work),

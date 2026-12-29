@@ -42,7 +42,7 @@ receipt at the last path:
 
 Only declared output names are applied. PATH prefixes must resolve to local
 directories; the native agent/Node toolchain remains available.
-PATH prefixes containing =node=, =codex=, =claude=, =git=, =bash= or =sh= refuse
+PATH prefixes containing =node=, =codex=, =claude=, =agy=, =git=, =bash= or =sh= refuse
 so project tools cannot shadow the native agent or supervisor toolchain.
 HOME, native homes, scheduler/control/Git identities and baseline environment protections
 cannot be replaced. Local and credential bindings cannot be returned as new
@@ -51,6 +51,8 @@ bootstrap outputs. A child shell's =export= is not an environment result.
 Provider credential environment variables are excluded from bootstrap. Project reader files
 use a separate private channel; their values are absent from manifests and
 receipts. The single-use staged copies are removed after local staging.
+An Antigravity worker seeds its private sign-in after bootstrap.
+Project bindings beginning with =AGY_=, =ANTIGRAVITY_=, =GEMINI_= or =GOOGLE_= are refused for this worker.
 =project-runtime.json= records nonsecret runtime facts durably and is also
 published under the existing hashed evidence manifest. The worker prelude
 names this receipt and the prepared runtime convention. Setup failures

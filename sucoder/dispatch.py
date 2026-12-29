@@ -22,7 +22,7 @@ from typing import Any, Dict, Mapping, Optional
 
 from . import PYTHON_FLOOR, __version__
 from .codex_state import runner_source, scope_id
-from .dispatch_protocol import ENVIRONMENT_ALLOWLIST, SCHEMA_VERSION, TERMINAL_STATES
+from .dispatch_protocol import AGENT_HOMES, ENVIRONMENT_ALLOWLIST, SCHEMA_VERSION, TERMINAL_STATES
 from .dispatch_project import read_profile, stage_profile
 from .local_tier import build_worker_prepare_script, build_worker_snapshot_script
 
@@ -239,8 +239,8 @@ def submit(repo, ref, task_file, agent, executable, resources, *, model=None,
     shutdown_seconds = max(120, math.ceil(publication_timeout) + 60)
     if type(snapshot_minutes) not in (int, float) or not math.isfinite(snapshot_minutes) or snapshot_minutes <= 0:
         raise ValueError("snapshot_minutes must be finite and positive")
-    if agent not in ("codex", "claude"):
-        raise ValueError("headless agent must be codex or claude")
+    if not isinstance(agent, str) or agent not in AGENT_HOMES:
+        raise ValueError("headless agent must be codex, claude or agy")
     resources = _resources(resources, shutdown_seconds)
     project = read_profile(project_profile, shared_path=_shared_path) if project_profile is not None else None
     if project is not None and any(value > resources["cpus"] for value in project["profile"]["thread_limits"].values()):
@@ -311,7 +311,7 @@ def submit(repo, ref, task_file, agent, executable, resources, *, model=None,
         validate_execution(_execution, resources, shutdown_seconds)
         manifest["execution"] = _execution
         manifest["cluster"] = cluster = _execution["cluster"]
-    source_home = source_agent_home if source_agent_home is not None else Path.home() / (".codex" if agent == "codex" else ".claude")
+    source_home = source_agent_home if source_agent_home is not None else Path.home() / AGENT_HOMES[agent]
     source_home_path = _shared_path(Path(source_home), "source agent home")
     if source_agent_home is not None and not source_home_path.is_dir():
         raise ValueError("source agent home must be an existing directory")
@@ -374,7 +374,10 @@ def submit(repo, ref, task_file, agent, executable, resources, *, model=None,
     # and helper digests: workers on another node must see later steering.
     _private_write(directory / "MESSAGES_TO_AGENT.txt", "Coordinator steering messages appear here.\n")
     _private_write(directory / "QUESTIONS_FROM_AGENT.txt", "Record questions here; continue independent work.\n")
-    _write_json(directory / "environment.json", {key: os.environ[key] for key in ENVIRONMENT_ALLOWLIST if key in os.environ})
+    # Antigravity uses the selected native sign-in only. An unrelated provider
+    # key must never reach its worker or the staged copy on shared storage.
+    keys = () if agent == "agy" else ENVIRONMENT_ALLOWLIST
+    _write_json(directory / "environment.json", {key: os.environ[key] for key in keys if key in os.environ})
     _private_write(directory / "prepare.sh", build_worker_prepare_script(results_path=str(directory / "results.git"), dispatch_id=dispatch_id, commit=commit, local_disk_root=local_disk_root, isolated=_execution is not None), True)
     _private_write(directory / "snapshot.sh", build_worker_snapshot_script(results_path=str(directory / "results.git"), dispatch_id=dispatch_id, local_disk_root=local_disk_root, isolated=_execution is not None), True)
     _private_write(directory / "runner.py", runner_source())
