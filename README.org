@@ -397,7 +397,9 @@ Creating a local project initializes its template in Git. Add a private publicat
 ** Headless workers on Slurm
 
 =sucoder dispatch= lets a coordinating agent submit independent headless
-Codex and Claude workers to the current Slurm cluster.
+Codex, Claude and Antigravity workers to the current Slurm cluster.
+Use =--agent agy= for Antigravity with the submitting user's native sign-in.
+Dispatched workers auto-approve tools, so use only trusted tasks and repositories.
 Workers use a pinned source commit, a private branch and result repository,
 and their receiving node's local storage for writable agent state and caches.
 The source checkout stays untouched; the coordinator reviews returned work

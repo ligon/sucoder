@@ -6,6 +6,7 @@ import tempfile
 
 SCHEMA_VERSION = 1
 TERMINAL_STATES = frozenset(("succeeded", "failed", "refused", "interrupted"))
+AGENT_HOMES = {"codex": ".codex", "claude": ".claude", "agy": ".gemini/antigravity-cli"}
 
 # These are provider settings or credentials, never coordinator runtime state.
 # The controller stores values privately; the receiving worker permits exactly

@@ -5,7 +5,7 @@
 * Contract
 
 =sucoder dispatch= submits an independent headless agent to the current Slurm cluster.
-It supports Codex and Claude through explicit adapters, with one bounded allocation per worker.
+It supports Codex, Claude and Antigravity, with one bounded allocation per worker.
 It does not create tmux sessions, attach a terminal, impersonate another user or synchronize the source repository.
 The generic lifecycle accepts an optional frozen project profile for runtime and data preparation.
 The LSMS requirements are recorded in [[file:dispatch-lsms-followup.org][the LSMS integration plan]].
@@ -45,10 +45,13 @@ sucoder dispatch --root /shared/private/dispatch submit /shared/project \
   --cpus 1 --mem 8G --time 00:30:00 --exclude <coordinator-node>
 #+end_src
 
-Use =--agent claude= for Claude's headless print mode.
+Use =--agent claude= for Claude's headless print mode or =--agent agy= for Antigravity.
+Workers auto-approve tool calls under the submitting account.
+Use only trusted assignments, repositories and project profiles.
+The private checkout and home isolate state but do not restrict the worker's access to other files owned by that account.
 =--model= selects a native model; =--executable= selects an executable available on every receiving node.
 =--agent-home= selects a shared native configuration/authentication source.
-The default source is the user's native =~/.codex= or =~/.claude=, not an inherited managed coordinator home.
+The default sources are =~/.codex=, =~/.claude= and =~/.gemini/antigravity-cli=, respectively.
 =--claude-user-config= overrides the shared Claude user configuration seed.
 The worker copies selected configuration/authentication seeds into private homes; Codex retains a stable private canonical home for recovery while the managed runner binds its hot state onto local storage.
 An allowlist carries supported provider credentials through a private file rather than command arguments or the entire coordinator environment.
@@ -100,6 +103,52 @@ The request reserves a 120-second early TERM window and refuses time limits shor
 
 The scheduler allocation ends when the worker supervisor exits.
 The coordinator can use the recorded native job ID with Slurm's cancellation tools; dispatch does not keep a persistent allocation alive.
+
+** Antigravity
+
+Use an =agy= release with =--input-format stream-json= and =--output-format stream-json=.
+Sign in with the native CLI before submitting work.
+The worker copies only =antigravity-oauth-token= from the selected profile into its private local home.
+The file must be an owned regular file with no group or other access.
+For another profile, pass =--agent-home= with the directory containing that file.
+Sign-in changes on the worker stay local.
+Dispatch omits ambient provider credentials, previous conversations, plugins and user settings.
+Select a particular native model with =--model=.
+
+The following example checks the submission from a Slurm login node with the project and task on shared storage.
+Replace the paths and resource names with yours.
+
+#+begin_src shell
+sucoder dispatch submit /shared/project --ref HEAD \
+  --task-file /shared/private/task.txt --agent agy \
+  --account co_carleton --partition savio4_htc --time 00:10:00 --dry-run
+#+end_src
+
+Expect a JSON record with =state= set to =dry_run= and an =sbatch= command.
+A dry run checks staging inputs without testing the login or contacting Slurm.
+Omit =--dry-run= to submit.
+For an existing allocation use =dispatch pool submit= with =--agent agy= and the shared absolute =--executable= path.
+
+The adapter sends the complete assignment as one JSON event on standard input.
+It passes =--dangerously-skip-permissions= for this worker and disables slash-command expansion.
+It trusts the pinned checkout for this session.
+Interactive =--harness agy= sessions keep their own settings.
+The private =stdout.log= holds the event stream and =final.txt= holds the answer from one successful terminal result.
+An empty answer, malformed stream, duplicate result or failed native process prevents a successful dispatch.
+Each event is limited to 16 MiB.
+The worker checks local placement of Antigravity state.
+The preserved text supports review only.
+The native conversation databases stay on the compute node and cannot be resumed from the result.
+
+To check the adapter offline in the development environment, run this command from the SuCoder repository root.
+
+#+begin_src shell
+python -m pytest -q tests/test_dispatch_agy.py::test_agy_worker_one_private_turn
+#+end_src
+
+Expect one pass.
+The fake executable receives one assignment, writes a final answer of =Answer= and leaves the source repository and synthetic sign-in unchanged.
+Its separate task outcome remains =not_reported=.
 
 ** Check a login-node submission offline
 

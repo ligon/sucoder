@@ -69,7 +69,8 @@ def submit(
     repository: Path = typer.Argument(..., help="Full Git repository on shared storage; never modified."),
     ref: str = typer.Option(..., "--ref", help="Committed source revision; resolved and pinned before submission."),
     task_file: Path = typer.Option(..., "--task-file", help="UTF-8 file holding the worker's complete assignment; its content is frozen at submission."),
-    agent: str = typer.Option(..., "--agent", help="Headless adapter: codex or claude."),
+    agent: str = typer.Option(..., "--agent", help="Headless adapter: codex, claude or agy (Antigravity). "
+                              "Workers auto-approve tool calls. Use only trusted tasks and repositories."),
     account: str = typer.Option(..., "--account", help="Slurm account to charge."),
     partition: str = typer.Option(..., "--partition", help="Slurm partition."),
     qos: Optional[str] = typer.Option(None, "--qos", help="Slurm QOS; Slurm's default when omitted."),
@@ -82,7 +83,7 @@ def submit(
     executable: Optional[Path] = typer.Option(None, "--executable", help="Agent executable; must exist at this path on receiving nodes.  "
                                               "Default: the --agent name found on this host's PATH."),
     agent_home: Optional[Path] = typer.Option(None, "--agent-home", help="Shared native configuration/authentication source; copied privately.  "
-                                              "Default: ~/.codex or ~/.claude."),
+                                              "Default: ~/.codex, ~/.claude or ~/.gemini/antigravity-cli (agy sign-in only)."),
     claude_user_config: Optional[Path] = typer.Option(None, "--claude-user-config", help="Shared Claude user configuration seed for --agent claude.  "
                                                       "Default: ~/.claude.json."),
     require_evidence: List[str] = typer.Option(None, "--require-evidence", help="Required evidence filename, relative to the private evidence directory; repeatable."),

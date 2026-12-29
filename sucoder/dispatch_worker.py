@@ -20,11 +20,12 @@ import sys
 import tempfile
 import time
 import uuid
+from typing import TYPE_CHECKING
 
-try:
-    from .dispatch_protocol import ENVIRONMENT_ALLOWLIST, SCHEMA_VERSION, TERMINAL_STATES, atomic_json
-except ImportError:  # standalone staged receiving-node script
-    from dispatch_protocol import ENVIRONMENT_ALLOWLIST, SCHEMA_VERSION, TERMINAL_STATES, atomic_json
+if TYPE_CHECKING or __package__:
+    from .dispatch_protocol import AGENT_HOMES, ENVIRONMENT_ALLOWLIST, SCHEMA_VERSION, TERMINAL_STATES, atomic_json
+else:  # standalone staged receiving-node script
+    from dispatch_protocol import AGENT_HOMES, ENVIRONMENT_ALLOWLIST, SCHEMA_VERSION, TERMINAL_STATES, atomic_json
 
 
 EXIT_REFUSED = 70
@@ -216,7 +217,7 @@ def load_manifest(path):
         raise Refused("manifest schema or owning uid mismatch")
     if not re.fullmatch(r"[0-9a-f]{32}", manifest.get("dispatch_id", "")):
         raise Refused("invalid dispatch id")
-    if manifest.get("agent") not in ("codex", "claude"):
+    if not isinstance(manifest.get("agent"), str) or manifest["agent"] not in AGENT_HOMES:
         raise Refused("unsupported headless agent")
     if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", manifest.get("commit", "")):
         raise Refused("source commit must be an immutable full hash")
@@ -361,7 +362,8 @@ def environment_for(manifest, inherited, root):
         raise Refused("runtime PATH must contain only absolute, non-allocation tool directories")
     environment["PATH"] = os.pathsep.join(paths)
     credentials = read_json(manifest["environment_file"])
-    if not isinstance(credentials, dict) or set(credentials) - CREDENTIAL_KEYS:
+    if (not isinstance(credentials, dict) or set(credentials) - CREDENTIAL_KEYS
+            or (manifest.get("agent") == "agy" and credentials)):
         raise Refused("credential file contains an unsupported environment key")
     if any(not isinstance(value, str) or "\x00" in value for value in credentials.values()):
         raise Refused("credential file values must be strings without NUL")
@@ -439,6 +441,21 @@ def seed_home(manifest, environment):
         for name in ("auth.json", "config.toml", "AGENTS.md", "AGENTS.override.md"):
             copy_private(os.path.join(source, name) if source else None, os.path.join(config, name))
         environment["CODEX_HOME"] = config
+    elif manifest["agent"] == "agy":
+        # Only the native sign-in is a seed. Keep settings, credentials for
+        # other providers, installation identity and session stores separate.
+        if any(key.startswith(("AGY_", "ANTIGRAVITY_", "GEMINI_", "GOOGLE_")) for key in environment):
+            raise Refused("project cannot override the Antigravity provider environment")
+        config = os.path.join(home, AGENT_HOMES["agy"])
+        if os.path.realpath(config) != config:
+            raise Refused("Antigravity profile must not traverse a symlink")
+        os.makedirs(config, mode=0o700)
+        if source:
+            name = "antigravity-oauth-token"
+            token = os.path.join(source, name)
+            if os.path.lexists(token):
+                private_file(token)
+                copy_private(token, os.path.join(config, name))
     else:
         config = os.path.join(home, ".claude")
         os.makedirs(config, mode=0o700, exist_ok=True)
@@ -468,12 +485,12 @@ def load_artifacts(directory):
 
 
 def native_version(manifest, environment):
-    """Claude's read-only version command is safe under its private HOME.
+    """Claude and Antigravity report their versions under private HOME.
 
     Codex's version comes from managed generation metadata; never launch a
     raw Codex command against the shared canonical home to discover it.
     """
-    if manifest["agent"] != "claude":
+    if manifest["agent"] == "codex":
         return {"state": "pending", "source": "managed_generation"}
     path = os.path.join(manifest["directory"], "native-version.log")
     with open(path, "wb") as output:
@@ -493,7 +510,7 @@ def native_version(manifest, environment):
     return {"state": "observed", "version": match.group(1), "source": "native_version_command"}
 
 
-def command_for(manifest, environment):
+def command_for(manifest, environment, work=None):
     executable, directory = manifest["executable"], manifest["directory"]
     if manifest["agent"] == "codex":
         runner = load_runner(manifest["runner_path"])
@@ -507,7 +524,16 @@ def command_for(manifest, environment):
                 "--checkpoint-minutes", str(manifest["checkpoint_minutes"]),
                 "--checkpoint-timeout", str(manifest["checkpoint_timeout"]),
                 "--fresh", "--unattended", "--"] + command + ["-"]
-    command = [executable, "--print", "--dangerously-skip-permissions", "--output-format", "text"]
+    if manifest["agent"] == "agy":
+        # --print consumes an argv value. A single JSON user event on stdin
+        # keeps even long, multiline assignments private (dispatch ledger, 4).
+        if not work or not os.path.isabs(work):
+            raise Refused("Antigravity needs the absolute verified checkout path")
+        command = [executable, "--input-format", "stream-json", "--output-format", "stream-json",
+                   "--dangerously-skip-permissions", "--disable-slash-commands",
+                   "--settings", json.dumps({"trustedWorkspaces": [work]})]
+    else:
+        command = [executable, "--print", "--dangerously-skip-permissions", "--output-format", "text"]
     if manifest.get("model"):
         command += ["--model", manifest["model"]]
     return command
@@ -844,7 +870,7 @@ def inspect_placement(child, runner, root, home, proc_root="/proc", expected_env
             continue
         # stdin lives below HOME/tmp but is supplied by this supervisor: its
         # descriptor is not evidence that the native agent adopted tiering.
-        relevant = database or any(beneath_text(path, os.path.join(home, name)) for name in (".claude", ".codex"))
+        relevant = database or any(beneath_text(path, os.path.join(home, name)) for name in state_roots(manifest))
         if not relevant:
             continue
         # The audited runner publishes closed SQLite backups by byte-copying
@@ -1027,10 +1053,55 @@ def preserve_claude(manifest, home, heartbeat=None):
             "sqlite": "unsupported; database files and sidecars are excluded"}
 
 
-def native_state_files(home):
+def preserve_agy(record, heartbeat):
+    """Keep the private event log and extract one final answer, never live databases."""
+    failed = {"state": "incomplete", "reason": "expected one successful terminal Antigravity result"}
+    if record["exit_code"] != 0:
+        return failed
+    # Bound each record before JSON decoding. A long tool session can have
+    # many updates; retain them in stdout.log without loading the whole file.
+    limit = 16 * 1024 * 1024
+    answer = None
+    path = record["logs"]["stdout"]
+    private_file(path)
+    with open(path, "rb") as stream:
+        for line in iter(lambda: stream.readline(limit + 1), b""):
+            heartbeat()
+            if len(line) > limit or answer is not None:
+                return failed
+            try:
+                event = json.loads(line.decode("utf-8"))
+            except (ValueError, RecursionError):
+                return failed
+            if not isinstance(event, dict) or not isinstance(event.get("event"), str):
+                return failed
+            if event["event"] == "result":
+                result = event.get("result")
+                if not isinstance(result, dict) or result.get("status") != "SUCCESS" or result.get("error"):
+                    return failed
+                response = result.get("response")
+                if not isinstance(response, str) or not response.strip():
+                    return failed
+                try:
+                    answer = response.encode("utf-8")
+                except UnicodeError:
+                    return failed
+    if answer is None:
+        return failed
+    with open(record["final_path"], "xb") as output:
+        output.write(answer)
+    return {"state": "text_preserved", "path": path, "format": "stream-json",
+            "recovery": "event log and final response only; no native session resume"}
+
+
+def state_roots(manifest):
+    return (".gemini",) if manifest and manifest.get("agent") == "agy" else (".claude", ".codex")
+
+
+def native_state_files(home, manifest=None):
     """Metadata for local regular state files; seeds are compared before/after."""
     files = {}
-    for name in (".claude", ".codex"):
+    for name in state_roots(manifest):
         base = os.path.join(home, name)
         if not os.path.isdir(base) or os.path.islink(base):
             continue
@@ -1135,7 +1206,8 @@ def run(manifest_path, inherited=None, mountinfo_path="/proc/self/mountinfo", ow
             environment["SUCODER_POOL_SOURCE_REPOSITORY"] = assets["source"]
             environment["SUCODER_POOL_IMAGE"] = assets["image"]
             environment["SUCODER_POOL_IMAGE_SHA256"] = assets["image_sha256"]
-        home = seed_home(manifest, environment)
+        if manifest["agent"] != "agy":
+            seed_home(manifest, environment)
         if manifest["agent"] == "codex":
             record["canonical_home"] = environment["CODEX_HOME"]
             record["managed_state"] = {"canonical_home": environment["CODEX_HOME"], "scope": manifest["scope"],
@@ -1174,13 +1246,18 @@ def run(manifest_path, inherited=None, mountinfo_path="/proc/self/mountinfo", ow
                        "and declared data bindings for verification. PROJECT_PYTHON, when supplied by the profile, "
                        "names that interpreter. Do not replace the runtime or mutate shared caches.\n" % directory).encode("utf-8")
         runner = load_runner(manifest["runner_path"])
-        command = command_for(manifest, environment)
+        if manifest["agent"] == "agy":
+            # Bootstrap must finish before the private sign-in becomes available.
+            seed_home(manifest, environment)
+            message = {"event": "user", "message": {"content": prompt.decode("utf-8")}}
+            prompt = (json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8")
+        command = command_for(manifest, environment, work)
         if manifest.get("execution") is not None and time.time() >= manifest["execution"]["deadline"] - shutdown_seconds:
             raise Refused("pool worker reached its publication cutoff before native launch")
         if stop_signal[0] is not None:
             raise Refused("cancelled before native version inspection")
         record["versions"]["native"] = native_version(manifest, environment)
-        state_before = native_state_files(environment["HOME"])
+        state_before = native_state_files(environment["HOME"], manifest)
         # File-backed input avoids a full pipe blocking the supervisor before
         # it can inspect placement or forward a scheduler termination.
         input_path = os.path.join(environment["TMPDIR"], "dispatch-input.txt")
@@ -1245,7 +1322,7 @@ def run(manifest_path, inherited=None, mountinfo_path="/proc/self/mountinfo", ow
         # Protect code and the dirty patch before conversation state copying,
         # which can fail or stall independently on durable storage.
         final_publication()
-        changed = sorted(path for path, fingerprint in native_state_files(environment["HOME"]).items()
+        changed = sorted(path for path, fingerprint in native_state_files(environment["HOME"], manifest).items()
                          if state_before.get(path) != fingerprint)
         record["placement"]["post_exit_state_files"] = changed
         if (record["placement"]["state"] == "unverified" and changed
@@ -1256,6 +1333,8 @@ def run(manifest_path, inherited=None, mountinfo_path="/proc/self/mountinfo", ow
         if manifest["agent"] == "claude":
             shutil.copyfile(record["logs"]["stdout"], record["final_path"])
             record["preservation"] = preserve_claude(manifest, environment["HOME"], heartbeat=publish)
+        elif manifest["agent"] == "agy":
+            record["preservation"] = preserve_agy(record, publish)
         else:
             record["preservation"] = codex_preservation(manifest, root)
             version = record["preservation"].get("native_version")

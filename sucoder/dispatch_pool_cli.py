@@ -42,8 +42,10 @@ def attach(directory: Path, job_id: int = typer.Option(..., '--job-id'),
 @app.command()
 def submit(ctx: typer.Context, pool: Path, repository: Path,
            ref: str = typer.Option(..., '--ref'), task_file: Path = typer.Option(..., '--task-file'),
-           agent: str = typer.Option(..., '--agent'), executable: Path = typer.Option(..., '--executable'),
-           agent_home: Optional[Path] = typer.Option(None, '--agent-home'),
+           agent: str = typer.Option(..., '--agent', help="Headless adapter: codex, claude or agy (Antigravity). "
+                                      "Workers auto-approve tool calls. Use only trusted tasks and repositories."),
+           executable: Path = typer.Option(..., '--executable'),
+           agent_home: Optional[Path] = typer.Option(None, '--agent-home', help="Shared profile directory. For agy, supply the antigravity-cli directory."),
            project_profile: Optional[Path] = typer.Option(None, '--project-profile'),
            model: Optional[str] = typer.Option(None, '--model'), cpus: int = typer.Option(1, '--cpus'),
            mem: str = typer.Option('8G', '--mem'), time: str = typer.Option('00:30:00', '--time'),
